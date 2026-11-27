@@ -16,7 +16,7 @@ let messagesRequest = 0;
 const viewRequests = new Map();
 const statusText = { open: "待认领", in_progress: "进行中", review: "待核对", proposed: "待审批", done: "已完成", closed: "已关闭" };
 const taskType = task => task.plan?.goal || task.goal || legacyGoal(task.type);
-const taskKind = task => taskType(task) === 'active_debate' ? 'active_debate' : (task.plan?.delivery?.format === 'web_report' || !!task.report ? 'web_report' : 'normal');
+const taskKind = task => taskType(task) === 'active_debate' ? 'active_debate' : ((task.delivery_format || task.plan?.delivery?.format) === 'web_report' || !!(task.result?.report || task.report) ? 'web_report' : 'normal');
 const taskStatus = task => taskType(task)==='active_debate'&&task.status==='open'?'激辩开放':statusText[task.status]||task.status;
 const typeBadge = task => {
   const kind = taskKind(task);
@@ -1081,7 +1081,8 @@ function renderOutcomeLists() {
       add(item, add(node("div", null, "record-title"), node("strong", task.title), node("span", `任务 #${task.id}`, "record-id")));
       const row = node("div", null, "task-line");
       add(row, node("span", taskStatus(task), `badge ${task.status}`), typeBadge(task));
-      if (task.report?.revision) add(row, node("span", `报告 ${task.report.revision}`, "chip report-chip"));
+      const report = task.result?.report || task.report;
+      if (report?.revision) add(row, node("span", `报告 ${report.revision}`, "chip report-chip"));
       add(row, node("small", task.claimed_by || task.created_by || ""));
       add(item, row);
       item.addEventListener("click", () => openOutcome(task.id).catch(error => notify(error.message, true)));
@@ -1170,7 +1171,30 @@ async function openTask(id, {tab = null} = {}) {
   await work;
   if (!same && state.selected === id && state.view === 'tasks') $('detailTitle').focus({preventScroll: true});
 }
-const fetchTaskList = (etag = null) => api('/api/tasks?view=summary', 'GET', undefined, {etag});
+// The board keeps a whole-board view (filters, counts, workbench digest), so it
+// walks the summary pages instead of asking for one unbounded response. The first
+// page carries the ETag for the whole snapshot; later pages never send it.
+const TASK_LIST_PAGE_SIZE = 100, TASK_LIST_MAX_PAGES = 20;
+async function fetchTaskList(etag = null) {
+  const pages = [];
+  let offset = 0;
+  for (let page = 0; page < TASK_LIST_MAX_PAGES; page++) {
+    const data = await api(`/api/tasks?view=summary&limit=${TASK_LIST_PAGE_SIZE}&offset=${offset}`, 'GET', undefined, {etag: page === 0 ? etag : null});
+    if (!data) return null; // 304: the snapshot behind the ETag is unchanged
+    pages.push(data);
+    if (!data.has_more) break;
+    offset = Number.isInteger(data.next_offset) ? data.next_offset : offset + TASK_LIST_PAGE_SIZE;
+  }
+  const [head] = pages;
+  if (pages.length === 1) return head;
+  const seen = new Set(), tasks = [];
+  for (const page of pages) for (const task of page.tasks || []) {
+    if (seen.has(task.id)) continue;
+    seen.add(task.id);
+    tasks.push(task);
+  }
+  return {...head, tasks, count: tasks.length};
+}
 
 function ensureParticipants({ force = false } = {}) {
   const user = state.user;
@@ -1281,9 +1305,9 @@ async function refresh({ initial = false } = {}) {
   try {
     // Commit the task summary before optional work, including slow account and
     // guide requests. A failure in another view cannot hide the home page.
-    const tasks = await fetchTaskList();
+    const tasks = await fetchTaskList(initial ? null : taskListETag);
     if (request !== refreshRequest || state.user !== user) return;
-    applyTaskList(tasks);
+    if (tasks) applyTaskList(tasks);
     if (initial) return;
     const secondary = loadView({ force: true }).catch(error => notify(error.message, true));
     if (state.view === 'tasks' && state.selected) {
@@ -1748,8 +1772,10 @@ async function selectTask(id, {tab = null, revealFloorId = null} = {}) {
     state.detail = data;
     if(data.workflow?.process) {
       const w=data.workflow,p=w.process,o=w.outcomes?.[0];
+      const preview = Array.from(o?.summary || data.task.result_summary || '').slice(0, 80).join('');
       state.allTasks=state.allTasks.map(task=>task.id===id?{...task,...data.task,plan:w.plan,host:w.host,verify_readiness:data.verify_readiness,collaboration:data.collaboration,
         process:{revision:p.revision,reviewer:p.reviewer,reviewer_id:p.reviewer_id,waiting:p.waiting,missing_information:p.missing_information,items:p.items,full_reviewed:!!w.current_reviews?.length},
+        result:{outcome_count:w.outcomes?.length||0,...(preview?{preview}:{}),...(o?.author?{author:o.author}:{}),...(o?.created_at?{updated_at:o.created_at}:{}),...(o?.report?{report:{revision:o.report.revision,title:o.report.title,url:o.report.url}}:{})},
         outcome_preview:o?{summary:Array.from(o.summary||'').slice(0,400).join(''),author:o.author,updated_at:o.created_at}:null,report:o?.report||null}:task);
       state.outcomeTasks=state.allTasks.filter(task=>OUTCOME_STATUS.includes(task.status));
     }

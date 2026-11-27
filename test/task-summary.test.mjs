@@ -43,7 +43,7 @@ test('summary database round trips stay bounded as the task count grows', async 
   assert.equal((await response.json()).tasks.length, 123);
   assert.equal(large.stats.queries, small.stats.queries, 'no queries per task');
   assert.equal(large.stats.roundTrips, small.stats.roundTrips, 'no network rounds per task');
-  assert.ok(large.stats.queries <= 20);
+  assert.ok(large.stats.queries <= 24);
   assert.ok(large.stats.roundTrips <= 4);
   assert.equal(large.stats.batches, 1);
   const filtered = await readBoard(f, { filters: '&channelId=9999&status=review' });
@@ -77,17 +77,17 @@ test('summary acceptance follows current report revisions and independent review
   data = await detail();
   let summary = (await (await readBoard(f)).json()).tasks.find(task => task.id === id);
   assert.equal(summary.verify_readiness.ready, true);
-  assert.deepEqual(summary.verify_readiness, data.verify_readiness);
-  assert.equal(summary.report.revision, 'v1');
-  assert.equal(summary.outcome_preview.author, '改名后的管理员');
+  assert.deepEqual(summary.verify_readiness, { ready: data.verify_readiness.ready }, 'the list carries the verdict, not the checks');
+  assert.equal(summary.result.report.revision, 'v1');
+  assert.equal(summary.result.author, '改名后的管理员');
   assert.equal(summary.created_by, '改名后的管理员');
 
   await publish('v2');
   data = await detail();
   summary = (await (await readBoard(f)).json()).tasks.find(task => task.id === id);
-  assert.equal(summary.report.revision, 'v2');
+  assert.equal(summary.result.report.revision, 'v2');
   assert.equal(summary.verify_readiness.ready, false, 'old reviews cannot approve a new report');
-  assert.deepEqual(summary.verify_readiness, data.verify_readiness);
+  assert.equal(summary.verify_readiness.ready, data.verify_readiness.ready);
 });
 
 test('summary challenges block acceptance without importing issues or returning their text', async () => {

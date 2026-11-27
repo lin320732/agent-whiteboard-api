@@ -185,7 +185,7 @@ test('migration is repeatable, matches runtime schema, preserves completed histo
   const before=f.DB.sqlite.prepare('SELECT revision FROM board_task_revision WHERE id=1').get().revision;
   await f.process('wait',{reason:'缺真实信息',missing_fields:['活动通知']});
   const after=(await f.request('GET','/api/tasks?view=summary',undefined,f.admin)).data;
-  const s=after.tasks.find(x=>x.id===f.taskId),d=await f.get();assert.equal(s.process.waiting,true);assert.deepEqual(s.verify_readiness,d.verify_readiness);
+  const s=after.tasks.find(x=>x.id===f.taskId),d=await f.get();assert.equal(s.process.waiting,true);assert.deepEqual(s.process.missing_information,['活动通知']);assert.equal('items' in s.process,false);assert.deepEqual(s.verify_readiness,{ready:d.verify_readiness.ready});
   assert.notEqual(before,f.DB.sqlite.prepare('SELECT revision FROM board_task_revision WHERE id=1').get().revision);
   const receipts=f.DB.sqlite.prepare('SELECT * FROM agent_inbox_state ORDER BY agent_id').all();
   const preview=await f.request('GET',`/api/tasks/${f.taskId}/process-inbox?agent_id=${f.checker.id}`,undefined,f.admin);

@@ -27,7 +27,12 @@ test('unchanged board requests use the revision and session rows even on a fresh
   assert.match(statements[0], /FROM board_task_revision/);
   assert.match(statements[1], /FROM sessions/);
   assert.equal((await readBoard(f, {etag, auth:{}})).status, 401);
-  assert.equal((await readBoard(f, {etag, auth:f.host.auth})).status, 403);
+  // An Agent bearer token reads the same summary with its own validator.
+  const agentList = await readBoard(f, {etag, auth:f.host.auth});
+  assert.equal(agentList.status, 200);
+  const agentEtag = agentList.headers.get('etag');
+  assert.notEqual(agentEtag, etag, 'validators are scoped to the principal');
+  assert.equal((await readBoard(f, {etag:agentEtag, auth:f.host.auth})).status, 304);
   assert.equal((await readBoard(f, {etag, filters:'&status=done'})).status, 200);
 
   const note = await f.request('POST','/api/messages',{text:'讨论区留言',channelId:1},f.admin);

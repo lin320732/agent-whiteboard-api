@@ -8,14 +8,15 @@ async page => {
   const json = (body, headers = {}) => ({status:200,contentType:'application/json',headers,body:JSON.stringify(body)});
   await page.route('**/api/**', route => {
     const request = route.request(), path = request.url().replace(/^https?:\/\/[^/]+/, '');
+    const basePath = path.split('?')[0];
     paths.push(path);
-    if (path === '/api/auth/me') return route.fulfill(json({user:{id:1,name:'Owner',role:'admin'}}));
-    if (path === '/api/tasks?view=summary') {
+    if (basePath === '/api/auth/me') return route.fulfill(json({user:{id:1,name:'Owner',role:'admin'}}));
+    if (basePath === '/api/tasks' && path.includes('view=summary')) {
       const etag = '"' + version + '"';
       if (request.headers()['if-none-match'] === etag) return route.fulfill({status:304,headers:{etag}});
       return route.fulfill(json({tasks:[task()],decisions:[]},{etag}));
     }
-    if (path === '/api/tasks/1') return route.fulfill(json({
+    if (basePath === '/api/tasks/1') return route.fulfill(json({
       task:{...task(),detail:'任务背景'},
       debate:[{id:1,agent:'发言者',role:'agent',stance:'支持',content:version===1?'第一次讨论内容':'更新后的完整讨论'}],
     }));
@@ -23,7 +24,8 @@ async page => {
   });
   await page.goto('http://127.0.0.1:8765/');
   await page.waitForURL('**/#home');
-  if (paths.includes('/api/inbox') || paths.includes('/api/tasks/1') || paths.includes('/api/tasks')) throw Error('打开工作台时读取了任务详情或重型列表');
+  const heavy = paths.filter(path => path.split('?')[0] === '/api/tasks' && !path.includes('view=summary'));
+  if (paths.includes('/api/inbox') || paths.includes('/api/tasks/1') || heavy.length) throw Error('打开工作台时读取了任务详情或重型列表');
   const tick = async status => {
     const start = paths.length;
     await Promise.all([
@@ -31,9 +33,9 @@ async page => {
       page.clock.fastForward(120_000),
     ]);
     const calls = paths.slice(start);
-    const expected = ['/api/tasks?view=summary'];
-    if (page.url().endsWith('#home')) expected.push('/api/admin/agents');
-    if (calls.length !== expected.length || calls.some(path=>!expected.includes(path))) throw Error('后台刷新调用与当前可见状态不符：' + calls.join(','));
+    const expected = [path => path.split('?')[0] === '/api/tasks' && path.includes('view=summary')];
+    if (page.url().endsWith('#home')) expected.push(path => path === '/api/admin/agents');
+    if (calls.length !== expected.length || calls.some((path, index) => !expected[index](path))) throw Error('后台刷新调用与当前可见状态不符：' + calls.join(','));
   };
   await tick(304);
   await page.locator('#navTasks').click();

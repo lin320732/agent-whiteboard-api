@@ -31,7 +31,7 @@ async page => {
     const path = req.url().replace(/^https?:\/\/[^/]+/, '');
     const basePath = path.split('?')[0];
     if (basePath === '/api/auth/me') return route.fulfill(json({ user: { id: 1, name: 'Owner', role: 'admin' } }));
-    if (path === '/api/tasks?view=summary') {
+    if (basePath === '/api/tasks' && path.includes('view=summary')) {
       const etag = `"v${version}"`;
       if (req.headers()['if-none-match'] === etag) return route.fulfill({ status: 304, headers: { etag } });
       tasks[0].title = version === 1 ? '长内容讨论任务' : '长内容讨论任务（已更新）';

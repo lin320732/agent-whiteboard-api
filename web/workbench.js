@@ -1,5 +1,5 @@
 const finished = task => ['done', 'closed'].includes(task.status);
-const time = task => Date.parse(task.outcome_preview?.updated_at || task.updated_at || task.created_at) || task.id || 0;
+const time = task => Date.parse(task.result?.updated_at || task.outcome_preview?.updated_at || task.updated_at || task.created_at) || task.id || 0;
 
 // A submitted result is not necessarily ready for acceptance. Inbox entries can repeat a task.
 export function workbenchItems(tasks, digest, admin) {
@@ -94,10 +94,11 @@ export function createWorkbench({node, button, openTask, openOutcome, showTasks,
       const ready = task.verify_readiness?.ready;
       const badge = done ? '已完成' : ready ? '可以验收' : '核查中';
       const badgeClass = done ? 'badge done' : ready ? 'badge ready' : 'badge review';
+      const report = task.result?.report?.revision || task.report?.revision;
       return row(
         task,
         badge,
-        task.outcome_preview ? task.outcome_preview.summary || '已提交成果，点击阅读。' : task.result_summary || (task.report ? `报告 ${task.report.revision}，点击阅读。` : '点击阅读成果。'),
+        task.result?.preview || (report ? `报告 ${report}，点击阅读。` : task.result_summary || '点击阅读成果。'),
         () => openOutcome(task.id),
         {badgeClass, kindClass: 'outcome-card'}
       );

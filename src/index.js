@@ -13,7 +13,7 @@ import { ACTIVE_DEBATE_SCHEMA, initActiveDebate, isActiveDebate, postActiveDebat
 import { FILES_SCHEMA, initFilesSchema, filesRoute, servePublicFileRequest, FileError } from './files.js';
 import { GOOGLE_DRIVE_SCHEMA, googleDriveRoute, initGoogleDrive, pruneGoogleDriveOAuthIssue, pruneGoogleDriveUploads } from './google-drive.js';
 import { initBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
-import { readTaskSummaryData } from './task-summary.js';
+import { readTaskSummaryData, readTaskListQuery, taskListWhere, projectTaskSummary, ListQueryError } from './task-summary.js';
 import { DISCUSSION_WORKFLOW_SCHEMA, initDiscussionWorkflow } from './discussion-workflow.js';
 import { debateMessages, DEBATE_MESSAGES_SQL } from './active-debate.js';
 import {TASK_PROCESS_SCHEMA,initTaskProcesses,processInsert,postOrdinaryDiscussion,ProcessError} from './task-process.js';
@@ -619,17 +619,19 @@ function projectDisplayNames(data, labels) {
   return data;
 }
 
-async function listD1Tasks(env, url, principal, summaryAt = null) {
+// Both list paths share one projection pass: /api/tasks keeps full rows, while
+// view=summary keeps only the fields a list or an agent poll needs.
+async function listD1Tasks(env, query, principal, summaryAt = null) {
   const summary = summaryAt !== null;
-  const status = url.searchParams.get("status"), channelId = url.searchParams.get("channelId"), needs = url.searchParams.get("needs");
-  let sql = "SELECT * FROM tasks WHERE 1=1", args = [];
-  if (status) { sql += " AND status=?"; args.push(status); }
-  if (channelId) { sql += " AND channel_id=?"; args.push(Number(channelId)); }
-  if (needs === "agent") {sql += " AND (status IN ('open','in_progress','review') OR EXISTS(SELECT 1 FROM discussion_summary_requests r WHERE r.task_id=tasks.id AND r.state='pending' AND r.assignee_id=?))";args.push(principal?.id||0);}
-  const scope = sql.replace('SELECT * FROM tasks', 'SELECT id FROM tasks');
-  sql += " ORDER BY id DESC";
-  const snapshot = summary ? await readTaskSummaryData(env.DB,scope,args,summaryAt) : null;
-  const results = snapshot ? snapshot.tasks : (await env.DB.prepare(sql).bind(...args).all()).results;
+  // needs=agent filters on the computed collaboration hint, so it pages after
+  // the contexts are built; everything else pages inside SQL.
+  const postFiltered = query.needs === "agent";
+  const sqlQuery = postFiltered ? {...query, limit: null} : query;
+  const { sql, args } = taskListWhere(sqlQuery, principal);
+  const pageArgs = sqlQuery.limit == null ? [] : [sqlQuery.limit, sqlQuery.offset];
+  const snapshot = summary ? await readTaskSummaryData(env.DB, sqlQuery, summaryAt, principal) : null;
+  const results = snapshot ? snapshot.tasks
+    : (await env.DB.prepare(`SELECT * FROM tasks ${sql} ORDER BY id DESC${sqlQuery.limit == null ? "" : " LIMIT ? OFFSET ?"}`).bind(...args, ...pageArgs).all()).results;
   const people = snapshot ? snapshot.people : results.length ? (await env.DB.prepare("SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name,p.active,p.kind FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id").all()).results : [];
   let nextChangeAt = 0;
   const decisions = [];
@@ -650,13 +652,7 @@ async function listD1Tasks(env, url, principal, summaryAt = null) {
       task.report = outcome?.report || null;
       task.outcome_preview = outcome ? {summary: Array.from(outcome.summary || '').slice(0, 400).join(''), author: outcome.author, updated_at: outcome.created_at} : null;
       if (summary) {
-        delete task.detail;
-        delete task.result_links;
-        task.result_summary = Array.from(task.result_summary || '').slice(0,400).join('');
-        if (task.discussion) {
-          const {phase, participation_sufficient, summary_request} = task.discussion;
-          task.discussion = {phase, ...(phase==='ended'?{participation_sufficient}:{}),...(summary_request?{summary_request:{id:summary_request.id,kind:summary_request.kind,assignee_id:summary_request.assignee_id,assignee:summary_request.assignee,state:summary_request.state}}:{})};
-        }
+        task.outcome_count = snapshot.workflows.get(task.id)?.outcomeCount || 0;
         if (!['done','closed'].includes(task.status)) {
           if (permit(principal,"admin") && work.issues.some(issue=>issue.state==='disputed')) decisions.push({task_id:task.id,status:'disputed'});
           for (const timestamp of [task.plan.schedule.start_at,task.plan.schedule.end_at,work.resume_at]) {
@@ -667,19 +663,42 @@ async function listD1Tasks(env, url, principal, summaryAt = null) {
       }
     }));
   }
-  const tasks = needs === "agent" ? results.filter(task => task.collaboration.help_wanted) : results;
-  return {tasks, decisions, nextChangeAt, ...(snapshot?{revision:snapshot.revision,labels:labelsFromRows(people)}:{})};
+  let matched = postFiltered ? results.filter(task => task.collaboration.help_wanted) : results;
+  const total = postFiltered ? matched.length
+    : snapshot ? snapshot.total
+    : query.limit == null ? matched.length
+    : Number((await env.DB.prepare(`SELECT COUNT(*) AS total FROM tasks ${sql}`).bind(...args).first())?.total || 0);
+  const offset = query.limit == null ? 0 : query.offset;
+  if (postFiltered && query.limit != null) matched = matched.slice(offset, offset + query.limit);
+  const tasks = summary ? matched.map(projectTaskSummary) : matched;
+  const hasMore = offset + tasks.length < total;
+  return {
+    tasks, decisions, nextChangeAt, total, offset,
+    hasMore, nextOffset: hasMore ? offset + tasks.length : null,
+    ...(snapshot?{revision:snapshot.revision,labels:labelsFromRows(people)}:{}),
+  };
 }
 
+const TASK_LIST_META = ({tasks, total, offset, hasMore, nextOffset, query}) => ({
+  total, count: tasks.length, limit: query.limit, offset,
+  has_more: hasMore, next_offset: nextOffset,
+});
+
 async function boardTaskList(request, env, url, principal, revision) {
-  if (principal?.via !== 'session') return err("請先登入", principal ? 403 : 401);
+  // Bearer tokens (human or Agent) read the same summary as the board session.
+  if (!principal) return err("請先登入", 401);
+  let query;
+  try { query = readTaskListQuery(url); }
+  catch (error) { if (error instanceof ListQueryError) return err(error.message, 400); throw error; }
   if (!revision) {
     await initBoardTaskRevision(env.DB);
     revision = await readBoardTaskRevision(env.DB);
   }
-  const filters = ["status","channelId","needs"].map(name=>url.searchParams.get(name));
+  const filters = [query.status, query.channelId, query.needs, query.q, query.limit, query.offset]
+    .map(value => value === "" || value == null ? null : String(value));
   const filterKey = filters.some(value=>value!==null) ? await hashSecret(JSON.stringify(filters)) : "all";
-  const prefixFor = value => `"board-tasks-v1-${principal.id}-${principal.role}-${filterKey}-${value}-`;
+  const identity = `${principal.id ?? principal.kind ?? 'anon'}-${principal.role || ''}`;
+  const prefixFor = value => `"board-tasks-v1-${identity}-${filterKey}-${value}-`;
   const prefix = prefixFor(revision);
   const at = Date.now();
   // Compression can turn a strong validator into W/"..." at the edge. GET
@@ -689,15 +708,28 @@ async function boardTaskList(request, env, url, principal, revision) {
       const expiry = value.startsWith(prefix) ? value.slice(prefix.length).match(/^(\d+)"$/)?.[1] : null;
       return expiry != null && (expiry === '0' || Number(expiry) > at);
     });
+  const varyCookie = principal.via === 'session';
   // A scheduled start, deadline, or wait can change the summary without a write.
   if (prior) {
-    return new Response(null, {status:304, headers: {"ETag":prior,"Cache-Control":"no-store","Vary":"Cookie"}});
+    return new Response(null, {status:304, headers: {"ETag":prior,"Cache-Control":"no-store", ...(varyCookie ? {"Vary":"Cookie"} : {})}});
   }
-  const {tasks, decisions, nextChangeAt, revision:snapshotRevision, labels} = await listD1Tasks(env,url,principal,at);
-  const response = json(projectDisplayNames({ok:true,tasks,decisions},labels));
-  response.headers.set("ETag",`${prefixFor(snapshotRevision||revision)}${nextChangeAt}"`);
-  response.headers.set("Vary","Cookie");
+  const listed = await listD1Tasks(env, query, principal, at);
+  const response = json(projectDisplayNames({ok:true, tasks: listed.tasks, decisions: listed.decisions, ...TASK_LIST_META({...listed, query}), agent_guide: GUIDE_DISCOVERY}, listed.labels));
+  response.headers.set("ETag",`${prefixFor(listed.revision||revision)}${listed.nextChangeAt}"`);
+  if (varyCookie) response.headers.set("Vary","Cookie");
   return response;
+}
+
+// The memory prototype mirrors the same filters, paging and projection so local
+// runs behave like D1 instead of silently ignoring list parameters.
+function listMemoryTasks(query) {
+  let list = [...mem.tasks].reverse();
+  if (query.status) list = list.filter(t => t.status === query.status);
+  if (query.channelId) list = list.filter(t => t.channel_id === Number(query.channelId));
+  if (query.needs === "agent") list = list.filter(t => ['open','in_progress','review'].includes(t.status));
+  const needle = query.q.toLocaleLowerCase();
+  if (needle) list = list.filter(t => [t.title, t.detail].some(value => String(value || "").toLocaleLowerCase().includes(needle)));
+  return list;
 }
 
 // Access control is enforced once, before any business route. No route accepts a
@@ -723,7 +755,7 @@ const ENDPOINTS = [
   "GET /api/files", "POST /api/files", "PUT /api/files/:filename", "GET /api/files/:id/:filename", "DELETE /api/files/:id",
   "GET /api/drive/files", "GET /api/drive/files/:id/content", "POST /api/drive/files",
   "GET /api/channels", "POST /api/channels",
-  "GET /api/tasks?status=open&channelId=1", "GET /api/tasks?needs=agent", "GET /api/tasks?view=summary", "POST /api/tasks",
+  "GET /api/tasks?status=open&channelId=1", "GET /api/tasks?needs=agent&view=summary&limit=20", "GET /api/tasks?q=B300", "POST /api/tasks",
   "GET /api/tasks/:id", "POST /api/tasks/:id/claim", "POST /api/tasks/:id/result",
   "POST /api/tasks/:id/verify", "POST /api/tasks/:id/reopen",
   "POST /api/tasks/:id/challenge", "GET /api/tasks/:id/challenges",
@@ -837,23 +869,27 @@ const businessWorker = {
 
     // ---- 任務列表 / 新增 ----
     if (path === "/api/tasks" && request.method === "GET") {
-      const status = url.searchParams.get("status"), channelId = url.searchParams.get("channelId"), needs = url.searchParams.get("needs");
+      let query;
+      try { query = readTaskListQuery(url); }
+      catch (error) { if (error instanceof ListQueryError) return err(error.message, 400); throw error; }
       if (useDb) {
-        const {tasks} = await listD1Tasks(env,url,principal);
-        return json({ ok: true, tasks, agent_guide: GUIDE_DISCOVERY });
+        const listed = await listD1Tasks(env, query, principal);
+        return json({ ok: true, tasks: listed.tasks, agent_guide: GUIDE_DISCOVERY, ...TASK_LIST_META({...listed, query}) });
       }
-      let list = [...mem.tasks].reverse();
-      if (status) list = list.filter(t => t.status === status);
-      if (channelId) list = list.filter(t => t.channel_id === Number(channelId));
-      if (needs === "agent") list = list.filter(t => ['open','in_progress','review'].includes(t.status));
+      let list = listMemoryTasks(query);
       for (const t of list) {
         const ctx = await loadTaskContext(env, false, t.id);
         const readiness = computeReadiness(t, ctx.challenges, ctx.supplements, ctx.eventAgents, ctx.debate);
         t.verify_readiness = readiness;
         t.collaboration = computeCollaboration(t, readiness, ctx);
       }
-      if (needs === "agent") list = list.filter(t => t.collaboration.help_wanted);
-      return json({ ok: true, tasks: list, agent_guide: GUIDE_DISCOVERY });
+      if (query.needs === "agent") list = list.filter(t => t.collaboration.help_wanted);
+      const total = list.length, offset = query.limit == null ? 0 : query.offset;
+      if (query.limit != null) list = list.slice(offset, offset + query.limit);
+      const hasMore = offset + list.length < total;
+      const tasks = wantsSummary ? list.map(projectTaskSummary) : list;
+      return json({ ok: true, tasks, agent_guide: GUIDE_DISCOVERY, total, count: list.length, limit: query.limit, offset,
+        has_more: hasMore, next_offset: hasMore ? offset + list.length : null });
     }
     if (path === "/api/tasks" && request.method === "POST") {
       const b = await request.json().catch(() => ({}));

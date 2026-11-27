@@ -83,10 +83,18 @@ test('administrators can change or remove a task round minimum, with revisions a
   assert.equal(d.verify_readiness.checks.find(c=>c.key==='rounds').na,true);
   assert.equal((await f.request('POST',`/api/tasks/${f.id}/plan`,{revision:d.plan.revision,acceptance:{criteria:'每条发言说明具体评论点、理由与建议'}},f.admin)).status,200);
   assert.equal((await f.detail()).plan.acceptance.min_rounds,null);
+  const full=await f.request('GET','/api/tasks',undefined,f.admin);
+  assert.equal(full.status,200,JSON.stringify(full.data));
+  assert.equal(full.data.tasks.find(t=>t.id===f.id).plan.acceptance.min_rounds,null);
   const summary=await f.request('GET','/api/tasks?view=summary',undefined,f.admin);
   assert.equal(summary.status,200,JSON.stringify(summary.data));
   const list=summary.data.tasks.find(t=>t.id===f.id);
-  assert.equal(list.plan.acceptance.min_rounds,null);
+  assert.equal('plan' in list,false);
+  assert.equal(list.discussion.phase,'active');
+  f.endNow();
+  const endedSummary=(await f.request('GET','/api/tasks?view=summary',undefined,f.admin)).data.tasks.find(t=>t.id===f.id);
+  assert.equal(endedSummary.discussion.phase,'ended');
+  assert.equal(endedSummary.discussion.participation_sufficient,true);
 });
 
 test('no round minimum still requires different participants, opposing views, a deadline and a final summary',async t=>{
