@@ -4,6 +4,7 @@ dist/
 .playwright-cli/
 .playwright-mcp/
 .superpowers/
+.codex/
 skills/
 .api-key
 .bootstrap-key
