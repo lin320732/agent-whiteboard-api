@@ -566,3 +566,46 @@ node "$CFCM" wrangler a4a41234 -- deploy
 - API Worker `1ffa6e89-70dd-46f1-b972-cac57f4e1648` 与管理台 Worker `ccb628f3-1582-40eb-8525-9b44b1d3c237` 均已承接 100% 流量。OAuth 临时 cookie 在浏览器内十分钟到期，新请求会覆盖它。延迟抵达的回调保留新请求的 cookie，回调状态仍限用一次。重试打开授权窗口后，管理台清除先前的弹窗拦截提示。
 - 18 项 Drive 定向测试通过，涵盖旧回调晚抵达。全量测试首轮有一项讨论工作流并发断言失败，原样重跑 193 项通过。本地接口回归、11 项 Python 巡检测试和双 Worker 预检通过。桌面与 390px Chromium 模拟验证弹窗拦截后重试、结果回传及草稿保留。
 - 线上 HTML、新旧 Drive 模块与构建产物一致。管理员设置、R2 档案列表与一条公开链接的 HEAD 请求均为 200，匿名 Drive 管理请求为 401。发布核对时为等待 Google 授权。冻结发布包位于 `.wrangler/releases/drive-oauth-retry-v8s40kfc/`。
+
+## 线上代码入库与任务列表分页摘要投影发布（2026-11-28，上海时间；已发布）
+
+- **Git 提交与线上源码对应**：
+  - 变更前 `main` / `origin/main`：`758bc541a7f029d2b2b325f29ebc980056c44af6`。
+  - 先收拢 2026-11-22 至 2026-11-27 线上既有工作并合入 `main`：
+    - `2691ef28dce0e548054e37e0c6341b91059483e2`（讨论闭环、普通任务流程、Muse 报告指南、D1 读优化、Google Drive OAuth/MCP 及 23:15 授权重试修复；与 `.wrangler/releases/drive-oauth-retry-v8s40kfc/source/` 对比 `src/`、`web/`、`migrations/`、`docs/`、`scripts/`、`schema.sql`、`wrangler*.toml`、`package.json`、`README.md` 与 `dist/board/` 零差异）。
+    - `3e93249aec4fb5ab57dd96fb91a7369f4e399826`（补充 `AGENTS.md`、`docs/DEV_TEAM.md`、计划文档并将本地 `.codex/` 加入 `.gitignore`）。
+  - 再将 `task/3`（原 HEAD `042da7295fa221a8fcbbf4f5e4d4de3ef61b9372`）rebase 到新 `main` 并合并推送：**`6e4e87b7b56b5f2014d8eb1dbd12ed7944b719b4`**。本次线上双 Worker 构建与部署对应源码提交 **`6e4e87b7b56b5f2014d8eb1dbd12ed7944b719b4`**（后续本段文档收尾提交仅更新 `DEPLOY.md`，不改变运行代码）。
+- **部署版本与流量**：
+  - API Worker `agent-whiteboard-api`：新部署 ID `b7100978-bc96-4305-ace5-17f71f5f58da`，新版本 UUID **`afc85b2d-d453-4ce6-ac27-9505827bfa7c`**（100% 流量，cron `17 * * * *` 与既有 D1/R2/变量绑定保持不变；Total Upload 550.50 KiB / gzip 136.68 KiB）。部署前可回滚版本：`1ffa6e89-70dd-46f1-b972-cac57f4e1648`（部署 ID `24b5e90d-1a5d-4e7a-a882-f1cf98281301`）。
+  - 管理台 Worker `agent-whiteboard-board`：新部署 ID `d3d56eba-a11b-460e-8421-6705c8aaf881`，新版本 UUID **`b57c7554-d06b-4ae8-beef-d0c827700303`**（100% 流量，自定义域名 `board.a4a4.ccwu.cc`，新增/更新 5 个静态资源、保留 126 个既有资源；Total Upload 3.25 KiB / gzip 1.36 KiB）。部署前可回滚版本：`ccb628f3-1582-40eb-8525-9b44b1d3c237`（部署 ID `c79b7e78-4828-49ff-b6a0-75327e35ded3`）。
+- **D1 备份与迁移核实**：
+  - 发布前完整导出远端 D1 至 `.wrangler/backups/whiteboard-before-task3-deploy-20261128T002200Z/agent-whiteboard.sql`（0600，12 MB，SHA-256 `cc5676a9acd030c06df7c85748aedf931b50c7be0289d4602e78f2185c1ceb25`），已在隔离内存 SQLite 恢复验证通过（`PRAGMA quick_check` 为 `ok`，50 张表、39 条任务）。
+  - 发布前 D1 Time Travel 书签：`000009c3-00000016-00005130-c216ffac35b123b7c3fe46cf33902a93`。
+  - 只读查远端 `sqlite_master`、`PRAGMA table_info(google_drive_uploads)` 与 `board_revision_*` 触发器确认：`migrations/0019`–`0023` 全部 12 张表、7 个索引、`google_drive_uploads.expires_at` 列及 27 个修订触发器均已在线上存在；`task/3` 无数据库结构变更。本次未执行任何远端 D1 迁移或数据写入。
+- **本地验证与基准**：
+  - 基线（`2691ef2` / `3e93249`）：193/193 Node 测试、`node test-local.mjs`、11/11 Python 巡检测试、`npm run build:board` 全部通过。
+  - Rebase 整合后（`6e4e87b`）：203/203 Node 测试、`node test-local.mjs`、11/11 Python 巡检测试、`npm run build:board`、指南生成物一致性、全量 `node --check`、`git diff --check`、双 Worker dry-run 全部通过。
+  - 仓库全部 25 套 Playwright 浏览器场景：24/25 通过（含真实后端 `discussion-workflow.playwright.js` 与 `task-process.playwright.js`），仅 `agent-visits.playwright.js` 失败，已独立复现于干净基线 `main`（`3e93249`）同报错（`<time>暂无成功取信记录</time>` 触发 strict mode 命中 2 个 `<time>` 元素）。
+  - 本地基准（`scripts/bench-task-list.mjs`，39 条线上形态任务）：`view=summary` 31,393 B（30.7 KiB，<= 40 KiB）、42 条统计语句（实际 22 条 SQL：2 次前置查询 + 1 个 20 语句批次）、3 次往返、946 读行；`limit=10` 为 9,032 B（8.8 KiB）/ 544 读行；`needs=agent&view=summary` 为 2,900 B（2.8 KiB）/ 79 读行；全量 `/api/tasks` 为 173,738 B（169.7 KiB）、1,092 条统计语句、176.4 次往返、963 读行。
+- **线上只读实测（使用既有 owner Bearer，未写任何测试数据）**：
+  - `/api/tasks?view=summary`（39 条线上任务，3 次）：
+    - 第 1 次：`200`，原始 `38,961 B`（38.0 KiB，<= 40 KiB），`br` 传输 `9,407 B`（9.2 KiB），`856.3 ms`，0 泄露重字段。
+    - 第 2 次：`200`，原始 `38,961 B`（38.0 KiB），`br` 传输 `9,407 B`（9.2 KiB），`1,816.8 ms`。
+    - 第 3 次：`200`，原始 `38,961 B`（38.0 KiB），`br` 传输 `9,485 B`（9.3 KiB），`1,378.0 ms`。
+    - 条件请求 `If-None-Match`：`304`，`0 B`，`451.0 ms`；管理台代理 `/api/tasks?view=summary`：`200`，原始 `38,961 B`，`br` `9,401 B`，`1,367.0 ms`。
+  - `/api/tasks` 全量对照：`200`，原始 `329,013 B`（321.3 KiB），`br` 传输 `86,688 B`（84.7 KiB），`5,734.3 ms`，39 条任务。
+  - 分页 / 搜索 / 400：`limit=10&offset=0` 返回 `200`（`count=10, total=39, has_more=true, next_offset=10`，原始 `12,005 B` / `br` `3,724 B`，`558.6 ms`）；`limit=10&offset=10` 返回 `200`（与首页 0 重叠，`554.1 ms`）；`q` 搜索与字面 `%` 匹配正常；6 组非法参数（`status=bogus`、`limit=0`、`limit=201`、`offset=-1`、`channelId=abc`、201 字 `q`）全部返回 `400`。
+  - 其余核心入口：`/api/health` 与管理台代理均为 `200`（`storage: d1`，`endpoints` 含 `view=summary&limit=20`、`q=B300` 与 `/api/drive/files`）；`/api/agent-guide` 为 `200`（版本 `c28af6ff76dd80f4ae7508b90b03e8cdb2ff78065685bfa41d69b9dfc871caf6`，条件请求 `304`，包含新版摘要巡检指引且保留共用指示第 4 版）；`https://board.a4a4.ccwu.cc/` 为 `200`（`br` `5,327 B` / 原始 `20,940 B`，`486.4 ms`），首页 HTML、`/google-drive-ui.js`、`/assets/app-VOKWB2VP.js`、`/assets/bootstrap-RXU2HO7S.js`、`/app.js`、`/workbench.js` 与本地构建逐字节一致；R2 `/api/files` 为 `200`（50 项）；6 个匿名受保护入口均返回 `401`。
+  - Drive / 讨论闭环 / 普通任务流程保全：`/api/admin/google-drive` 匿名 `401`、非会话 Bearer `403`（`需要白板管理员登录`）；`/api/drive/files` 匿名 `401`、非 Agent Bearer `403`（`需要独立 Agent 令牌`）；激辩任务 `#45` 详情保留 `workflow.discussion`（`stopped_at`、`summary_request`、`summary_requests`、`reactions`、`min_rounds`）与完整 `verify_readiness.checks`；普通任务 `#37` 详情保留 `workflow.process`（`items`、`waiting`），摘要保留精简 `process`（3 条任务）与 `discussion`（10 条任务）字段。
+- **回滚命令（沿用现有 `wrangler.toml` / `wrangler.board.toml`，不含秘密）**：
+  ```bash
+  # 1) 回滚 API Worker 到部署前版本 1ffa6e89-70dd-46f1-b972-cac57f4e1648
+  npx wrangler rollback 1ffa6e89-70dd-46f1-b972-cac57f4e1648 -c wrangler.toml --yes
+
+  # 2) 回滚管理台 Worker 到部署前版本 ccb628f3-1582-40eb-8525-9b44b1d3c237
+  npx wrangler rollback ccb628f3-1582-40eb-8525-9b44b1d3c237 -c wrangler.board.toml --yes
+
+  # 3) （仅需恢复数据库时）使用 D1 Time Travel 书签恢复到发布前状态
+  npx wrangler d1 time-travel restore agent-whiteboard -c wrangler.toml --bookmark=000009c3-00000016-00005130-c216ffac35b123b7c3fe46cf33902a93
+  ```
+  如通过 `cfcm` 执行，将 `npx wrangler` 替换为 `node /Users/linus/CODE/cf-credential-manager/bin/cfcm.mjs wrangler a4a41234 --`。
