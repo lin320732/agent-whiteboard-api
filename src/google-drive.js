@@ -307,11 +307,18 @@ async function accessToken(env, row) {
 }
 
 async function googleFetch(url, options) {
+  let response;
   try {
-    return await fetch(url, { ...options, redirect: 'error' });
+    // Cloudflare Workers rejects redirect:'error'; use manual and reject 3xx responses explicitly.
+    response = await fetch(url, { ...options, redirect: 'manual' });
   } catch {
     fail('暂时无法连到 Google，请稍后重试', 502);
   }
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    response.body?.cancel().catch(() => {});
+    fail('暂时无法连到 Google，请稍后重试', 502);
+  }
+  return response;
 }
 
 async function fileMetadata(token, id, includeRichMetadata = false) {

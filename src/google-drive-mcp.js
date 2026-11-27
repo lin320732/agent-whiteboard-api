@@ -2,7 +2,7 @@ const ENDPOINT = 'https://drivemcp.googleapis.com/mcp/v1self';
 const TOOLS = new Set(['get_file_metadata', 'search_files', 'read_file_content', 'download_file_content', 'create_file']);
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const RPC_ID = 1;
-const PROTOCOL_VERSION = '2026-07-28';
+const PROTOCOL_VERSION = '2025-11-25';
 const GOOGLE_STATUSES = {
   INVALID_ARGUMENT: 400, UNAUTHENTICATED: 401, PERMISSION_DENIED: 403,
   NOT_FOUND: 404, RESOURCE_EXHAUSTED: 429,
@@ -145,9 +145,10 @@ export async function callDriveMcp(token, name, args) {
   if (typeof token !== 'string' || !token) fail(401, true);
   try {
     // Workspace's stateless endpoint accepts a self-contained tools/call POST.
+    // Cloudflare Workers rejects redirect:'error'; use manual and reject 3xx/non-2xx responses.
     const response = await fetch(ENDPOINT, {
       method: 'POST',
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(30_000),
       headers: {
         Authorization: 'Bearer ' + token,
@@ -157,17 +158,19 @@ export async function callDriveMcp(token, name, args) {
       },
       body: JSON.stringify({
         jsonrpc: '2.0', id: RPC_ID, method: 'tools/call',
-        params: {
-          name, arguments: args, _meta: {
-            'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-            'io.modelcontextprotocol/clientInfo': { name: 'Agent Whiteboard', version: '1.0.0' },
-            'io.modelcontextprotocol/clientCapabilities': {},
-          },
-        },
+        params: { name, arguments: args },
       }),
     });
     if (!response.ok) {
-      response.body?.cancel().catch(() => {});
+      if (response.status === 403 && response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() === 'application/json') {
+        try {
+          unwrap(await readEnvelope(response));
+        } catch (error) {
+          if (error instanceof DriveMcpError && error.reason === 'approval') throw error;
+        }
+      } else {
+        response.body?.cancel().catch(() => {});
+      }
       const status = Object.hasOwn(ERROR_MESSAGES, response.status) ? response.status : 502;
       fail(status, DEFINITE_HTTP_REJECTIONS.has(response.status));
     }

@@ -609,3 +609,24 @@ node "$CFCM" wrangler a4a41234 -- deploy
   npx wrangler d1 time-travel restore agent-whiteboard -c wrangler.toml --bookmark=000009c3-00000016-00005130-c216ffac35b123b7c3fe46cf33902a93
   ```
   如通过 `cfcm` 执行，将 `npx wrangler` 替换为 `node /Users/linus/CODE/cf-credential-manager/bin/cfcm.mjs wrangler a4a41234 --`。
+
+## Google Drive OAuth `workerd` 重定向与 MCP 协议头修复（2026-11-28，上海时间；已发布）
+
+- **根因定位与修复**：
+  1. `src/google-drive.js`（`googleFetch`）与 `src/google-drive-mcp.js`（`callDriveMcp`）此前对 `fetch()` 传入 `redirect: 'error'`。Cloudflare Workers 运行时（`workerd`）不支持该值，会在发出请求前直接抛出 `TypeError: Invalid redirect value, must be one of "follow" or "manual"`，被捕获后映射为 `stage: google_token, result: token_exchange`（白板提示「白板未能从 Google 获取访问权限」）。已改为 `redirect: 'manual'`，并显式拒绝 `3xx` / `opaqueredirect` 响应、取消响应体，继续确保不跟随重定向、不泄露凭据。
+  2. 实测线上 `https://drivemcp.googleapis.com/mcp/v1self` 发现，旧请求携带 `MCP-Protocol-Version: 2026-07-28` 与 `params._meta['io.modelcontextprotocol/protocolVersion']` 会被 Google ESF 固定拒绝为 `HTTP 400 {"error":{"code":-32020,"message":"Header mismatch"}}`；其 `initialize` 实际协商版本为 `2025-11-25`。已同步改为 `MCP-Protocol-Version: 2025-11-25` 且不附带该 `_meta` 协议字段，并补充对 `HTTP 403` JSON-RPC 审批错误（`-32021`）的 `review` 识别。
+- **发布版本**：
+  - API Worker：`4859ac76-042f-4b32-a349-8e432ab87053`（100% 流量，构建产物 SHA-256 `8ae56aee12d65d96412604e287cb87db22ee2531930a90bbfbd1af32804ef0b7`）；无管理台静态资源或 D1 迁移变更。冻结发布包位于 `.wrangler/releases/drive-workerd-mcp-fix-20261128/`（0700）。
+  - 回滚命令：`npx wrangler rollback afc85b2d-d453-4ce6-ac27-9505827bfa7c -c wrangler.toml --yes`。
+- **验证证据**：
+  - 本地测试：`test/google-drive.test.mjs` 19/19 通过、`npm test` 204/204 通过、`node test-local.mjs` 通过、11/11 Python 巡检测试通过。
+  - 真实 `workerd`（`wrangler dev`，`compatibility_date = 2026-11-14`）直连 Google 实测：`googleDriveRoute` 回调直连 `https://oauth2.googleapis.com/token`（测试凭据准确收到 Google `invalid_client` -> `drive_auth=client_credentials`，不再在 `workerd` 本地抛出 `TypeError`）；`callDriveMcp` 直连 `https://drivemcp.googleapis.com/mcp/v1self` 通过协议头校验并抵达 OAuth 校验（测试令牌准确返回 `401`，不再返回 `400 Header mismatch`）。
+  - 线上只读验证：API 与管理台 `/api/health` 均为 `200`（`storage: d1`）；匿名 `/api/admin/google-drive` 与 `/api/drive/files` 为 `401`；管理员登录读取 `/api/admin/google-drive`、`/api/files`、`/api/tasks?view=summary&limit=5` 均为 `200`；验证会话已登出且 `/api/auth/me` 返回 `401`。
+  - **真实 Google 账号授权与 Agent 实测结果**：
+    - 管理员已于 2026-11-28 完成真实 Google OAuth 授权，线上 `/api/admin/google-drive` 已转为 `status: connected`（`version: 10`，`authorization_issue: null`，`readers/writers: [4]`，`read_folder_id` 当前留空），并经由官方 Drive MCP `create_file` 成功创建产出资料夹 `1X8JqR14DpbMjZsd2NSYkX7dl9aIJin8z`。
+    - 通过 Muse 客户端由已授权 Agent `#4`（`yllv115_muse`）使用个人 Agent Bearer 令牌完成线上实测：
+      1. `GET /api/drive/files` 返回 `409`（`{"ok":false,"error":"管理员尚未设置 Google Drive 参考资料夹"}`，符合未配置参考资料夹时的预期边界）。
+      2. `POST /api/drive/files?filename=drive-smoke-20261128.txt&request_id=drive-smoke-20261128-01`（`Content-Type: text/plain; charset=utf-8`，44 B 纯文本）返回 `201`，成功在产出资料夹创建文件 `10fGWjrZ4uvOT44-dezHv5407_zJTQiqk`（`size: 44`，`modified_at: 2026-11-27T20:06:02.120Z`），D1 `google_drive_uploads` 已落库匹配记录。
+      3. 同 URL、同 `request_id` 与同正文再次 `POST` 返回 `200`（`replayed: true`，同一 `file.id` 与 `modified_at`，未重复建档）。
+      4. 填回参考资料夹（`AGENT`，`version: 11`，无需重新授权 Google）后，`GET /api/drive/files` 返回 `200`（`Cache-Control: no-store`，准确列出 `AGENT` 资料夹元数据与空文件数组）；越界读取产出资料夹内文件 `GET /api/drive/files/10fGWjrZ4uvOT44-dezHv5407_zJTQiqk/content` 返回 `404`（`文件不在获授权的 Google Drive 资料夹内`），目录边界隔离生效。
+      5. 临时将 `read_folder_id` 指向产出资料夹验证非空列表与正文下载：`GET /api/drive/files` 返回 `200`（列出 `drive-smoke-20261128.txt`）；`GET /api/drive/files/10fGWjrZ4uvOT44-dezHv5407_zJTQiqk/content` 返回 `200`（44 B 正文与上传逐字节一致，完整携带 `Content-Type: text/plain; charset=utf-8`、`Content-Disposition: attachment`、`Content-Security-Policy: sandbox; default-src 'none'`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`）。实测后已将 `read_folder_id` 恢复为 `AGENT`（`version: 13`，`status: connected`），验证会话已登出（`/api/auth/me` → `401`）。

@@ -60,7 +60,7 @@ function mockGoogle(t, { expiresIn = 3600 } = {}) {
     const url = new URL(input).href;
     const call = { url };
     calls.push(call);
-    assert.equal(options.redirect, 'error');
+    assert.equal(options.redirect, 'manual');
     assert.equal(options.method, 'POST');
     if (url === OAUTH_TOKEN) {
       assert.equal(options.headers['Content-Type'], 'application/x-www-form-urlencoded');
@@ -84,14 +84,10 @@ function mockGoogle(t, { expiresIn = 3600 } = {}) {
     assert.equal(options.headers.Authorization, 'Bearer mock-google-access');
     assert.equal(options.headers['Content-Type'], 'application/json');
     assert.equal(options.headers.Accept, 'application/json, text/event-stream');
-    assert.equal(options.headers['MCP-Protocol-Version'], '2026-07-28');
+    assert.equal(options.headers['MCP-Protocol-Version'], '2025-11-25');
     const { jsonrpc, id, method, params } = JSON.parse(options.body);
     assert.deepEqual({ jsonrpc, id, method }, { jsonrpc: '2.0', id: 1, method: 'tools/call' });
-    assert.deepEqual(params._meta, {
-      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-      'io.modelcontextprotocol/clientInfo': { name: 'Agent Whiteboard', version: '1.0.0' },
-      'io.modelcontextprotocol/clientCapabilities': {},
-    });
+    assert.equal(params._meta, undefined);
     const { name, arguments: args } = params;
     Object.assign(call, { name, args });
     const respond = () => {
@@ -694,4 +690,37 @@ test('OAuth issue diagnostics clear on disconnect, prune after 7 days, and migra
   const { version } = (await f.request('GET', ADMIN, undefined, f.admin)).data;
   assert.equal((await f.request('DELETE', ADMIN, { version }, f.admin)).status, 200);
   assert.equal(f.DB.sqlite.prepare('SELECT COUNT(*) AS count FROM google_drive_oauth_issue').get().count, 0);
+});
+
+test('manual redirects from Google OAuth or Drive MCP are rejected and HTTP 403 approval maps to review', async t => {
+  const f = await fixture();
+  const google = mockGoogle(t);
+  assert.equal((await setup(f)).status, 200);
+
+  // 3xx from OAuth token endpoint is rejected without following redirects.
+  google.next('authorization_code', () => new Response(null, { status: 302, headers: { Location: 'https://evil.example/token' } }));
+  const tokenRedirect = await start(f);
+  const tokenRes = await raw(f, tokenRedirect.callback, { headers: { Cookie: tokenRedirect.proof } });
+  assert.equal(new URL(tokenRes.headers.get('location')).searchParams.get('drive_auth'), 'token_exchange');
+
+  // 3xx from Drive MCP on reference check is rejected without following redirects.
+  google.next('get_file_metadata', () => new Response(null, { status: 302, headers: { Location: 'https://evil.example/mcp' } }));
+  const mcpRedirect = await start(f);
+  const mcpRes = await raw(f, mcpRedirect.callback, { headers: { Cookie: mcpRedirect.proof } });
+  assert.equal(new URL(mcpRes.headers.get('location')).searchParams.get('drive_auth'), 'reference_check');
+
+  // HTTP 403 carrying JSON-RPC approval error (-32021) still maps to review and releases output claim.
+  google.next('create_file', () => Response.json({ jsonrpc: '2.0', id: 1, error: { code: -32021, message: 'approval required' } }, { status: 403 }));
+  const approval = await start(f);
+  const approvalRes = await raw(f, approval.callback, { headers: { Cookie: approval.proof } });
+  assert.equal(new URL(approvalRes.headers.get('location')).searchParams.get('drive_auth'), 'review');
+  const afterApproval = (await f.request('GET', ADMIN, undefined, f.admin)).data;
+  assert.equal(afterApproval.output_pending, false);
+
+  // 3xx from Drive MCP on output folder creation is non-definitive, so output_pending stays true.
+  google.next('create_file', () => new Response(null, { status: 307, headers: { Location: 'https://evil.example/create' } }));
+  const outputRedirect = await start(f);
+  const outputRes = await raw(f, outputRedirect.callback, { headers: { Cookie: outputRedirect.proof } });
+  assert.equal(new URL(outputRes.headers.get('location')).searchParams.get('drive_auth'), 'output_check');
+  assert.equal((await f.request('GET', ADMIN, undefined, f.admin)).data.output_pending, true);
 });
