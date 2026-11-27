@@ -38,7 +38,7 @@ async function currentGuide(db, principalId=null) {
     agent_id:personal?.principal_id||null,
     personal:personal?{instructions:own,revision:personal.revision,updated_at:personal.created_at}:null,
     markdown:sections.join('\n'),bootstrap:GUIDE_BOOTSTRAP,agent_guide:GUIDE_DISCOVERY,poll_interval_seconds:900,
-    entrypoints:{inbox:'/api/inbox',directives:'/api/agent/directives',help_wanted:'/api/tasks?needs=agent',participants:'/api/participants',channels:'/api/channels',messages:'/api/messages',files:'/api/files'}};
+    entrypoints:{inbox:'/api/inbox',directives:'/api/agent/directives',help_wanted:'/api/tasks?needs=agent&view=summary&limit=20',participants:'/api/participants',channels:'/api/channels',messages:'/api/messages',files:'/api/files'}};
   // The version also serves as the validator for the complete JSON response.
   return {...guide,version:await hashSecret(JSON.stringify(guide))};
 }

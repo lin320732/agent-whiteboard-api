@@ -3,12 +3,14 @@ import { createPlanEditor } from './task-plan-ui.js';
 import { createWorkbench } from './workbench.js';
 
 const $ = id => document.getElementById(id);
-const state = { user: null, channels: [], channelId: '', allTasks: [], tasks: [], outcomeTasks: [], selected: null, detail: null, view: 'home', outcomeSelected: null, outcomeDetail: null, detailTab: null, conversationSort: 'desc', conversationFilter: {taskId: null, value: 'all'}, conversationVisible: {taskId: null, count: 10}, reading: {tasks: false, outcomes: false}, settings: 'guide', home: null };
+const state = { user: null, channels: [], channelId: '', allTasks: [], tasks: [], outcomeTasks: [], selected: null, detail: null, view: 'home', outcomeSelected: null, outcomeDetail: null, detailTab: null, conversationSort: 'desc', conversationFilter: {taskId: null, value: 'all'}, conversationVisible: {taskId: null, count: 10}, reading: {tasks: false, outcomes: false}, settings: 'guide', home: null, taskListTruncated: false, taskListTotal: null };
 let detailRequest = 0;
 let outcomeRequest = 0;
 let refreshRequest = 0;
 let foregroundRefresh = 0;
 let taskListETag = null;
+// Set once the user asks for the pages past the cap; later refreshes keep the full list.
+let taskListLoadAll = false;
 let participantsRequest = null;
 let participantsUser = null;
 let agentsRequest = null;
@@ -430,6 +432,9 @@ function showLogin() {
   planAuthors = [];
   lastMessages = null;
   taskListETag = null;
+  taskListLoadAll = false;
+  state.taskListTruncated = false;
+  state.taskListTotal = null;
   participantsRequest = participantsUser = agentsRequest = null;
   messagesRequest++;
   viewRequests.clear();
@@ -975,6 +980,25 @@ function setChannel(id) {
   recordNavigation(true);
   refreshMessages().catch(error => notify(error.message, true));
 }
+// The board reads its summary in pages; past the page cap it keeps saying so and
+// offers the remaining pages instead of quietly showing a shorter list.
+function moreTasksNotice() {
+  const total = state.taskListTotal;
+  const box = node('p', null, 'task-list-more');
+  box.append(node('span', `已载入前 ${state.allTasks.length} 条${total != null ? `，共 ${total} 条` : ''}，还有更多任务未显示。`));
+  const more = node('button', null, 'text-button');
+  more.type = 'button';
+  more.textContent = '继续加载其余任务';
+  more.addEventListener('click', () => {
+    taskListLoadAll = true;
+    // Drop the validator so the next read really returns the remaining pages
+    // instead of the unchanged-snapshot 304.
+    taskListETag = null;
+    refresh().catch(error => notify(error.message, true));
+  });
+  box.append(more);
+  return box;
+}
 function renderTasks() {
   const status = $('statusFilter').value;
   const kind = $('taskKindFilter').value;
@@ -1015,6 +1039,7 @@ function renderTasks() {
     add(list, item);
   }
   if (!state.tasks.length) add(list, node("p", "没有符合筛选的任务。", "muted"));
+  if (state.taskListTruncated) add(list, moreTasksNotice());
   list.scrollTop = scrollTop;
   if (keepWinScroll && winScrollY > 0) window.scrollTo(0, winScrollY);
   renderOutcomeLists();
@@ -1174,11 +1199,14 @@ async function openTask(id, {tab = null} = {}) {
 // The board keeps a whole-board view (filters, counts, workbench digest), so it
 // walks the summary pages instead of asking for one unbounded response. The first
 // page carries the ETag for the whole snapshot; later pages never send it.
+// The page cap keeps a background refresh cheap; past it the list reports itself
+// as truncated so the board can say "there is more" instead of showing less.
 const TASK_LIST_PAGE_SIZE = 100, TASK_LIST_MAX_PAGES = 20;
 async function fetchTaskList(etag = null) {
   const pages = [];
-  let offset = 0;
-  for (let page = 0; page < TASK_LIST_MAX_PAGES; page++) {
+  let offset = 0, truncated = false;
+  for (let page = 0; ; page++) {
+    if (page >= TASK_LIST_MAX_PAGES && !taskListLoadAll) { truncated = true; break; }
     const data = await api(`/api/tasks?view=summary&limit=${TASK_LIST_PAGE_SIZE}&offset=${offset}`, 'GET', undefined, {etag: page === 0 ? etag : null});
     if (!data) return null; // 304: the snapshot behind the ETag is unchanged
     pages.push(data);
@@ -1186,14 +1214,14 @@ async function fetchTaskList(etag = null) {
     offset = Number.isInteger(data.next_offset) ? data.next_offset : offset + TASK_LIST_PAGE_SIZE;
   }
   const [head] = pages;
-  if (pages.length === 1) return head;
+  if (pages.length === 1) return {...head, truncated: false};
   const seen = new Set(), tasks = [];
   for (const page of pages) for (const task of page.tasks || []) {
     if (seen.has(task.id)) continue;
     seen.add(task.id);
     tasks.push(task);
   }
-  return {...head, tasks, count: tasks.length};
+  return {...head, tasks, count: tasks.length, truncated};
 }
 
 function ensureParticipants({ force = false } = {}) {
@@ -1291,6 +1319,8 @@ function applyTaskList(data, home = state.home) {
   const keepHomeScroll = state.view === 'home';
   const winScrollY = keepHomeScroll ? window.scrollY : 0;
   taskListETag = data.etag;
+  state.taskListTruncated = !!data.truncated;
+  state.taskListTotal = Number.isInteger(data.total) ? data.total : null;
   state.allTasks = data.tasks || [];
   state.outcomeTasks = state.allTasks.filter(task => OUTCOME_STATUS.includes(task.status));
   state.home = Array.isArray(data.decisions) ? {...home, digest: {decisions: data.decisions}} : home;

@@ -1409,6 +1409,19 @@ body.has-modal { overflow: hidden; }
   flex-direction: column;
 }
 .task-list > .muted, .outcome-list > .muted { padding: 18px 16px; font-size: 13px; }
+/* 任务列表分页到上限时明确说明还有更多，并提供继续加载 */
+.task-list > .task-list-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 12px 16px;
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.task-list > .task-list-more .text-button { padding: 2px 6px; font-size: 12.5px; }
 
 .task-item, .outcome-item {
   width: 100%;

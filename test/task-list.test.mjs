@@ -13,9 +13,9 @@ async function readJSON(f, path, auth = f.admin, extra = {}) {
   return { status: response.status, headers: response.headers, data: await response.json() };
 }
 
-// Counts every statement and round trip the worker sends to D1.
+// Counts every statement, round trip and row the worker sends to D1.
 function countingDatabase(f) {
-  const stats = { statements: 0, roundTrips: 0 };
+  const stats = { statements: 0, roundTrips: 0, rows: 0 };
   return {
     stats,
     db: {
@@ -24,11 +24,24 @@ function countingDatabase(f) {
         const statement = f.DB.prepare(sql);
         for (const name of ['first', 'all', 'run']) {
           const original = statement[name].bind(statement);
-          statement[name] = (...args) => { stats.roundTrips++; return original(...args); };
+          statement[name] = (...args) => {
+            stats.roundTrips++;
+            const result = original(...args);
+            if (name === 'all') return Promise.resolve(result).then(value => { stats.rows += value.results.length; return value; });
+            if (name === 'first') return Promise.resolve(result).then(row => { stats.rows += row == null ? 0 : 1; return row; });
+            return result;
+          };
         }
         return statement;
       },
-      batch(statements) { stats.statements += statements.length; stats.roundTrips++; return f.DB.batch(statements); },
+      batch(statements) {
+        stats.statements += statements.length;
+        stats.roundTrips++;
+        return f.DB.batch(statements.map(statement => ({
+          ...statement,
+          execute() { const result = statement.execute(); stats.rows += result?.results?.length || 0; return result; },
+        })));
+      },
       exec() { assert.fail('a list read must not initialize or migrate the schema'); },
     },
   };
@@ -66,6 +79,33 @@ test('view=summary accepts Agent and human bearer tokens and keeps session behav
   // The legacy shared key stays read-only but can read the list.
   const legacy = await readJSON(f, '/api/tasks?view=summary', { Authorization: 'Bearer test-legacy' });
   assert.equal(legacy.status, 200);
+});
+
+test('the summary validator separates a board session from a personal Bearer token', async () => {
+  const f = await fixture();
+  const created = await f.request('POST', '/api/admin/users', { username: 'second', name: '第二管理员', role: 'admin' }, f.admin);
+  assert.equal(created.status, 201);
+  const login = await f.request('POST', '/api/auth/login', { username: 'second', password: created.data.password });
+  assert.equal(login.status, 200);
+  const session = { Cookie: login.cookie.split(';')[0], Origin: 'https://board.test' };
+  const bearer = { Authorization: `Bearer ${created.data.muse_token}` };
+  // `decisions` is built only for a board session (permit(principal,'admin')).
+  f.DB.sqlite.prepare("INSERT INTO work_issues (task_id,author_id,text,severity,state,created_at) VALUES (1,1,'需要管理员决定','blocking','disputed',?)")
+    .run(new Date().toISOString());
+
+  const asSession = await readJSON(f, '/api/tasks?view=summary', session);
+  const asBearer = await readJSON(f, '/api/tasks?view=summary', bearer);
+  assert.equal(asSession.status, 200);
+  assert.equal(asBearer.status, 200);
+  assert.deepEqual(asSession.data.decisions, [{ task_id: 1, status: 'disputed' }]);
+  assert.deepEqual(asBearer.data.decisions, [], 'the Bearer body never carries session-only decisions');
+  const sessionTag = asSession.headers.get('etag'), bearerTag = asBearer.headers.get('etag');
+  assert.ok(sessionTag && bearerTag);
+  assert.notEqual(sessionTag, bearerTag, 'one account must not share a validator across authentication methods');
+  assert.equal((await read(f, '/api/tasks?view=summary', session, { 'If-None-Match': sessionTag })).status, 304);
+  assert.equal((await read(f, '/api/tasks?view=summary', bearer, { 'If-None-Match': sessionTag })).status, 200,
+    'a Bearer request must not receive the session body through a 304');
+  assert.equal((await read(f, '/api/tasks?view=summary', bearer, { 'If-None-Match': bearerTag })).status, 304);
 });
 
 test('the summary is a list projection and detail stays on GET /api/tasks/:id', async () => {
@@ -222,6 +262,102 @@ test('needs=agent pages after the collaboration filter', async () => {
   for (const { data } of [first, second, last, rest]) {
     for (const task of data.tasks) assert.equal(task.verify_readiness.ready, false);
   }
+});
+
+// Open tasks that want another Agent, inserted straight into D1 to keep the board
+// large without one request per task.
+function seedOpenTasks(f, count) {
+  const db = f.DB.sqlite, stamp = new Date('2026-11-27T00:00:00Z').toISOString();
+  const insert = db.prepare("INSERT INTO tasks (channel_id,title,detail,status,type,created_at,updated_at) VALUES (1,?,?,'open','research',?,?)");
+  for (let index = 0; index < count; index++) insert.run(`待认领任务 ${index}`, '说明', stamp, stamp);
+}
+// Open tasks whose schedule has not started: candidates for needs=agent that are
+// not matches, so a page has to skip them.
+function seedWaitingTasks(f, count) {
+  const db = f.DB.sqlite, stamp = new Date('2026-11-27T00:00:00Z').toISOString();
+  const startAt = new Date(Date.now() + 7 * 86400000).toISOString();
+  const insertTask = db.prepare("INSERT INTO tasks (channel_id,title,detail,status,type,created_at,updated_at) VALUES (1,?,?,'open','research',?,?)");
+  const insertPlan = db.prepare(`INSERT INTO task_plans (task_id,goal,collaboration,acceptance_json,schedule_json,delivery_json,revision,updated_at)
+    VALUES (?,'research','open',?,?,?,1,?)`);
+  for (let index = 0; index < count; index++) {
+    const id = Number(insertTask.run(`等待中的任务 ${index}`, '说明', stamp, stamp).lastInsertRowid);
+    insertPlan.run(id, JSON.stringify({ criteria: '验收', min_sources: 2 }),
+      JSON.stringify({ kind: 'once', start_at: startAt }), JSON.stringify({ format: 'text' }), stamp);
+  }
+}
+
+test('paged needs=agent keeps the exact filter order and reports the total it could reach', async () => {
+  const f = await fixture();
+  await read(f, '/api/tasks?view=summary'); // install the revision bookkeeping once
+  seedOpenTasks(f, 60); // 63 open tasks that all want another Agent
+  const all = (await readJSON(f, '/api/tasks?needs=agent&view=summary', f.host.auth)).data;
+  assert.equal(all.total, 63);
+  const ids = all.tasks.map(task => task.id);
+
+  // The page is the same slice of the same filtered list as before. A scan that
+  // stops early says it does not know the match count instead of guessing it.
+  const page = (await readJSON(f, '/api/tasks?needs=agent&view=summary&limit=5', f.host.auth)).data;
+  assert.deepEqual(page.tasks.map(task => task.id), ids.slice(0, 5));
+  assert.equal(page.total, null);
+  assert.equal(page.has_more, true);
+  assert.equal(page.next_offset, 5);
+
+  // The last page reaches the end of the candidates, so the total is exact again.
+  const last = (await readJSON(f, '/api/tasks?needs=agent&view=summary&limit=10&offset=58', f.host.auth)).data;
+  assert.deepEqual(last.tasks.map(task => task.id), ids.slice(58));
+  assert.equal(last.total, 63);
+  assert.equal(last.has_more, false);
+  assert.equal(last.next_offset, null);
+
+  // Walking every page yields exactly the unpaged list, with no gap or repeat.
+  const paged = [];
+  for (let offset = 0; offset < 63; offset += 20) {
+    const step = (await readJSON(f, `/api/tasks?needs=agent&view=summary&limit=20&offset=${offset}`, f.host.auth)).data;
+    paged.push(...step.tasks.map(task => task.id));
+    if (!step.has_more) break;
+  }
+  assert.deepEqual(paged, ids);
+});
+
+test('a paged needs=agent poll reads rows for its page, not for the whole open set', async () => {
+  const small = await fixture();
+  await read(small, '/api/tasks?view=summary');
+  seedOpenTasks(small, 60);
+  const large = await fixture();
+  await read(large, '/api/tasks?view=summary');
+  seedOpenTasks(large, 600);
+  const path = '/api/tasks?needs=agent&view=summary&limit=20';
+  const a = await measured(small, path, small.host.auth);
+  const b = await measured(large, path, large.host.auth);
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  assert.equal(JSON.parse(a.text).tasks.length, 20);
+  assert.equal(JSON.parse(b.text).tasks.length, 20);
+  assert.equal(b.stats.rows, a.stats.rows, 'ten times the open tasks must not read more rows');
+  assert.equal(b.stats.statements, a.stats.statements);
+  assert.equal(b.stats.roundTrips, a.stats.roundTrips);
+  // Without a limit the request still reads every candidate, as before; this is
+  // the contrast that shows the paged request is the one that changed.
+  const unpagedSmall = await measured(small, '/api/tasks?needs=agent&view=summary', small.host.auth);
+  const unpagedLarge = await measured(large, '/api/tasks?needs=agent&view=summary', large.host.auth);
+  assert.ok(unpagedLarge.stats.rows > unpagedSmall.stats.rows * 5);
+});
+
+test('paged needs=agent widens its window when the newest candidates do not want help', async () => {
+  const f = await fixture();
+  await read(f, '/api/tasks?view=summary');
+  seedWaitingTasks(f, 120); // newest candidates: open, but scheduled to start later
+  const all = (await readJSON(f, '/api/tasks?needs=agent&view=summary', f.host.auth)).data;
+  assert.deepEqual(all.tasks.map(task => task.id), [3, 2, 1]);
+  assert.equal(all.total, 3);
+  const page = (await readJSON(f, '/api/tasks?needs=agent&view=summary&limit=2', f.host.auth)).data;
+  assert.deepEqual(page.tasks.map(task => task.id), [3, 2]);
+  assert.equal(page.total, 3, 'the scan reached the end of the candidates');
+  assert.equal(page.has_more, true);
+  assert.equal(page.next_offset, 2);
+  const rest = (await readJSON(f, '/api/tasks?needs=agent&view=summary&limit=2&offset=2', f.host.auth)).data;
+  assert.deepEqual(rest.tasks.map(task => task.id), [1]);
+  assert.equal(rest.has_more, false);
 });
 
 test('q searches titles and descriptions and rejects unusable parameters', async () => {

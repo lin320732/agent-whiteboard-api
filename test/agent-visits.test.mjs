@@ -30,6 +30,35 @@ test('each verified Agent arrival is recorded, including guide 304, health and d
   assert.equal(rows(f).length,6,'Administrator reads must not become Agent arrivals');
 });
 
+test('an Agent that only polls the summary still records one arrival per request',async()=>{
+  const f=await fixture();
+  assert.equal(rows(f).length,0);
+  const summary='/api/tasks?needs=agent&view=summary&limit=20';
+  const first=await worker.fetch(new Request(`https://board.test${summary}`,{headers:f.host.auth}),f.env,{});
+  assert.equal(first.status,200);
+  const etag=first.headers.get('ETag');
+  assert.ok(etag);
+  assert.equal(rows(f).length,1,'one summary poll is one arrival, not two');
+  assert.equal(rows(f)[0].agent_id,f.host.id);
+  let agents=(await f.request('GET','/api/admin/agents',undefined,f.admin)).data.accounts;
+  assert.equal(agents.find(row=>row.id===f.host.id).last_seen_at,rows(f)[0].visited_at,'the summary poll updates the arrival time the board shows');
+
+  // A conditional poll that answers 304 is still an arrival: the Agent is alive.
+  const second=await worker.fetch(new Request(`https://board.test${summary}`,{headers:{...f.host.auth,'If-None-Match':etag}}),f.env,{});
+  assert.equal(second.status,304);
+  assert.equal(rows(f).length,2,'a 304 summary poll records exactly one arrival');
+
+  // A round that reads the summary and then a detail records one row per request.
+  await f.request('GET','/api/tasks/1',undefined,f.host.auth);
+  assert.equal(rows(f).length,3);
+  agents=(await f.request('GET','/api/admin/agents',undefined,f.admin)).data.accounts;
+  assert.equal(agents.find(row=>row.id===f.host.id).last_seen_at,rows(f).at(-1).visited_at);
+
+  // A board session reading the same summary is not an Agent arrival.
+  await f.request('GET',summary,undefined,f.admin);
+  assert.equal(rows(f).length,3,'only verified Agent tokens record arrivals');
+});
+
 test('anonymous, invalid, shared, human and revoked credentials cannot invent Agent visits',async()=>{
   const f=await fixture();
   for(const auth of [{},{Authorization:'Bearer bad-token'},{Authorization:'Bearer test-legacy'},f.admin]) await f.request('GET','/api/tasks?agent=Host',undefined,{...auth,'User-Agent':'Host','X-Agent-Id':String(f.host.id)});

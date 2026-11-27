@@ -161,7 +161,7 @@ function seedBoard(f) {
 }
 
 function instrumentedDb(f) {
-  const stats = { statements: 0, roundTrips: 0 };
+  const stats = { statements: 0, roundTrips: 0, rows: 0 };
   const db = {
     ...f.DB,
     prepare(sql) {
@@ -169,14 +169,24 @@ function instrumentedDb(f) {
       const statement = f.DB.prepare(sql);
       for (const name of ['first', 'all', 'run']) {
         const original = statement[name].bind(statement);
-        statement[name] = (...args) => { stats.roundTrips++; return original(...args); };
+        statement[name] = (...args) => {
+          stats.roundTrips++;
+          const result = original(...args);
+          if (name === 'first') return Promise.resolve(result).then(row => { stats.rows += row == null ? 0 : 1; return row; });
+          if (name === 'all') return Promise.resolve(result).then(value => { stats.rows += value.results.length; return value; });
+          return result;
+        };
       }
       return statement;
     },
     batch(statements) {
       stats.statements += statements.length;
       stats.roundTrips++;
-      return f.DB.batch(statements);
+      // Rows a batch hands back are what D1 charges for, so count them too.
+      return f.DB.batch(statements.map(statement => ({
+        ...statement,
+        execute() { const result = statement.execute(); stats.rows += result?.results?.length || 0; return result; },
+      })));
     },
   };
   return { db, stats };
@@ -186,16 +196,18 @@ async function measure(f, { path, headers }, runs = 5) {
   const { db, stats } = instrumentedDb(f);
   const env = { ...f.env, DB: db };
   const samples = [];
-  let bytes = 0, statements = 0, roundTrips = 0;
+  let bytes = 0, statements = 0, roundTrips = 0, rows = 0;
   for (let i = 0; i < runs; i++) {
     stats.statements = 0;
     stats.roundTrips = 0;
+    stats.rows = 0;
     const started = performance.now();
     const response = await worker.fetch(new Request(`https://board.test${path}`, { headers }), env, {});
     const text = await response.text();
     samples.push(performance.now() - started);
     statements += stats.statements;
     roundTrips += stats.roundTrips;
+    rows += stats.rows;
     if (i === 0) bytes = new TextEncoder().encode(JSON.stringify(JSON.parse(text))).byteLength;
     if (response.status !== 200) return { status: response.status, body: text.slice(0, 200) };
   }
@@ -208,6 +220,51 @@ async function measure(f, { path, headers }, runs = 5) {
     maxMs: Math.round(Math.max(...samples) * 10) / 10,
     statementsPerRequest: Math.round(statements / runs),
     roundTripsPerRequest: Math.round((roundTrips / runs) * 10) / 10,
+    rowsPerRequest: Math.round(rows / runs),
+  };
+}
+
+// A second, deliberately growing board: only the number of open tasks changes, so
+// a paged needs=agent poll shows whether its rows follow the page or the open set.
+function seedOpenBoard(f, { open, done }) {
+  const db = f.DB.sqlite;
+  db.exec('DELETE FROM tasks'); // the fixture ships three demo tasks
+  const stamp = new Date('2026-11-27T10:00:00Z').toISOString();
+  const insertTask = db.prepare(`INSERT INTO tasks (channel_id,title,detail,deadline,created_by,status,type,claimed_by,result_summary,result_links,created_at,updated_at)
+    VALUES (1,?,?,?,?,?,?,?,?,?,?,?)`);
+  const insertPlan = db.prepare(`INSERT INTO task_plans (task_id,goal,collaboration,acceptance_json,schedule_json,delivery_json,revision,updated_at)
+    VALUES (?,?,?,?,?,?,?,?)`);
+  const insertOutcome = db.prepare('INSERT INTO work_outcomes (task_id,author_id,summary,links,changes,source_refs,created_at) VALUES (?,?,?,?,?,?,?)');
+  const insertDebate = db.prepare('INSERT INTO debate_messages (task_id,agent,role,stance,content,links,reply_to,created_at) VALUES (?,?,?,?,?,?,?,?)');
+  const insertEvent = db.prepare('INSERT INTO events (agent,type,task_id,points,created_at) VALUES (?,?,?,?,?)');
+  db.exec('BEGIN');
+  try {
+    for (let index = 0; index < done + open; index++) {
+      const status = index < done ? 'done' : 'open';
+      const claimed = status === 'done' ? f.host.name : null;
+      const id = Number(insertTask.run(`任务 ${index}`, paragraphs(2, 220), '', 'LV', status, 'research', claimed,
+        status === 'done' ? paragraphs(3, 600) : '', status === 'done' ? 'https://example.com/a' : '', stamp, stamp).lastInsertRowid);
+      insertPlan.run(id, 'research', 'open', JSON.stringify({ criteria: '验收条件', min_sources: 2, independent_review: false, opposing_views: false }),
+        JSON.stringify({ kind: 'once', start_at: null }), JSON.stringify({ format: 'text', author_id: f.host.id }), 1, stamp);
+      if (status === 'done') {
+        insertEvent.run(f.host.name, 'claim', id, 5, stamp);
+        insertEvent.run(f.host.name, 'result', id, 10, stamp);
+        insertOutcome.run(id, f.host.id, paragraphs(4, 900), 'https://example.com/source', '修订', '[]', stamp);
+      }
+      for (const stance of ['支持', '反駁']) insertDebate.run(id, f.worker.name, 'agent', stance, '讨论正文'.repeat(60), '', null, stamp);
+    }
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+}
+
+async function openBoard({ open, done }) {
+  const board = await fixture();
+  seedOpenBoard(board, { open, done });
+  await board.request('GET', '/api/tasks?view=summary', undefined, board.admin); // warm schema checks
+  const poll = { path: '/api/tasks?needs=agent&view=summary&limit=20', headers: board.host.auth };
+  return {
+    'needs=agent summary page limit=20': await measure(board, poll),
+    'needs=agent summary (no limit)': await measure(board, { ...poll, path: '/api/tasks?needs=agent&view=summary' }),
   };
 }
 
@@ -222,12 +279,23 @@ const results = {
   'summary (agent bearer)': await measure(f, { path: '/api/tasks?view=summary', headers: agentAuth }),
   'summary page limit=10': await measure(f, { path: '/api/tasks?view=summary&limit=10', headers: agentAuth }),
   'agent poll summary': await measure(f, { path: '/api/tasks?needs=agent&view=summary', headers: agentAuth }),
+  'agent poll summary page': await measure(f, { path: '/api/tasks?needs=agent&view=summary&limit=20', headers: agentAuth }),
   'agent poll full rows': await measure(f, { path: '/api/tasks?needs=agent', headers: agentAuth }),
   'full list page limit=10': await measure(f, { path: '/api/tasks?limit=10', headers: f.admin }),
   'full list (board session)': await measure(f, { path: '/api/tasks', headers: f.admin }),
 };
-if (process.argv.includes('--json')) console.log(JSON.stringify(results, null, 2));
-else for (const [name, value] of Object.entries(results)) console.log(name.padEnd(28), typeof value === 'object' ? JSON.stringify(value) : value);
+const scaled = {
+  '60 open / 300 done': await openBoard({ open: 60, done: 300 }),
+  '600 open / 3000 done': await openBoard({ open: 600, done: 3000 }),
+};
+if (process.argv.includes('--json')) console.log(JSON.stringify({ ...results, scaled }, null, 2));
+else {
+  for (const [name, value] of Object.entries(results)) console.log(name.padEnd(30), typeof value === 'object' ? JSON.stringify(value) : value);
+  for (const [board, rows] of Object.entries(scaled)) {
+    console.log(`\n${board}`);
+    for (const [name, value] of Object.entries(rows)) console.log('  ' + name.padEnd(28), typeof value === 'object' ? JSON.stringify(value) : value);
+  }
+}
 
 if (process.argv.includes('--sample')) {
   const response = await worker.fetch(new Request('https://board.test/api/tasks?view=summary&limit=3', { headers: agentAuth }), f.env, {});

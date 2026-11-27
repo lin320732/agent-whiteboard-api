@@ -619,19 +619,17 @@ function projectDisplayNames(data, labels) {
   return data;
 }
 
-// Both list paths share one projection pass: /api/tasks keeps full rows, while
+// One window of the list: the tasks the query selects (SQL LIMIT/OFFSET, or every
+// candidate when the query has no limit) plus their contexts, enriched in place.
+// Both list paths share this projection pass: /api/tasks keeps full rows, while
 // view=summary keeps only the fields a list or an agent poll needs.
-async function listD1Tasks(env, query, principal, summaryAt = null) {
+async function readTaskListWindow(env, query, principal, summaryAt) {
   const summary = summaryAt !== null;
-  // needs=agent filters on the computed collaboration hint, so it pages after
-  // the contexts are built; everything else pages inside SQL.
-  const postFiltered = query.needs === "agent";
-  const sqlQuery = postFiltered ? {...query, limit: null} : query;
-  const { sql, args } = taskListWhere(sqlQuery, principal);
-  const pageArgs = sqlQuery.limit == null ? [] : [sqlQuery.limit, sqlQuery.offset];
-  const snapshot = summary ? await readTaskSummaryData(env.DB, sqlQuery, summaryAt, principal) : null;
+  const { sql, args } = taskListWhere(query, principal);
+  const pageArgs = query.limit == null ? [] : [query.limit, query.offset];
+  const snapshot = summary ? await readTaskSummaryData(env.DB, query, summaryAt, principal) : null;
   const results = snapshot ? snapshot.tasks
-    : (await env.DB.prepare(`SELECT * FROM tasks ${sql} ORDER BY id DESC${sqlQuery.limit == null ? "" : " LIMIT ? OFFSET ?"}`).bind(...args, ...pageArgs).all()).results;
+    : (await env.DB.prepare(`SELECT * FROM tasks ${sql} ORDER BY id DESC${query.limit == null ? "" : " LIMIT ? OFFSET ?"}`).bind(...args, ...pageArgs).all()).results;
   const people = snapshot ? snapshot.people : results.length ? (await env.DB.prepare("SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name,p.active,p.kind FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id").all()).results : [];
   let nextChangeAt = 0;
   const decisions = [];
@@ -663,19 +661,67 @@ async function listD1Tasks(env, query, principal, summaryAt = null) {
       }
     }));
   }
-  let matched = postFiltered ? results.filter(task => task.collaboration.help_wanted) : results;
-  const total = postFiltered ? matched.length
-    : snapshot ? snapshot.total
-    : query.limit == null ? matched.length
-    : Number((await env.DB.prepare(`SELECT COUNT(*) AS total FROM tasks ${sql}`).bind(...args).first())?.total || 0);
+  return {tasks: results, people, snapshot, nextChangeAt, decisions, where: {sql, args}};
+}
+
+// Paging after the filter: the page already holds the requested slice of the
+// matches, so the totals follow from the scan and the one lookahead match.
+const listPage = ({tasks, matched, offset, truncated}) => {
+  const total = truncated ? null : matched.length;
+  const hasMore = truncated || offset + tasks.length < matched.length;
+  return {tasks, total, offset, hasMore, nextOffset: hasMore ? offset + tasks.length : null};
+};
+
+// The needs=agent clause keeps every open task, not "tasks that still want
+// another Agent": that answer only exists after the collaboration hint is
+// computed. A paged request therefore pages after the filter, but fills its page
+// by walking candidates newest-first in bounded windows and stopping once it
+// holds the page plus one lookahead match — the number of rows read follows the
+// page, not the number of open tasks. A scan that stops early cannot know the
+// exact match count, so it reports total=null and lets has_more/next_offset page;
+// a scan that reaches the end of the candidates (every board that fits one
+// window, and the last page of any board) still reports the exact total.
+const NEEDS_AGENT_WINDOW = 50;
+async function listNeedsAgentTasks(env, query, principal, summaryAt = null) {
+  const summary = summaryAt !== null;
   const offset = query.limit == null ? 0 : query.offset;
-  if (postFiltered && query.limit != null) matched = matched.slice(offset, offset + query.limit);
-  const tasks = summary ? matched.map(projectTaskSummary) : matched;
+  const enough = query.limit == null ? Infinity : offset + query.limit + 1;
+  const matched = [], decisions = [];
+  let scanned = 0, nextChangeAt = 0, head = null, truncated = false;
+  let width = query.limit == null ? null : Math.max(offset + query.limit + 1, NEEDS_AGENT_WINDOW);
+  for (;;) {
+    const window = await readTaskListWindow(env, {...query, limit: width, offset: scanned}, principal, summaryAt);
+    head ??= window;
+    for (const task of window.tasks) if (task.collaboration.help_wanted) matched.push(task);
+    decisions.push(...window.decisions);
+    if (window.nextChangeAt && (!nextChangeAt || window.nextChangeAt < nextChangeAt)) nextChangeAt = window.nextChangeAt;
+    scanned += window.tasks.length;
+    if (width == null || window.tasks.length < width) break; // every candidate is read
+    if (matched.length >= enough) { truncated = true; break; }
+    width *= 2; // matches are sparse, so widen the next window
+  }
+  const page = query.limit == null ? matched : matched.slice(offset, offset + query.limit);
+  const tasks = summary ? page.map(projectTaskSummary) : page;
+  return {
+    tasks, decisions, nextChangeAt, ...listPage({tasks, matched, offset, truncated}),
+    ...(head?.snapshot?{revision:head.snapshot.revision,labels:labelsFromRows(head.people)}:{}),
+  };
+}
+
+async function listD1Tasks(env, query, principal, summaryAt = null) {
+  const summary = summaryAt !== null;
+  if (query.needs === "agent") return listNeedsAgentTasks(env, query, principal, summaryAt);
+  const read = await readTaskListWindow(env, query, principal, summaryAt);
+  const total = read.snapshot ? read.snapshot.total
+    : query.limit == null ? read.tasks.length
+    : Number((await env.DB.prepare(`SELECT COUNT(*) AS total FROM tasks ${read.where.sql}`).bind(...read.where.args).first())?.total || 0);
+  const offset = query.limit == null ? 0 : query.offset;
+  const tasks = summary ? read.tasks.map(projectTaskSummary) : read.tasks;
   const hasMore = offset + tasks.length < total;
   return {
-    tasks, decisions, nextChangeAt, total, offset,
+    tasks, decisions: read.decisions, nextChangeAt: read.nextChangeAt, total, offset,
     hasMore, nextOffset: hasMore ? offset + tasks.length : null,
-    ...(snapshot?{revision:snapshot.revision,labels:labelsFromRows(people)}:{}),
+    ...(read.snapshot?{revision:read.snapshot.revision,labels:labelsFromRows(read.people)}:{}),
   };
 }
 
@@ -697,7 +743,11 @@ async function boardTaskList(request, env, url, principal, revision) {
   const filters = [query.status, query.channelId, query.needs, query.q, query.limit, query.offset]
     .map(value => value === "" || value == null ? null : String(value));
   const filterKey = filters.some(value=>value!==null) ? await hashSecret(JSON.stringify(filters)) : "all";
-  const identity = `${principal.id ?? principal.kind ?? 'anon'}-${principal.role || ''}`;
+  // The validator names the authentication method as well as the principal: the
+  // same administrator reaches this list through a board session (which receives
+  // the session-only `decisions`) and through a personal Bearer token (which does
+  // not), so the two representations must never share a 304.
+  const identity = `${principal.id ?? principal.kind ?? 'anon'}-${principal.role || ''}-${principal.via || ''}`;
   const prefixFor = value => `"board-tasks-v1-${identity}-${filterKey}-${value}-`;
   const prefix = prefixFor(revision);
   const at = Date.now();
@@ -794,12 +844,16 @@ const businessWorker = {
     if (!useDb && !(env.TEST_MEMORY === "1" && ["localhost", "127.0.0.1"].includes(url.hostname))) return err("D1 暫時不可用，請稍後再試", 503);
 
     const principal = useDb ? await principalFor(request, env) : { kind: "test", role: "admin", name: "Local Test" };
-    if (wantsSummary && useDb) return boardTaskList(request,env,url,principal,boardRevision);
+    // Every verified Agent request records one arrival, whichever route answers it
+    // — including the summary list, which an Agent may be the only caller of. It is
+    // written once per request here, before routing, so the routes that later
+    // answer the same request never add a second record.
     if (useDb && principal?.kind === 'agent' && principal.via === 'bearer') {
       const visit = recordAgentVisit(env.DB, principal).catch(() => console.error('whiteboard-agent-visit-write-failed'));
       if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(visit);
       else await visit;
     }
+    if (wantsSummary && useDb) return boardTaskList(request,env,url,principal,boardRevision);
 
     // 健康檢查公開；業務資料和寫入均由 API Worker 逐請求校驗。
     if (path === "/" || path === "/api/health") {

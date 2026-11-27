@@ -62,7 +62,7 @@ async page => {
   if((await empty.locator('..').locator('.agent-presence').textContent())!=='近 '+30+' 天无到访记录')throw Error('Empty arrival statistics are incorrect');
   await empty.locator(':scope > summary').click();
   await empty.getByText('近 30 天没有已记录的到访。',{exact:true}).waitFor();
-  const disabled=page.locator('[data-agent-id="9"]');await disabled.locator(':scope > summary').click();await disabled.locator('time').waitFor();
+  const disabled=page.locator('[data-agent-id="9"]');await disabled.locator(':scope > summary').click();await disabled.locator('.agent-visit-list time').first().waitFor();
   await page.locator('#adminPanel').screenshot({path:'.playwright-cli/agent-visits-desktop.png'});
   await page.setViewportSize({width:390,height:844});
   await first.scrollIntoViewIfNeeded();
