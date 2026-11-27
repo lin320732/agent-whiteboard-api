@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {fixture} from './helpers.mjs';
+import {debateMessages, DEBATE_MESSAGES_SQL} from '../src/active-debate.js';
+import {replyTargets} from '../src/discussion-workflow.js';
 
 const indexes = [
   'challenges_task', 'supplements_task', 'events_task_type_agent',
@@ -102,4 +104,77 @@ test('legacy challenges still become issues while completed tasks stay untouched
   const completed = await f.request('GET', '/api/tasks/1', undefined, f.host.auth);
   assert.equal(completed.status, 200);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM work_issues').get().count, 1);
+});
+
+test('batched discussion authors and reply targets match the historical query, including ambiguous and inactive accounts', async () => {
+  const f=await fixture(),db=f.DB.sqlite;
+  const insert=db.prepare("INSERT INTO debate_messages(task_id,agent,role,stance,content,reply_to,created_at) VALUES (1,?,?,'支持','保留完整正文',?,'2026-11-26T00:00:00Z')");
+  const add=(name,role='agent',reply=null)=>Number(insert.run(name,role,reply).lastInsertRowid);
+  const recorded=add(f.host.name),legacy=add(f.worker.name),human=add(db.prepare('SELECT name FROM principals WHERE id=1').get().name,'human');
+  db.prepare('INSERT INTO active_debate_messages(message_id,task_id,author_id,content_key,base_message_id) VALUES (?,1,?,?,0)').run(recorded,f.host.id,'recorded');
+  db.prepare('UPDATE principals SET active=0 WHERE id=?').run(f.worker.id);
+  db.prepare("INSERT INTO principals(username,name,kind,role,active,created_at) VALUES ('duplicate','Host','agent','agent',1,'2026-11-26T00:00:00Z')").run();
+  db.prepare("INSERT INTO principals(username,name,kind,role,active,created_at) VALUES ('same-human','Worker','human','viewer',1,'2026-11-26T00:00:00Z')").run();
+  add(f.host.name); // Same-kind ambiguity cannot adopt this legacy message.
+  add('Unknown');
+  const merged=add(f.checker.name,'agent',human);
+  for(const target of [recorded,legacy,human]) db.prepare('INSERT INTO discussion_reply_targets(task_id,message_id,target_id) VALUES (1,?,?)').run(merged,target);
+  const original=db.prepare(`SELECT d.*,COALESCE(a.author_id,(SELECT MIN(p.id) FROM principals p WHERE p.name=d.agent AND p.kind=CASE WHEN d.role='human' THEN 'human' ELSE 'agent' END HAVING COUNT(*)=1)) AS author_id,
+    (SELECT json_group_array(r.target_id) FROM discussion_reply_targets r WHERE r.task_id=d.task_id AND r.message_id=d.id) AS reply_to_ids,
+    p.kind AS recorded_kind FROM debate_messages d LEFT JOIN active_debate_messages a ON a.message_id=d.id LEFT JOIN principals p ON p.id=a.author_id WHERE d.task_id=? ORDER BY d.id`).all(1).map(row=>({...row,reply_to_ids:replyTargets({...row,reply_to_ids:JSON.parse(row.reply_to_ids)})}));
+  const normalize=rows=>JSON.parse(JSON.stringify(rows));
+  assert.deepEqual(normalize(await debateMessages(f.DB,1)),normalize(original));
+  const people=db.prepare('SELECT id,name AS actor,kind FROM principals').all();
+  const messages=db.prepare(DEBATE_MESSAGES_SQL).all(1);
+  assert.deepEqual(normalize(await debateMessages(f.DB,1,people,messages)),normalize(original));
+  assert.equal(original.find(m=>m.id===legacy).author_id,f.worker.id,'inactive accounts remain attributable');
+  assert.equal(original.find(m=>m.id===human).author_id,1);
+  assert.equal(original[3].author_id,null,'ambiguous same-kind names remain unassigned');
+});
+
+test('Agent polling reads each discussion once and scopes acknowledgements without losing others reactions or pending replies', async () => {
+  const f=await fixture(),db=f.DB.sqlite,ids=[];
+  for(const type of ['research','active_debate']) {
+    const created=await f.request('POST','/api/tasks',{title:'巡检读取回归',type,...(type==='active_debate'?{plan:{schedule:{end_at:new Date(Date.now()+3600000).toISOString()}}}:{})},f.admin);
+    assert.equal(created.status,201);
+    const taskId=created.data.id;
+    const insert=db.prepare("INSERT INTO debate_messages(task_id,agent,role,stance,content,reply_to,created_at) VALUES (?,?,'agent','支持',?,?,?)");
+    const own=Number(insert.run(taskId,f.worker.name,'我的主张',null,new Date().toISOString()).lastInsertRowid);
+    const reply=Number(insert.run(taskId,f.checker.name,'尚待我回应的新证据',own,new Date().toISOString()).lastInsertRowid);
+    db.prepare('INSERT INTO discussion_message_reads(task_id,principal_id,message_id,created_at) VALUES (?,?,?,?)').run(taskId,f.host.id,reply,new Date().toISOString());
+    db.prepare('INSERT INTO discussion_reactions(task_id,message_id,principal_id,created_at) VALUES (?,?,?,?)').run(taskId,reply,f.host.id,new Date().toISOString());
+    ids.push({taskId,reply});
+  }
+  const prepare=f.DB.prepare.bind(f.DB);
+  let statements=[];
+  f.DB.prepare=sql=>{
+    const statement=prepare(sql),bind=statement.bind,entry={sql,args:[]};
+    statement.bind=function(...args){entry.args=args;return bind.apply(this,args);};
+    statements.push(entry);
+    return statement;
+  };
+  for(const path of ['/api/inbox','/api/tasks?needs=agent']) {
+    statements=[];
+    const response=await f.request('GET',path,undefined,f.worker.auth);
+    assert.equal(response.status,200,JSON.stringify(response.data));
+    assert.equal(statements.some(s=>s.sql==='SELECT * FROM discussion_message_reads WHERE task_id=?'),false);
+    for(const {taskId,reply} of ids) {
+      assert.equal(statements.filter(s=>s.sql===DEBATE_MESSAGES_SQL&&s.args[0]===taskId).length,1,'one discussion read per task per request');
+      const reads=statements.filter(s=>s.sql==='SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?'&&s.args[0]===taskId);
+      assert.equal(reads.length,1);
+      assert.deepEqual(reads[0].args,[taskId,f.worker.id]);
+      if(path==='/api/inbox') {
+        const item=response.data.items.find(i=>i.task_id===taskId&&i.action==='reply');
+        assert.ok(item,JSON.stringify(response.data));
+        assert.deepEqual(item.pending_reply_ids,[reply],'another Agent reading a reply does not consume my todo');
+      }
+    }
+  }
+  const detail=await f.request('GET',`/api/tasks/${ids[0].taskId}`,undefined,f.worker.auth);
+  assert.equal(detail.data.debate[1].content,'尚待我回应的新证据');
+  assert.deepEqual(detail.data.workflow.conversation.read_message_ids,[]);
+  assert.equal(detail.data.workflow.conversation.reactions[0].principal_id,f.host.id);
+  assert.equal(detail.data.workflow.conversation.reactions[0].mine,false);
+  const plan=db.prepare('EXPLAIN QUERY PLAN SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?').all(ids[0].taskId,f.worker.id).map(row=>row.detail).join(' ');
+  assert.match(plan,/SEARCH .*\(task_id=\? AND principal_id=\?\)/);
 });

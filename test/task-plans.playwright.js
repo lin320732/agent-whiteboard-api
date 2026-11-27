@@ -55,6 +55,8 @@ async page => {
   await page.locator('#taskDetail').getByRole('tab',{name:'成果',exact:true}).click();
   const published=page.locator('.current-outcome .published-report');
   await published.waitFor();
+  if(await page.locator('.current-outcome .change-note').count()) throw Error('修订记录应只放在版本历史');
+  if(await page.locator('.version-history-section').getAttribute('open')!==null) throw Error('版本历史应默认折叠');
   if(await published.locator('img').count()) throw Error('报告标题被当成 HTML');
   const popupPromise=page.waitForEvent('popup');await published.click();const popup=await popupPromise;
   await popup.getByRole('heading',{name:'已发布的市场报告'}).waitFor();await popup.close();

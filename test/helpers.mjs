@@ -112,3 +112,16 @@ export async function fixture() {
   }
   return {DB,FILES,env,request,admin,agents,host:agents[0],worker:agents[1],checker:agents[2]};
 }
+
+// Explicitly assign a reviewer and declare complete fixture coverage. Tests that
+// exercise partial or invalid reviews construct those requests themselves.
+export async function fullReviewContext(f,taskId=1,reviewer=f.checker) {
+  let d=(await f.request('GET',`/api/tasks/${taskId}`,undefined,f.admin)).data;
+  if(!d.workflow.process) return {fingerprint:d.workflow.fingerprint};
+  if(d.workflow.process.reviewer_id!==reviewer.id) {
+    const assigned=await f.request('POST',`/api/tasks/${taskId}/process`,{action:'reviewer',reviewer_id:reviewer.id,revision:d.workflow.process.revision,fingerprint:d.workflow.fingerprint},f.admin);
+    assert.equal(assigned.status,200,JSON.stringify(assigned.data));
+    d=(await f.request('GET',`/api/tasks/${taskId}`,undefined,f.admin)).data;
+  }
+  return {fingerprint:d.workflow.fingerprint,scope:'full',item_ids:d.workflow.process.items.map(i=>i.id),read_outcome_id:d.workflow.outcomes[0]?.id||0,read_entire_outcome:true,process_revision:d.workflow.process.revision};
+}

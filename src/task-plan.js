@@ -1,4 +1,4 @@
-import { GOALS, COLLABORATION, SCHEDULES, legacyGoal, legacyType, acceptanceTemplate } from '../web/task-model.js';
+import { GOALS, COLLABORATION, SCHEDULES, DEFAULT_DEBATE_MIN_ROUNDS, legacyGoal, legacyType, acceptanceTemplate } from '../web/task-model.js';
 export {legacyType} from '../web/task-model.js';
 
 // Additive tables; existing tasks opt in when an administrator saves their plan/workflow.
@@ -42,12 +42,22 @@ export function normalizePlan(input={},base=defaultPlan()) {
   if(!Object.hasOwn(SCHEDULES,schedule.kind)) invalid('无效执行安排');
   schedule.start_at=date(schedule.start_at,'开始时间');
   if(goal==='active_debate') {
+    if(acceptance.min_rounds===undefined) acceptance.min_rounds=DEFAULT_DEBATE_MIN_ROUNDS;
+    if(acceptance.min_rounds!==null) integer(acceptance.min_rounds,1,Number.MAX_SAFE_INTEGER,'最低交锋轮数（不设时传 null）');
     schedule.end_at=date(schedule.end_at,'激辩截止时间');
     if(!schedule.end_at) invalid('激辩须指定带时区的截止时间 schedule.end_at');
     if(schedule.kind!=='once') invalid('激辩首版仅支持一次性执行');
     if(schedule.start_at&&schedule.end_at<=schedule.start_at) invalid('激辩截止时间须晚于开始时间');
     if(acceptance.min_sources!==0||acceptance.independent_review||!acceptance.opposing_views) invalid('激辩须使用零来源、无需独立核查、核对正反观点的验收设置；请套用目标默认验收');
-  } else delete schedule.end_at;
+  } else {
+    delete schedule.end_at;
+    delete acceptance.min_rounds;
+    acceptance.opposing_views=false;
+    if(acceptance.items!==undefined) {
+      if(!Array.isArray(acceptance.items)||acceptance.items.length>20) invalid('验收事项须为最多 20 条文本');
+      acceptance.items=[...new Set(acceptance.items.map(item=>string(item,300,'验收事项',true)))];
+    }
+  }
   delete schedule.triggered_at;delete schedule.trigger_note;
   if(schedule.kind==='recurring') {
     if(!schedule.start_at) invalid('定期执行须指定首次开始时间');
@@ -132,6 +142,7 @@ export function nextOccurrenceStatements(db,task,plan,at=Date.now()) {
     db.prepare(`INSERT INTO task_plans(task_id,goal,collaboration,acceptance_json,schedule_json,delivery_json,updated_at) SELECT last_insert_rowid(),?,?,?,?,?,? WHERE ${guard}`).bind(plan.goal,plan.collaboration,JSON.stringify(plan.acceptance),JSON.stringify(nextPlan.schedule),JSON.stringify(plan.delivery),stamp,task.id,task.id),
     db.prepare(`INSERT INTO task_workflows(task_id,host_id,acceptance,min_sources,created_at) SELECT last_insert_rowid(),host_id,?,?,? FROM task_workflows WHERE task_id=? AND ${guard}`).bind(plan.acceptance.criteria,plan.acceptance.min_sources,stamp,task.id,task.id,task.id),
     db.prepare(`INSERT INTO task_recurrences(previous_task_id,next_task_id) SELECT ?,last_insert_rowid() WHERE ${guard}`).bind(task.id,task.id,task.id),
+    db.prepare('INSERT OR IGNORE INTO task_processes(task_id,created_at,updated_at) SELECT next_task_id,?,? FROM task_recurrences WHERE previous_task_id=?').bind(stamp,stamp,task.id),
   ];
 }
 export async function createNextOccurrence(db,task,plan,at=Date.now()) {

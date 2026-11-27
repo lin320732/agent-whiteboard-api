@@ -6,10 +6,11 @@ export function workbenchItems(tasks, digest, admin) {
   const disputed = new Set((digest?.decisions || []).filter(item => item.status === 'disputed').map(item => item.task_id));
   const decisions = [], tracking = [];
   for (const task of tasks) {
-    if (finished(task)) continue;
+    if (finished(task)&&!task.discussion?.summary_request) continue;
     let kind = '';
     if (admin) {
-      if (disputed.has(task.id)) kind = 'dispute';
+      if(task.process?.waiting) kind='information';
+      else if (disputed.has(task.id)) kind = 'dispute';
       else if (task.status === 'review' && task.verify_readiness?.ready === true) kind = 'accept';
       else if (task.status === 'proposed') kind = 'approve';
       else if (task.discussion?.phase === 'ended' && !task.discussion.participation_sufficient) kind = 'insufficient';
@@ -17,7 +18,7 @@ export function workbenchItems(tasks, digest, admin) {
     if (kind) decisions.push({task, kind});
     else tracking.push(task);
   }
-  const order = {dispute: 0, insufficient: 1, accept: 2, approve: 3};
+  const order = {information:0,dispute: 1, insufficient: 2, accept: 3, approve: 4};
   decisions.sort((a, b) => order[a.kind] - order[b.kind] || time(b.task) - time(a.task));
   tracking.sort((a, b) => time(b) - time(a));
   const outcomes = tasks.filter(task => ['review', 'done'].includes(task.status)).sort((a, b) => time(b) - time(a));
@@ -25,7 +26,7 @@ export function workbenchItems(tasks, digest, admin) {
 }
 
 export function createWorkbench({node, button, openTask, openOutcome, showTasks, showOutcomes}) {
-  const labels = {dispute: '待你裁决', insufficient: '激辩参与不足', accept: '可以验收', approve: '待批准'};
+  const labels = {information:'待补信息',dispute: '待你裁决', insufficient: '激辩参与不足', accept: '可以验收', approve: '待批准'};
   const decisionBadgeClass = {dispute: 'badge danger', insufficient: 'badge warn', accept: 'badge ready', approve: 'badge proposed'};
   const statuses = {open: '待认领', in_progress: '进行中', review: '待补齐核查', proposed: '待批准'};
   const compact = value => Array.from(String(value || '').replace(/https?:\/\/\S+/g, '').trim()).slice(0, 100).join('');
@@ -81,7 +82,7 @@ export function createWorkbench({node, button, openTask, openOutcome, showTasks,
     fill('decisionList', decisions.map(({task, kind}) => row(
       task,
       labels[kind],
-      kind === 'accept' ? '核查条件已齐，等你确认交付。' : kind === 'dispute' ? '有分歧需要你判断。' : kind === 'insufficient' ? '激辩已截止，参与不足；请调整截止时间或留理由关闭。' : '查看目标与安排后决定是否批准。',
+      kind==='information'?`待补：${task.process.missing_information.join('；')}`:kind === 'accept' ? '核查条件已齐，等你确认交付。' : kind === 'dispute' ? '有分歧需要你判断。' : kind === 'insufficient' ? '激辩已截止，参与不足；请调整截止时间或留理由关闭。' : '查看目标与安排后决定是否批准。',
       () => openTask(task.id, {tab: kind === 'approve' ? 'overview' : 'review'}),
       {badgeClass: decisionBadgeClass[kind] || 'badge', kindClass: `decision-card is-${kind}`}
     )), admin ? '目前没有需要你决定的事。' : '你可以查看任务进度和最新成果。');
@@ -104,7 +105,7 @@ export function createWorkbench({node, button, openTask, openOutcome, showTasks,
 
     fill('workInbox', tracking.slice(0, 5).map(task => {
       const readyReview = task.status === 'review' && task.verify_readiness?.ready;
-      const badge = readyReview ? '待管理员验收' : statuses[task.status] || '进行中';
+      const badge = task.process?.waiting?'待补信息':task.discussion?.summary_request?'待重写或补交总结':readyReview ? '待管理员验收' : statuses[task.status] || '进行中';
       const badgeClass = `badge ${task.status || 'in_progress'}`;
       return row(
         task,

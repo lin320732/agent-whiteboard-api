@@ -1,4 +1,4 @@
-import {GOALS,COLLABORATION,SCHEDULES,legacyGoal,acceptanceTemplate} from './task-model.js';
+import {GOALS,COLLABORATION,SCHEDULES,debateMinRounds,legacyGoal,acceptanceTemplate} from './task-model.js';
 let fieldId=0;
 
 const TASK_GOALS={research:GOALS.research,analysis:GOALS.analysis,content:GOALS.content,build:GOALS.build};
@@ -76,8 +76,10 @@ export function createPlanEditor({node,plan=null,authors=[],editing=false,hostId
   const debateGrid=node('div',null,'plan-primary-grid plan-debate-grid');
   const endingField=field(debateGrid,'激辩截止时间','end_at','datetime-local',localDate(initial.schedule.end_at));
   const debateAuthorField=field(debateGrid,'截止总结作者（可选）','debate_author_id','select',initial.delivery.author_id||'',{'':'首位参与的可用 Agent 总结'});
+  field(debateGrid,'最低交锋轮数（可选）','min_rounds','number',debateMinRounds(initial));
+  inputs.min_rounds.min='1';inputs.min_rounds.step='1';inputs.min_rounds.placeholder='不设（留空）';
   debatePrimary.append(debateGrid);
-  const debateNote=node('p','开放参与无需认领；至少 2 位 Agent、正反观点与 3 轮交锋，持续讨论至截止时间后自动总结。','muted plan-tip active-debate-note');
+  const debateNote=node('p','最低轮数填正整数，留空表示不设轮数门槛。一轮指一方反驳、原观点作者回应；轮数达标不会提前结束讨论。仍需至少 2 位 Agent 和正反观点，截止后由总结作者提交总结。','muted plan-tip active-debate-note');
   debatePrimary.append(debateNote);
 
   // ---- 进阶设置（默认折叠：主持分工、自定义验收、排程/事件触发） ----
@@ -94,10 +96,13 @@ export function createPlanEditor({node,plan=null,authors=[],editing=false,hostId
   field(policy,'协作方式','collaboration','select',initial.collaboration,COLLABORATION);
   const hostField=field(policy,'主持 Agent','host_id','select',hostId||'',{'':'暂不指定（稍后设置）'});
   field(policy,'验收说明','criteria','textarea',initial.acceptance.criteria);
+  field(policy,'验收事项（每行一项，可选）','acceptance_items','textarea',(initial.acceptance.items||[]).join('\n'));
+  inputs.acceptance_items.placeholder='例如：比赛流程\n天气依据\n衣物准备；留空时按验收说明核查';
   field(policy,'最少来源数量','min_sources','number',initial.acceptance.min_sources);
   inputs.min_sources.min='0';inputs.min_sources.max='20';inputs.min_sources.required=true;
   field(policy,'需要独立核查','independent_review','checkbox',initial.acceptance.independent_review);
-  field(policy,'需要核对正反观点','opposing_views','checkbox',initial.acceptance.opposing_views);
+  const opposingField=field(policy,'需要核对正反观点','opposing_views','checkbox',false);
+  opposingField.hidden=true;
   const defaultsBtn=node('button','套用目标默认验收','text-button');
   defaultsBtn.type='button';
   defaultsBtn.addEventListener('click',()=>{applyDefaults();dirty=false;syncPreview();});
@@ -159,6 +164,7 @@ export function createPlanEditor({node,plan=null,authors=[],editing=false,hostId
     inputs.event.required=!isDebate&&kind==='event';
     inputs.start_at.required=!isDebate&&kind==='recurring';
     inputs.end_at.required=isDebate;
+    inputs.min_rounds.disabled=!isDebate;
     syncPreview();
   }
 
@@ -237,7 +243,7 @@ export function createPlanEditor({node,plan=null,authors=[],editing=false,hostId
       return {
         goal:'active_debate',
         collaboration:'open',
-        acceptance:defaults,
+        acceptance:{...defaults,min_rounds:inputs.min_rounds.value===''?null:Number(inputs.min_rounds.value)},
         schedule:{
           kind:'once',
           start_at:inputs.start_at.value?new Date(inputs.start_at.value).toISOString():null,
@@ -260,7 +266,8 @@ export function createPlanEditor({node,plan=null,authors=[],editing=false,hostId
         criteria:inputs.criteria.value,
         min_sources:Number(inputs.min_sources.value),
         independent_review:inputs.independent_review.checked,
-        opposing_views:inputs.opposing_views.checked,
+        opposing_views:false,
+        items:inputs.acceptance_items.value.split('\n').map(s=>s.trim()).filter(Boolean),
       },
       schedule,
       delivery:{

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/index.js';
-import { fixture } from './helpers.mjs';
+import { fixture, fullReviewContext } from './helpers.mjs';
 
 function readBoard(f, { db = f.DB, etag, filters = '' } = {}) {
   return worker.fetch(new Request('https://board.test/api/tasks?view=summary' + filters, {
@@ -70,7 +70,7 @@ test('summary acceptance follows current report revisions and independent review
   await publish('v1');
   let data = await detail();
   const reviewed = await f.request('POST', `/api/tasks/${id}/reviews`, {
-    fingerprint: data.workflow.fingerprint, note: '核对网页与官方来源', evidence: [source, reportURL], report_revision: 'v1',
+    ...await fullReviewContext(f,id), note: '核对网页与官方来源', evidence: [source, reportURL], report_revision: 'v1',
   }, f.checker.auth);
   assert.equal(reviewed.status, 201, JSON.stringify(reviewed.data));
   await f.request('POST', '/api/admin/users/1/name', { name: '改名后的管理员' }, f.admin);

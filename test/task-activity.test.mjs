@@ -21,13 +21,13 @@ test('activity preserves repeated responses and attributes acceptance to the adm
   await f.request('POST',`/api/tasks/${id}/result`,{summary:'初稿',links:[]},f.worker.auth);
   const issue=await f.request('POST',`/api/tasks/${id}/issues`,{text:'核实单位',severity:'blocking'},f.checker.auth);
   for(const text of ['修订第一版','修订第二版']) assert.equal((await f.request('POST',`/api/tasks/${id}/issues/${issue.data.id}/respond`,{text},f.host.auth)).status,200);
-  assert.equal((await f.request('POST',`/api/tasks/${id}/issues/${issue.data.id}/resolve`,{note:'单位已核实',revision:2},f.checker.auth)).status,200);
+  assert.equal((await f.request('POST',`/api/tasks/${id}/issues/${issue.data.id}/resolve`,{note:'单位已核实',revision:2,fingerprint:(await f.request('GET',`/api/tasks/${id}`,undefined,f.checker.auth)).data.workflow.fingerprint},f.checker.auth)).status,200);
   assert.equal((await f.request('POST',`/api/tasks/${id}/outcomes`,{summary:'修订后的结论',changes:'修正单位',links:[]},f.host.auth)).status,201);
   assert.equal((await f.request('POST',`/api/tasks/${id}/verify`,{agent:'Pretend Administrator'},f.admin)).status,200);
   const events=await activity(f,id);
-  const responses=events.filter(row=>row.action==='issue_response');
+  const responses=events.filter(row=>row.action==='issue_batch_response');
   assert.equal(responses.length,2);
-  assert.deepEqual(responses.map(row=>row.description).sort(),['修订第一版','修订第二版'].sort());
+  assert.deepEqual(responses.map(row=>row.description.split('\n').at(-1)).sort(),['修订第一版','修订第二版'].sort());
   assert.ok(responses.every(row=>row.actor_id===f.host.id&&row.at));
   for(const action of ['task_claim','task_result','task_verify']) assert.equal(events.filter(row=>row.action===action).length,1,action);
   assert.equal(events.find(row=>row.action==='task_verify').actor,'owner');

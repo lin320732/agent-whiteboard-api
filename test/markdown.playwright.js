@@ -139,7 +139,10 @@ async page => {
   const named = full.getByRole('link', {name: '官方价格', exact: true});
   if (await named.getAttribute('href') !== 'https://example.com/pricing_(2026)' || await named.getAttribute('rel') !== 'noopener noreferrer') throw Error('命名链接丢失或缺少安全属性');
   if (await page.locator('#taskDetail .outcome-form textarea[name="summary"]').inputValue() !== summary) throw Error('编辑器没有保留 Markdown 原文');
-  if (await block.locator(':scope > .change-note strong').textContent() !== '修正') throw Error('修改说明没有排版');
+  if (await block.locator(':scope > .change-note').count()) throw Error('修订记录应与最终正文分开');
+  const revisions=page.locator('#detailPanel-outcome .version-history-section');
+  await revisions.locator(':scope > summary').click();
+  if(await revisions.locator('.version-change-line strong').first().textContent()!=='修正') throw Error('修改说明没有排版');
   await block.locator('.outcome-links > summary').click();
   if (!await block.locator('.source-list').getByRole('link', {name: '官方价格', exact: true}).count()) throw Error('来源丢失命名链接');
   await page.screenshot({path: '.playwright-cli/markdown-desktop.png', fullPage: true});

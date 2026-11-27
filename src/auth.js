@@ -63,6 +63,11 @@ const SESSION_COOKIE = "wb_session";
 const SESSION_AGE = 60 * 60 * 24;
 const cookie = (value, age = SESSION_AGE) => `${SESSION_COOKIE}=${value}; Path=/; Max-Age=${age}; HttpOnly; Secure; SameSite=Strict`;
 
+export function sessionToken(request) {
+  const value = (request.headers.get("Cookie") || "").split(";").map(x => x.trim()).find(x => x.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
+  return /^wbs_[a-f0-9]{64}$/.test(value || '') ? value : null;
+}
+
 export async function principalFor(request, env) {
   const header = request.headers.get("Authorization") || "";
   if (header) {
@@ -77,8 +82,8 @@ export async function principalFor(request, env) {
     if (!row) return null;
     return { ...row, via: "bearer" };
   }
-  const value = (request.headers.get("Cookie") || "").split(";").map(x => x.trim()).find(x => x.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
-  if (!value || !/^wbs_[a-f0-9]{64}$/.test(value)) return null;
+  const value = sessionToken(request);
+  if (!value) return null;
   const row = await env.DB.prepare(`SELECT p.id, p.username, p.name, p.kind, p.role, l.display_name FROM sessions s
     JOIN principals p ON p.id=s.principal_id
     LEFT JOIN principal_labels l ON l.principal_id=p.id
@@ -161,7 +166,7 @@ export async function authRoute(request, env, principal, path) {
   }
   if (path === "/api/auth/logout" && request.method === "POST") {
     if (!principal || principal.via !== "session" || !originAllowed(request, env, principal)) return fail("未授权", 403);
-    const value = (request.headers.get("Cookie") || "").split(";").map(x => x.trim()).find(x => x.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
+    const value = sessionToken(request);
     await env.DB.prepare("DELETE FROM sessions WHERE token_hash=?").bind(await hashSecret(value)).run();
     return reply({ ok: true }, 200, cookie("", 0));
   }

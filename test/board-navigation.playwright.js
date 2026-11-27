@@ -64,6 +64,7 @@ async page => {
   if (await current.locator('.outcome-links a[href="https://example.com/withdrawn-source"]').count()) throw Error('当前成果混入已移除的原始来源');
   if (await current.getByText('待独立核查', { exact: true }).count()) throw Error('未要求独立核查的报告被标为待核查');
   const detailHistory = page.locator('#detailPanel-outcome .version-history-section');
+  await detailHistory.locator(':scope > summary').click();
   await detailHistory.getByText('原始提交与来源', { exact: true }).click();
   if (!await detailHistory.getByText('最初提交的材料', { exact: true }).isVisible()) throw Error('无法按需查看原始提交');
 
@@ -74,6 +75,7 @@ async page => {
   await page.locator('#outcomeListReview .outcome-item').click();
   await page.locator('#outcomeDetail h3').filter({ hasText: tasks[0].title }).waitFor();
   const history = page.locator('#outcomeDetail .version-history-section');
+  await history.locator(':scope > summary').click();
   if (!await history.getByText('共 2 版 + 原始提交', { exact: true }).count()) throw Error('版本历史缺少清晰的版本总数标记');
   if (!await history.locator('a[href="https://example.com/report-v1"]').isVisible()) throw Error('版本历史卡片缺少历史版本的直接打开按钮');
   if (!await history.getByText('最初发布', { exact: true }).isVisible()) throw Error('版本历史未直接显示各版改动说明');

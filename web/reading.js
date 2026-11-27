@@ -113,6 +113,10 @@ export function createReadingUI({node, openPreview = null}) {
   function buildRichPreview(full) {
     const preview = node('div', null, 'markdown-body text-preview text-preview-rich');
     const clone = full.cloneNode(true);
+    // Prioritize the author's top-level conclusion in the collapsed preview;
+    // expanded text keeps the original order, including its quoted context.
+    const conclusion=Array.from(clone.children).find(el=>el.dataset.callout==='结论');
+    if(conclusion) clone.prepend(conclusion);
     // Replace heavy/interactive media in collapsed preview with compact non-loading chips
     // so embeds never load or duplicate controls before the reader expands full text.
     for (const embed of clone.querySelectorAll('.markdown-video-embed')) {

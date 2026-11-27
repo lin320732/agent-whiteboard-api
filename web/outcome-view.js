@@ -36,6 +36,7 @@ export function createOutcomeView({ node, button, linkedText, sources, api = nul
     let reviewState = '';
     if (!workflow?.enabled) reviewState = '按任务条件核对';
     else if (reviews) reviewState = '当前版本已独立核查';
+    else if(workflow?.process?.items.some(i=>i.verified)) reviewState=`单项已核实 ${workflow.process.items.filter(i=>i.verified).length}/${workflow.process.items.length}，待整份复核`;
     else if (plan?.acceptance?.independent_review) reviewState = '待独立核查';
     else reviewState = '按约定验收';
     return {
@@ -175,14 +176,6 @@ export function createOutcomeView({ node, button, linkedText, sources, api = nul
       if (links) { links.classList.add('outcome-links'); box.append(links); }
     }
 
-    if (f.outcome?.changes && !compact) {
-      // 默认展开最新版的改动说明，一眼看清这一版改了什么
-      const changes = node('details', null, 'work-editor change-note');
-      changes.open = true;
-      changes.append(node('summary', '本次修改'), linkedText(f.outcome.changes));
-      box.append(changes);
-    }
-
     if (!f.summary && !f.links && !f.report) box.append(node('p', emptyText, 'muted outcome-empty'));
     return box;
   }
@@ -191,10 +184,12 @@ export function createOutcomeView({ node, button, linkedText, sources, api = nul
   function versionHistory(task, data) {
     const outcomes = data?.workflow?.outcomes || [];
     const hasOriginal = outcomes.length > 0 && !!(text(task?.result_summary) || text(task?.result_links));
-    if (outcomes.length <= 1 && !hasOriginal) return null;
+    if (!outcomes.length) return null;
 
     const total = outcomes.length;
-    const section = node('section', null, 'version-history-section');
+    const section = node('details', null, 'version-history-section');
+    section.dataset.disclosureKey=`version-history-${task.id}`;
+    section.append(node('summary','版本历史与修订记录'));
     const head = node('div', null, 'version-history-head');
     const titleGroup = node('div', null, 'version-history-title');
     titleGroup.append(

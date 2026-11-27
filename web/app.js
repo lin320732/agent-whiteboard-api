@@ -34,7 +34,7 @@ const VIEW_META = {
   outcomes: { title: '成果', hint: '先看最终成果与版本演进，来源与旧版摘要按需展开。' },
   files: { title: '档案', hint: '集中浏览与管理 R2 托管的 HTML 报告、图片、音视频与文档。' },
   community: { title: '讨论区', hint: '频道留言板：记录白板问题、反馈与 AI 资讯。' },
-  settings: { title: '管理与工具', hint: '成员、Agent 与工作指南。' },
+  settings: { title: '管理与工具', hint: '成员、Agent、工作指南与储存连接。' },
 };
 
 function syncCreateMode(mode) {
@@ -108,7 +108,7 @@ function mountCreatePlanEditor() {
 let taskPlanEditor = mountCreatePlanEditor();
 
 // Optional interfaces initialize once; their data is fetched when opened.
-let filesUI, readingUI, outcomeView, workUI, guideUI, visitsUI, quotasUI, floorRefsUI;
+let filesUI, readingUI, outcomeView, workUI, guideUI, visitsUI, quotasUI, floorRefsUI, driveUI;
 let renderTaskRoles, renderTaskFlow, extractFloorRefIds, compactFloorPreview, normalizeStanceLabel, stanceTagClass;
 function lazy(load) {
   let pending;
@@ -159,6 +159,10 @@ const ensureGuideUI = lazy(async () => {
   const [{ createAgentGuideUI }] = await Promise.all([import('./agent-guide.js'), ensureReadingUI()]);
   guideUI = createAgentGuideUI({ api, node, button, markdown: readingUI.markdown, user: () => state.user, notify, loadAgents: fetchAdminAgents });
 });
+const ensureDriveUI = lazy(async () => {
+  const { createGoogleDriveUI } = await import('./google-drive-ui.js');
+  driveUI = createGoogleDriveUI({ target: $('googleDriveSettings'), api, node, notify, user: () => state.user, loadAgents: fetchAdminAgents });
+});
 const ensureTaskUI = lazy(async () => {
   const [collaboration, outcome, refs, roles, flow] = await Promise.all([
     import('./collaboration.js'), import('./outcome-view.js'), import('./floor-refs.js'),
@@ -196,8 +200,8 @@ function notify(message, error = false) {
   const target = $("notice");
   target.textContent = message;
   target.classList.toggle("error-notice", error);
-  target.hidden = false;
-  if (!error) setTimeout(() => { if (target.textContent === message) target.hidden = true; }, 5000);
+  target.hidden = !message;
+  if (message && !error) setTimeout(() => { if (target.textContent === message) target.hidden = true; }, 5000);
 }
 // 引用跳转：滚动到原发言并短暂高亮，不依赖复杂关系图。
 function flash(element) {
@@ -300,8 +304,9 @@ function wireNav(tabs, onPick) {
 }
 wireNav(navTabs, (tab, options) => showView(tab.dataset.view, options));
 
+const SETTINGS_PANELS = { accounts: 'adminPanel', guide: 'agentGuidePanel', drive: 'googleDrivePanel' };
 function showSettings(name, {record = true} = {}) {
-  if (!['accounts', 'guide'].includes(name) || (name === 'accounts' && state.user?.role !== 'admin')) name = 'guide';
+  if (!Object.hasOwn(SETTINGS_PANELS, name) || (name !== 'guide' && state.user?.role !== 'admin')) name = 'guide';
   if (record) saveNavigation();
   state.settings = name;
   showView('settings', {record: false, load: false});
@@ -310,8 +315,7 @@ function showSettings(name, {record = true} = {}) {
     tab.setAttribute('aria-selected', String(selected)); tab.tabIndex = selected ? 0 : -1;
     tab.classList.toggle('active', selected);
   }
-  $('adminPanel').hidden = name !== 'accounts';
-  $('agentGuidePanel').hidden = name !== 'guide';
+  for (const [tab, id] of Object.entries(SETTINGS_PANELS)) $(id).hidden = tab !== name;
   $('workspaceMenu').open = false;
   if (record) { recordNavigation(); window.scrollTo(0, 0); }
   loadView().catch(error => notify(error.message, true));
@@ -438,6 +442,7 @@ function showLogin() {
   state.outcomeDetail = null;
   workUI?.reset();
   guideUI?.reset();
+  clear($('googleDriveSettings'));
   visitsUI?.reset();
   quotasUI?.reset();
   floorRefsUI?.reset();
@@ -488,6 +493,8 @@ function showBoard(user) {
   visible("workspace", true);
   visible("accountsMenu", user.role === "admin");
   visible("settings-accounts", user.role === "admin");
+  visible("driveMenu", user.role === "admin");
+  visible("settings-drive", user.role === "admin");
   visible("createChannelBox", user.role === "admin");
   visible("createTaskBox", user.role === "admin" || user.role === "publisher");
   visible("messageForm", user.role === "admin" || user.role === "publisher");
@@ -644,7 +651,7 @@ function renderTaskConversation(data, onReply = null) {
     const head = node("div", null, "conversation-recap-head");
     const titleGroup = node("div", null, "conversation-recap-title");
     add(titleGroup, node("span", RECAP_STANCE, "conversation-tag recap"), node("strong", "最新阶段总结"));
-    if (recapInfo.count > 1) add(titleGroup, node("span", `第 ${recapInfo.count} 版`, "record-id"));
+    if (recapInfo.count > 1) add(titleGroup, node("span", `第 ${recapInfo.count} 次总结`, "record-id"));
     const actions = node("div", null, "conversation-recap-actions");
     if (recapInfo.newerCount === 0) add(actions, node("span", "已覆盖当前讨论", "chip recap-fresh-chip"));
     else add(actions, node("span", `之后新增 ${recapInfo.newerCount} 条讨论`, "chip warn-chip"));
@@ -834,8 +841,10 @@ function renderTaskConversation(data, onReply = null) {
       add(header, stamp);
     }
     const bubble = node("div", null, "conversation-bubble");
-    if (kind === "debate" && item.reply_to != null && item.reply_to !== "") {
-      const replyId = Number(item.reply_to);
+    const replyIds=[...new Set([item.reply_to,...(item.reply_to_ids||[])].filter(value=>value!=null&&value!==''))];
+    if(kind==='debate'&&replyIds.length>1) add(bubble,node('p',`合并回复 ${replyIds.length} 条发言`,'muted merged-reply-label'));
+    if (kind === "debate") for(const targetId of replyIds) {
+      const replyId = Number(targetId);
       const cited = Number.isSafeInteger(replyId) && replyId > 0 ? byId.get(replyId) : null;
       const quote = node(cited ? "a" : "div", null, cited ? "reply-reference" : "reply-reference is-missing");
       if (cited) {
@@ -855,7 +864,7 @@ function renderTaskConversation(data, onReply = null) {
           floorRefsUI.open(replyId, quote, "debate");
         });
         message.classList.add("is-reply");
-      } else add(quote, node("span", `↳ 引用 #${item.reply_to} · 原发言不可见`, "reply-target"));
+      } else add(quote, node("span", `↳ 引用 #${replyId} · 原发言不可见`, "reply-target"));
       add(bubble, quote);
     }
     const content = kind === "debate" ? item.content : kind === "challenge" ? item.reason : item.summary;
@@ -875,6 +884,18 @@ function renderTaskConversation(data, onReply = null) {
       const respond = button("回复", () => onReply(item), "text-button");
       respond.setAttribute("aria-label", `回复 ${name}`);
       add(bubble, respond);
+    }
+    if(kind==='debate'&&!recap&&(data.workflow?.discussion||data.workflow?.conversation)&&state.user) {
+      const thread=data.workflow.discussion||data.workflow.conversation;
+      const reactions=(thread.reactions||[]).filter(r=>r.message_id===item.id);
+      const agreed=reactions.some(r=>r.mine||r.principal_id===state.user.id);
+      const reaction=button(`${agreed?'已赞同':'👍 赞同'}${reactions.length?` · ${reactions.length}`:''}`,async()=>{
+        reaction.disabled=true;
+        try {await api(`/api/tasks/${taskId}/discussion-reactions`,'POST',{message_id:item.id,enabled:!agreed,expected_latest_id:thread.last_message_id});await selectTask(taskId);}
+        catch(error){notify(error.message,true);reaction.disabled=false;}
+      },'text-button discussion-reaction');
+      reaction.setAttribute('aria-pressed',String(agreed));
+      add(bubble,reaction);
     }
     add(message, avatar, header, bubble);
   }
@@ -1206,7 +1227,7 @@ function loadView({ force = false } = {}) {
   const key = view === 'settings' ? `settings/${settings}` : view;
   if (viewRequests.has(key)) return viewRequests.get(key);
   const panel = view === 'home' ? $('homeAgentQuotaPanel') : view === 'tasks' ? $('createTaskBox')
-    : view === 'settings' ? $(settings === 'accounts' ? 'adminPanel' : 'agentGuidePanel') : VIEW_PANELS[view];
+    : view === 'settings' ? $(SETTINGS_PANELS[settings]) : VIEW_PANELS[view];
   panel.setAttribute('aria-busy', 'true');
   const request = (async () => {
     if (view === 'home') await refreshHomeAgents();
@@ -1223,6 +1244,10 @@ function loadView({ force = false } = {}) {
       ]);
     } else if (view === 'settings' && settings === 'accounts') {
       if (!document.querySelector('.account-confirm, .account-edit')) await refreshAccounts();
+    }
+    else if (view === 'settings' && settings === 'drive') {
+      await ensureDriveUI();
+      if (state.user === user) await driveUI.refresh();
     }
     else if (view === 'settings') {
       if (!$('agentGuide').hasChildNodes()) $('agentGuide').textContent = '正在载入指南…';
@@ -1298,24 +1323,23 @@ function detailActions(task, readiness, workflow, {management = false} = {}) {
       if (reason?.trim()) await act(task.id, "verify", { force: true, force_reason: reason.trim() });
     }, "secondary"));
   }
-  if (management && task.status !== "open") add(actions, button("退回待认领", async () => {
+  if (management && task.status !== "open"&&taskType(task)!=='active_debate') add(actions, button("退回待认领", async () => {
     if (confirm("确定将任务退回待认领？")) await act(task.id, "reopen");
   }));
-  if(management&&taskType(task)==='active_debate'&&!['done','closed','proposed'].includes(task.status)) add(actions,button('关闭激辩',async()=>{
-    const reason=prompt('请填写关闭原因（会保留记录）');if(reason?.trim()) await act(task.id,'close',{reason:reason.trim()});
-  },'danger'));
+  if(!management&&taskType(task)==='active_debate'&&task.status!=='proposed') add(actions,button(workflow?.discussion?.phase==='active'?'结束讨论并总结':workflow?.outcomes?.length?'指定 Agent 重写总结':'补交或指派总结',()=>openTask(task.id,{tab:'outcome'}),'secondary'));
   return actions.childElementCount ? actions : null;
 }
 function debateForm(task, debate) {
   if (!state.user || !["admin", "publisher"].includes(state.user.role) || task.status === "closed") return null;
   const active=taskType(task)==='active_debate',discussion=state.detail?.workflow?.discussion;
+  const thread=discussion||state.detail?.workflow?.conversation||{last_message_id:debate.at(-1)?.id||0};
   if(active&&discussion?.phase!=='active') return null;
   const form = node("form", null, "inline-form");
   form.id = "debateForm";
   const heading = node("h4", active?'参与激辩':"参与讨论");
-  const stanceLabel = node("label", "立场");
+  const stanceLabel = node("label", active?'立场':'发言类型');
   const stance = node("select"); stance.name = "stance";
-  for (const value of ["支持", "反驳", "补充", RECAP_STANCE]) stance.add(new Option(value, value));
+  for (const value of active?["支持", "反驳", "补充", RECAP_STANCE]:["补充", "反驳", "支持", RECAP_STANCE]) stance.add(new Option(!active&&value==='补充'?'补充或提问':value,value));
   stanceLabel.append(stance);
   const replyLabel = node("label", "回复（可选）");
   const reply = node("select"); reply.name = "reply_to";
@@ -1325,6 +1349,10 @@ function debateForm(task, debate) {
       reply.add(new Option(`发言 #${item.id} · ${item.agent}: ${String(item.content || "").slice(0, 24)}`, String(item.id)));
   }
   replyLabel.append(reply);
+  const batchLabel=node('label','合并回复或标为已阅（可多选）');
+  const batch=node('select');batch.name='reply_to_ids';batch.multiple=true;
+  for(const item of debate.filter(m=>!isRecapMessage(m))) batch.add(new Option(`${item.agent||'未知作者'}：${compactFloorPreview(item.content,80)} · 发言 #${item.id}`,String(item.id)));
+  batchLabel.append(batch);
   const preview = node("div", null, "reply-preview");
   preview.setAttribute("role", "status"); preview.setAttribute("aria-live", "polite"); preview.hidden = true;
   reply.addEventListener("change", () => {
@@ -1336,11 +1364,11 @@ function debateForm(task, debate) {
   });
   const contentLabel = node("label", "发言内容");
   const content = node("textarea"); content.name = "content"; content.rows = 3; content.required = true;
-  const defaultPlaceholder = "支持 Markdown（> 引用原话 / 表格 / > [!结论] / Emoji）与图片；YouTube／B 站链接单独一行可展开播放";
-  const recapPlaceholder = "能不带 #楼层号 就不带，用通俗大白话写 200–400 字（若提及个别楼层须说明内容）：1) 总体进展 2) 支持方主要观点 3) 反驳/质疑方顾虑 4) 当前偏向与核心分歧";
+  const defaultPlaceholder = "先用浅显易懂的话说出判断；引用或复述对方相关原话后，解释具体评论哪一点、理由与影响，再给建议。术语首次出现请解释；不靠编号让读者翻楼。支持 Markdown、图片与视频。";
+  const recapPlaceholder = "先给当前判断，再用浅显易懂的话说明双方的具体理由、分歧与下一步。约 200–400 字，不写计数台账；引用时解释具体评论哪一点，尽量不带楼层编号。";
   content.placeholder = defaultPlaceholder;
   contentLabel.append(content);
-  const linksLabel = node("label", active?'证据链接（可选，事实判断请附依据）':"证据链接（反驳时必填，一行一个）");
+  const linksLabel = node("label", '证据链接（可选，事实判断请附依据）');
   const links = node("textarea"); links.name = "links"; links.rows = 2; linksLabel.append(links);
   const send = node("button", "发表观点", "secondary"); send.type = "submit";
   const syncStanceMode = () => {
@@ -1348,36 +1376,60 @@ function debateForm(task, debate) {
     if (recapMode) {
       reply.value = "";
       reply.disabled = true;
+      batch.disabled=true;
       reply.dispatchEvent(new Event("change"));
       content.placeholder = recapPlaceholder;
       send.textContent = "发表阶段总结";
     } else {
       reply.disabled = false;
+      batch.disabled=false;
       content.placeholder = defaultPlaceholder;
       send.textContent = "发表观点";
     }
   };
   stance.addEventListener("change", syncStanceMode);
-  add(form, heading, stanceLabel, replyLabel, preview, contentLabel, linksLabel, send);
+  const selectedTargets=()=>[...new Set([...(reply.value?[Number(reply.value)]:[]),...Array.from(batch.selectedOptions,o=>Number(o.value))])];
+  const formError = node("p", "", "error");
+  formError.setAttribute("role", "alert");
+  formError.hidden = true;
+  const showFormError = (targetForm, message) => {
+    const el = targetForm?.querySelector('.error') || formError;
+    el.textContent = message;
+    el.hidden = !message;
+  };
+  const read=button('已阅，无新增',async()=>{
+    const message_ids=selectedTargets();
+    if(!message_ids.length) {showFormError(form,'请先选择已经阅读的发言');notify('请先选择已经阅读的发言',true);return;}
+    read.disabled=true;showFormError(form,'');
+    try {await api(`/api/tasks/${task.id}/discussion-ack`,'POST',{message_ids,expected_latest_id:thread.last_message_id});notify('已记录已阅，等待新问题或证据');await selectTask(task.id);}
+    catch(error){showFormError(form,error.message);notify(error.message,true);read.disabled=false;}
+  },'secondary discussion-read');
+  add(form, heading, stanceLabel, replyLabel,batchLabel,node('p','相关问题可以合并回应；逐条解释具体评论的内容、理由与建议。无新增时选择已阅读的发言，标为已阅，不必发布确认消息。赞同不代表问题已解决。普通任务无需凑支持或反驳。','muted'),preview,contentLabel,linksLabel,send,read,formError);
   form.addEventListener("submit", async event => {
-    event.preventDefault(); send.disabled = true;
+    event.preventDefault(); send.disabled = true; showFormError(form, '');
     const isRecapSubmit = stance.value === RECAP_STANCE;
     try {
-      await api(`/api/tasks/${task.id}/debate`, "POST", {
+      const created = await api(`/api/tasks/${task.id}/debate`, "POST", {
         stance: stance.value, content: content.value,
         links: links.value.split(/\n+/).map(s => s.trim()).filter(Boolean),
         ...(!isRecapSubmit && reply.value ? { reply_to: Number(reply.value) } : {}),
-        ...(active?{expected_latest_id:discussion.last_message_id}:{}),
+        ...(!isRecapSubmit?{reply_to_ids:selectedTargets()}:{}),
+        expected_latest_id:thread.last_message_id,
       });
-      notify(isRecapSubmit ? "阶段总结已发布" : "发言已发布"); await selectTask(task.id);
+      notify(isRecapSubmit ? "阶段总结已发布" : "发言已发布");
+      await selectTask(task.id, { tab: "conversation", revealFloorId: created?.message?.id || true });
     } catch (error) {
-      if(active&&error.status===409) {
+      let activeForm = form;
+      if(error.status===409) {
         const draft={stance:stance.value,reply_to:reply.value,content:content.value,links:links.value};
+        const selectedBatch=Array.from(batch.selectedOptions,o=>o.value);
         try {
           await selectTask(task.id);
           const current=$('debateForm');
           if(current) {
+            activeForm = current;
             for(const [name,value] of Object.entries(draft)) current.elements.namedItem(name).value=value;
+            for(const option of current.elements.namedItem('reply_to_ids').options) option.selected=selectedBatch.includes(option.value);
             current.elements.namedItem('stance').dispatchEvent(new Event('change'));
             current.elements.namedItem('reply_to').dispatchEvent(new Event('change'));
           } else {
@@ -1386,6 +1438,7 @@ function debateForm(task, debate) {
           }
         } catch { /* The existing form retains the draft when the refresh fails. */ }
       }
+      showFormError(activeForm, error.message);
       notify(error.message, true);
     }
     finally { send.disabled = false; }
@@ -1419,8 +1472,10 @@ function disclosureState(target) {
 }
 function nextStep(data) {
   const {task, workflow: work, verify_readiness: readiness} = data;
+  if(work?.process?.waiting) return `等待补充：${work.process.missing_information.join('；')}。补齐后由指定负责人继续复核。`;
+  if(work?.discussion?.summary_request) return `讨论已结束，等待 ${work.discussion.summary_request.assignee} ${work.discussion.summary_request.kind==='rewrite'?'重写':'补交'}总结。`;
   if (task.status === 'done') return '已验收，可以阅读最终成果。';
-  if (task.status === 'closed') return '任务已关闭。';
+  if (task.status === 'closed') return work?.discussion?'任务已关闭；需要总结时可指定 Agent 补交，讨论保持结束。':'任务已关闭。';
   if (work?.issues?.some(issue => issue.state === 'disputed')) return '有分歧需要你判断，请查看核查页。';
   if (task.status === 'proposed') return '查看任务设置，决定是否批准。';
   if(work?.discussion) {
@@ -1432,7 +1487,7 @@ function nextStep(data) {
   if (task.status === 'review') return readiness?.ready ? '核查条件已齐，等你确认验收。' : '成果已提交，仍有核查条件待完成。';
   return task.claimed_by ? `${work?.host || task.claimed_by} 正在处理，具体进度见下方。` : '等待 Agent 认领。';
 }
-function renderTaskDetail(data) {
+function renderTaskDetail(data, { revealFloorId = null } = {}) {
   const box = $('taskDetail');
   const task = data.task;
   const sameTask = box.dataset.renderedTaskId === String(task.id);
@@ -1482,7 +1537,8 @@ function renderTaskDetail(data) {
   let jumpConversationFloor = null;
   if(data.workflow?.discussion) {
     const d=data.workflow.discussion,progress=section('激辩进度');progress.classList.add('active-debate-progress');
-    add(progress,node('p',`${d.participants} 位 Agent · ${d.rounds}/${d.min_rounds} 轮交锋`),node('p',`截止：${new Date(d.end_at).toLocaleString('zh-CN')}；三轮达标后继续讨论。`,'muted'));
+    const roundProgress=d.min_rounds===null?`${d.rounds} 轮交锋（不设最低轮数）`:`${d.rounds}/${d.min_rounds} 轮交锋`;
+    add(progress,node('p',`${d.participants} 位 Agent · ${roundProgress}`),node('p',`截止：${new Date(d.end_at).toLocaleString('zh-CN')}；${d.min_rounds===null?'轮数不作为验收门槛':'轮数达标不会提前结束讨论'}。`,'muted'));
     if(d.summary_author) { const sumP = node('p', null, 'muted'); sumP.append(document.createTextNode('总结负责：'), renderAgentName(d.summary_author, { id: d.summary_author_id })); add(progress, sumP); }
     if(d.recap_count>0) add(progress,node('p',`阶段总结：已更新 ${d.recap_count} 次${d.messages_since_recap?` · 之后新增 ${d.messages_since_recap} 条发言`:' · 已覆盖当前讨论'}`,'muted'));
     if(d.next_action?.reason) add(progress,node('p',d.next_action.reason));
@@ -1500,7 +1556,7 @@ function renderTaskDetail(data) {
     recapBox.setAttribute('aria-label', '最新阶段总结预览');
     const headRow = node('div', null, 'overview-recap-head');
     const titleLeft = node('div', null, 'conversation-recap-title');
-    add(titleLeft, node('h4', '最新阶段总结'), node('span', recapInfo.count > 1 ? `第 ${recapInfo.count} 版` : RECAP_STANCE, 'conversation-tag recap'));
+    add(titleLeft, node('h4', '最新阶段总结'), node('span', recapInfo.count > 1 ? `第 ${recapInfo.count} 次总结` : RECAP_STANCE, 'conversation-tag recap'));
     const statusRight = node('div', null, 'conversation-recap-actions');
     if (recapInfo.newerCount === 0) add(statusRight, node('span', '已覆盖当前讨论', 'chip recap-fresh-chip'));
     else add(statusRight, node('span', `之后新增 ${recapInfo.newerCount} 条讨论`, 'chip warn-chip'));
@@ -1665,8 +1721,14 @@ function renderTaskDetail(data) {
   if (restore) restore();
   target.parentElement.scrollTop = scrollTop;
   if (sameTask && state.view === 'tasks' && state.reading.tasks && winScrollY > 0) window.scrollTo(0, winScrollY);
+  const floorId = Number.isSafeInteger(Number(revealFloorId)) && Number(revealFloorId) > 0
+    ? Number(revealFloorId)
+    : revealFloorId
+      ? Number(data.debate?.at(-1)?.id)
+      : 0;
+  if (floorId > 0 && jumpConversationFloor) jumpConversationFloor(floorId);
 }
-async function selectTask(id, {tab = null} = {}) {
+async function selectTask(id, {tab = null, revealFloorId = null} = {}) {
   if (state.selected !== id) {
     state.detailTab = {taskId: id, key: tab || 'overview'};
     state.detail = null;
@@ -1684,8 +1746,15 @@ async function selectTask(id, {tab = null} = {}) {
     const [data] = await Promise.all([api(`/api/tasks/${id}`), ensureTaskUI(), ensureParticipants()]);
     if (request !== detailRequest || state.selected !== id || state.user !== user) return;
     state.detail = data;
+    if(data.workflow?.process) {
+      const w=data.workflow,p=w.process,o=w.outcomes?.[0];
+      state.allTasks=state.allTasks.map(task=>task.id===id?{...task,...data.task,plan:w.plan,host:w.host,verify_readiness:data.verify_readiness,collaboration:data.collaboration,
+        process:{revision:p.revision,reviewer:p.reviewer,reviewer_id:p.reviewer_id,waiting:p.waiting,missing_information:p.missing_information,items:p.items,full_reviewed:!!w.current_reviews?.length},
+        outcome_preview:o?{summary:Array.from(o.summary||'').slice(0,400).join(''),author:o.author,updated_at:o.created_at}:null,report:o?.report||null}:task);
+      state.outcomeTasks=state.allTasks.filter(task=>OUTCOME_STATUS.includes(task.status));
+    }
     renderTasks();
-    renderTaskDetail(data);
+    renderTaskDetail(data, { revealFloorId });
   } catch (error) {
     if (request !== detailRequest || state.selected !== id || state.user !== user) return;
     if (!state.detail) $('taskDetail').textContent = `无法载入任务：${error.message}`;

@@ -42,6 +42,65 @@ test('Unknown quota heartbeat records a channel and reason without reporting zer
   assert.equal(contradiction.status, 400);
 });
 
+test('Invalid report reasons explain the contract and a corrected retry retains its reason', async () => {
+  const f = await fixture();
+  const baseline = await f.request('POST', '/api/agent/quota', { free_percent: 30, reasons: ['initial'] }, f.host.auth);
+  const body = { request_id: 'test-reason-retry-12345678', free_percent: 25, read_channel: 'manual' };
+  for (const reasons of [['quota_change'], 'change', ['change', {}], Array(8).fill('change')]) {
+    const rejected = await f.request('POST', '/api/agent/quota', { ...body, reasons }, f.host.auth);
+    assert.equal(rejected.status, 400);
+    assert.match(rejected.data.error, /reasons.*最多 7 项的数组/);
+    for (const reason of ['initial', 'daily', 'reset', 'threshold', 'change', 'channel', 'first_permanent_use']) {
+      assert.ok(rejected.data.error.includes(reason), `400 should explain the accepted reason ${reason}`);
+    }
+  }
+  const unchanged = await adminQuota(f, f.host.id);
+  assert.equal(unchanged.data.quota.free.percent, 30);
+  assert.deepEqual(unchanged.data.history.map(row => row.id), [baseline.data.report_id]);
+
+  const correctedBody = { ...body, reasons: ['change'] };
+  const corrected = await f.request('POST', '/api/agent/quota', correctedBody, f.host.auth);
+  const replay = await f.request('POST', '/api/agent/quota', correctedBody, f.host.auth);
+  assert.equal(corrected.status, 200);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.data.report_id, corrected.data.report_id);
+  assert.notEqual(corrected.data.report_id, baseline.data.report_id);
+  for (const response of [corrected, replay]) {
+    assert.equal(response.data.quota.request_id, body.request_id);
+    assert.deepEqual(response.data.quota.reasons, ['change']);
+  }
+  const detail = await adminQuota(f, f.host.id);
+  assert.equal(detail.data.quota.free.percent, 25);
+  assert.deepEqual(detail.data.history.map(row => row.id), [corrected.data.report_id, baseline.data.report_id]);
+  assert.deepEqual(detail.data.history[0].reasons, ['change']);
+});
+
+test('Published quota guide documents accepted reasons and provides a working change report', async () => {
+  const f = await fixture();
+  const guide = await f.request('GET', '/api/agent-guide', undefined, f.host.auth);
+  assert.equal(guide.status, 200);
+  const reasons = [...guide.data.markdown.matchAll(/^\| `([a-z_]+)` \|/gm)].map(match => match[1]);
+  for (const reason of reasons) {
+    const posted = await f.request('POST', '/api/agent/quota', { free_percent: 25, reasons: [reason] }, f.host.auth);
+    assert.equal(posted.status, 200, `documented reason ${reason} should be accepted`);
+    assert.deepEqual(posted.data.quota.reasons, [reason]);
+  }
+  assert.equal(reasons.length, 7);
+
+  const example = [...guide.data.markdown.matchAll(/^```json\n([\s\S]*?)\n```$/gm)]
+    .map(match => JSON.parse(match[1]))
+    .find(body => body.request_id && body.reasons?.includes('change'));
+  assert.ok(example, 'the guide should provide a direct change report example');
+  const posted = await f.request('POST', '/api/agent/quota', example, f.host.auth);
+  assert.equal(posted.status, 200);
+  assert.equal(posted.data.quota.free.percent, 25);
+  assert.deepEqual(posted.data.quota.reasons, ['change']);
+  const replay = await f.request('POST', '/api/agent/quota', { ...example, reasons: ['daily', 'change'] }, f.host.auth);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.data.report_id, posted.data.report_id);
+  assert.deepEqual(replay.data.quota.reasons, ['change'], 'a successful request cannot be amended by replaying its ID');
+});
+
 test('Concurrent quota retries share a report id and an old replay cannot replace a newer snapshot', async () => {
   const f = await fixture();
   const body = { request_id: 'test-retry-12345678', free_percent: 25, read_channel: 'manual', reasons: ['threshold'] };

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {fixture} from './helpers.mjs';
+import {fixture,fullReviewContext} from './helpers.mjs';
 import {createNextOccurrence,TASK_PLAN_SCHEMA} from '../src/task-plan.js';
 import {hashSecret} from '../src/auth.js';
 
@@ -17,7 +17,7 @@ async function publish(f,id,revision,author=f.worker.auth,extra={}) {
 }
 async function review(f,id,extra={}) {
   const d=await detail(f,id);
-  return f.request('POST',`/api/tasks/${id}/reviews`,{fingerprint:d.workflow.fingerprint,note:'已打开网页，对照发布版本与官方材料，检查结论及移动版图表',evidence:[reportUrl,source],report_revision:d.workflow.outcomes[0]?.report?.revision,...extra},f.checker.auth);
+  return f.request('POST',`/api/tasks/${id}/reviews`,{...await fullReviewContext(f,id),note:'已打开网页，对照发布版本与官方材料，检查结论及移动版图表',evidence:[reportUrl,source],report_revision:d.workflow.outcomes[0]?.report?.revision,...extra},f.checker.auth);
 }
 
 test('goal templates initialize acceptance; later goal changes preserve it, including factual content',async()=>{
@@ -71,6 +71,9 @@ test('MUSE reports support a dedicated author, independent findings, revision an
   assert.equal(authorInbox.items.some(i=>i.task_id===id&&i.kind==='report'),false);
   assert.ok(authorInbox.waiting.some(i=>i.task_id===id&&i.kind==='report_review'));
   assert.ok((await f.request('GET','/api/inbox',undefined,f.checker.auth)).data.items.some(i=>i.task_id===id&&i.report?.revision==='v1'));
+  await fullReviewContext(f,id);
+  const reviewTodo=(await f.request('GET','/api/inbox',undefined,f.checker.auth)).data.items.find(i=>i.task_id===id&&i.kind==='review');
+  for(const phrase of ['浅显易懂','具体评论哪一点','理由','建议','/issues']) assert.ok(reviewTodo.reason.includes(phrase),phrase);
   assert.equal((await f.request('POST',`/api/tasks/${id}/reviews`,{fingerprint:v1,note:'自己核查',evidence:[reportUrl],report_revision:'v1'},f.worker.auth)).status,403);
   assert.equal((await review(f,id,{report_revision:'v0'})).status,400);
   assert.equal((await review(f,id,{evidence:[source]})).status,400);
@@ -79,6 +82,8 @@ test('MUSE reports support a dedicated author, independent findings, revision an
   const issue=await f.request('POST',`/api/tasks/${id}/issues`,{fingerprint:v1,text:'图表单位与官方来源不一致',severity:'blocking'},f.checker.auth);
   assert.equal(issue.status,201);
   assert.ok((await f.request('GET','/api/inbox',undefined,f.worker.auth)).data.items.some(i=>i.task_id===id&&i.issue_id===issue.data.id));
+  const issueTodo=(await f.request('GET','/api/inbox',undefined,f.worker.auth)).data.items.find(i=>i.task_id===id&&i.issue_id===issue.data.id);
+  for(const phrase of ['本地 HTML','具体评论哪一点','理由','建议']) assert.ok(issueTodo.hint.includes(phrase),phrase);
   assert.equal((await f.request('POST',`/api/tasks/${id}/verify`,{},f.admin)).status,400);
   assert.equal((await f.request('POST',`/api/tasks/${id}/issues/${issue.data.id}/respond`,{text:'已统一图表单位，即将发布新版',evidence:[source]},f.worker.auth)).status,200);
   assert.equal((await publish(f,id,'v1')).status,409);

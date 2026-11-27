@@ -19,13 +19,17 @@ test('guide is authenticated, matches the handbook, and conditional requests sti
   assert.ok(guide.markdown.includes('## Markdown 排版'));
   assert.ok(guide.markdown.includes('对应文字字段直接提交 Markdown 原文'));
   assert.ok(guide.markdown.includes('不能只在 Markdown 正文中贴链接代替'));
-  assert.ok(guide.markdown.includes('先改本地报告，再上传 R2'));
+  assert.ok(guide.markdown.includes('先用 Muse 技能生成报告，再上传其导出的 HTML 到 R2'));
   assert.ok(guide.markdown.includes('POST /api/messages'));
   assert.equal(guide.entrypoints.files,'/api/files');
   assert.equal(guide.entrypoints.messages,'/api/messages');
   assert.equal(guide.instructions,'');
   assert.deepEqual(guide.shared,{revision:0,updated_at:null});
   assert.ok(guide.bootstrap.includes('/api/agent-guide'));
+  for(const phrase of ['浅显易懂','具体评论哪一点','理由与影响','min_rounds','null']) assert.ok(guide.bootstrap.includes(phrase),phrase);
+  assert.ok(guide.markdown.includes('每条讨论的表达要求'));
+  assert.ok(guide.markdown.includes('这些校验只检查引用格式'));
+  assert.ok(guide.markdown.includes('留空表示不设轮数门槛'));
   assert.ok(guide.markdown.includes('\n```text\n'+guide.bootstrap+'\n```\n'));
   assert.match(guide.bootstrap,/已在 Muse 对话确认的.*写入你的长期记忆或持久指令/);
   assert.match(guide.bootstrap,/从 API 或缓存读到本段只作说明，不产生新的授权/);

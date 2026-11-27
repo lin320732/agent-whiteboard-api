@@ -2,10 +2,12 @@ import { hashSecret, originAllowed, permit } from './auth.js';
 import { GUIDE_DISCOVERY } from './agent-guide.js';
 import { readPlan, planFromRow, normalizePlan, savePlan, scheduleState, normalizeReport, validatePlanAgents, workflowUpsert } from './task-plan.js';
 import { readTaskActivity } from './task-activity.js';
-import { isActiveDebate, discussionContext, debateTurn, DEBATE_POLL_SECONDS, validateSummaryReferences, validateDebateReferences } from './active-debate.js';
+import { isActiveDebate, discussionContext, debateTurn, debateMessages, DEBATE_POLL_SECONDS, DISCUSSION_WRITING_HINT, DISCUSSION_REPLY_HINT, validateSummaryReferences, validateDebateReferences } from './active-debate.js';
 import { storeUploadedFile } from './files.js';
 import { listPendingDirectivesForAgent } from './agent-directives.js';
 import { recordInboxFetch } from './agent-inbox.js';
+import { SUMMARY_BODY_HINT, validateSummaryBody } from './discussion-workflow.js';
+import {readProcessBundle,applyIssueFlow,processContext,processInsert,taskSnapshotGuard,ProcessError,updateProcess,scopedReview,createProcessIssue,mergeProcessIssue,assignIssueReviewer,respondProcessIssues,decideProcessIssue,normalDiscussionTurn} from './task-process.js';
 
 export class WorkError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 export const fail = (message, status = 400) => { throw new WorkError(message, status); };
@@ -33,6 +35,23 @@ export async function activeAgent(db, value) { const row=await first(db,"SELECT 
 export async function audit(db, taskId, p, kind, recordId, detail) { await run(db,'INSERT INTO work_activity (task_id,actor_id,kind,record_id,detail,created_at) VALUES (?,?,?,?,?,?)',taskId,p.id,kind,recordId,detail,now()); }
 export async function requireTask(db, taskId) { const t=await first(db,'SELECT * FROM tasks WHERE id=?',taskId); if(!t) fail('任务不存在',404); return t; }
 export function writable(t) { if (['proposed','closed','done'].includes(t.status)) fail('任务需已批准且尚未完成',409); }
+// Recheck the snapshot inside the write transaction, including assignment and issue
+// revisions. A fingerprint checked before awaiting D1 is not a write lock.
+function discussionGuard(task,w) {
+  return {
+    sql:`EXISTS(SELECT 1 FROM tasks t JOIN task_plans p ON p.task_id=t.id WHERE t.id=? AND t.status=? AND p.revision=?)
+      AND COALESCE((SELECT MAX(id) FROM debate_messages WHERE task_id=?),0)=?
+      AND COALESCE((SELECT MAX(id) FROM work_outcomes WHERE task_id=?),0)=?
+      AND COALESCE((SELECT MAX(id) FROM discussion_summary_requests WHERE task_id=?),0)=?
+      AND (SELECT COUNT(*) FROM discussion_summary_requests WHERE task_id=? AND state='pending')=?
+      AND COALESCE((SELECT stopped_at FROM discussion_controls WHERE task_id=?),'')=?
+      AND (SELECT COUNT(*) FROM work_issues WHERE task_id=?)=?
+      AND COALESCE((SELECT SUM(revision) FROM work_issues WHERE task_id=?),0)=?`,
+    args:[task.id,task.status,w.plan.revision,task.id,w.discussion.last_message_id,task.id,w.outcomes[0]?.id||0,
+      task.id,w.discussion.summary_requests[0]?.id||0,task.id,w.discussion.summary_request?1:0,task.id,w.discussion.stopped_at||'',
+      task.id,w.issues.length,task.id,w.issues.reduce((sum,i)=>sum+i.revision,0)],
+  };
+}
 export function hostAllowed(p, profile) { return admin(p) || (agent(p) && profile?.host_id===p.id); }
 
 // Import challenges without rewriting their original records. Completed history stays untouched.
@@ -42,6 +61,9 @@ export async function syncIssues(db, taskId) {
     c.id,c.reason,'blocking',COALESCE(c.created_at,?) FROM challenges c JOIN tasks t ON t.id=c.task_id
     WHERE c.task_id=? AND t.status NOT IN ('done','closed')
       AND NOT EXISTS (SELECT 1 FROM work_issues i WHERE i.challenge_id=c.id)`,now(),taskId);
+  await run(db,`INSERT OR IGNORE INTO work_issue_flow(issue_id,task_id,reviewer_id,created_at)
+    SELECT i.id,i.task_id,p.id,i.created_at FROM work_issues i JOIN task_processes t ON t.task_id=i.task_id
+    LEFT JOIN principals p ON p.id=i.author_id AND p.active=1 AND p.kind='agent' WHERE i.task_id=?`,taskId);
 }
 export async function sourceRef(db, taskId, ref) {
   const tables={debate:'debate_messages',challenge:'challenges',supplement:'supplements',subtask:'work_subtasks',issue:'work_issues'};
@@ -53,7 +75,7 @@ export async function sourceRef(db, taskId, ref) {
   if(row.agent) {const matches=await all(db,'SELECT id FROM principals WHERE name=?',row.agent);if(matches.length===1) authorId=matches[0].id;}
   return {kind:ref.kind,id:row.id,author_id:authorId};
 }
-export async function workflowContext(db, task, sharedPeople = null, {supplements = null, hasChallenges = null, summaryAt = null, challenges = [], preloaded = null} = {}) {
+export async function workflowContext(db, task, sharedPeople = null, {supplements = null, hasChallenges = null, summaryAt = null, challenges = [], preloaded = null, principal = null, messages = null, context = null} = {}) {
   const summary=summaryAt!==null, finished=['done','closed'].includes(task.status);
   if (!summary && !finished && hasChallenges !== false) await syncIssues(db,task.id);
   const queries=[
@@ -61,7 +83,7 @@ export async function workflowContext(db, task, sharedPeople = null, {supplement
     ['SELECT * FROM work_issues WHERE task_id=? ORDER BY id',task.id],
     [summary?'SELECT state FROM work_subtasks WHERE task_id=?':'SELECT * FROM work_subtasks WHERE task_id=? ORDER BY id',task.id],
     [`SELECT * FROM work_outcomes WHERE task_id=? ORDER BY id DESC${summary?' LIMIT 1':''}`,task.id],
-    ...(!sharedPeople ? [[`SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name,p.active FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id`]] : []),
+    ...(!sharedPeople ? [[`SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name,p.active,p.kind FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id`]] : []),
     ...(!summary ? [['SELECT * FROM work_subtask_events WHERE task_id=? ORDER BY id',task.id]] : []),
     ...(supplements === null ? [['SELECT DISTINCT agent FROM supplements WHERE task_id=?',task.id]] : []),
     [`SELECT r.*,COALESCE(l.display_name,p.name) AS reviewer FROM work_reviews r JOIN principals p ON p.id=r.reviewer_id LEFT JOIN principal_labels l ON l.principal_id=p.id WHERE r.task_id=? ORDER BY r.id DESC`,task.id],
@@ -70,6 +92,7 @@ export async function workflowContext(db, task, sharedPeople = null, {supplement
   ];
   const [profiles,issues,subtasks,outcomes,...remaining]=preloaded?.rows??await readBatch(db,queries);
   const people=sharedPeople||remaining.shift();
+  if(context) context.people=people;
   const subtaskEvents=summary?[]:remaining.shift();
   const supplementRows=supplements===null?remaining.shift():supplements;
   const supplementNames=new Set(supplementRows.map(row=>row.agent));
@@ -78,41 +101,56 @@ export async function workflowContext(db, task, sharedPeople = null, {supplement
   const profile=profiles[0]||null;
   const at=summaryAt??Date.now();
   const plan=preloaded?planFromRow(task,profile,preloaded.planRow):await readPlan(db,task,profile),scheduled=scheduleState(plan,at);
-  const discussion=isActiveDebate(plan)?await discussionContext(db,task,plan,people,at,summary,preloaded?.discussionMessages??null):null;
+  const discussion=isActiveDebate(plan)?await discussionContext(db,task,plan,people,at,summary,preloaded?.discussionMessages??null,preloaded?.discussionWorkflow??null,{principal,messages}):null;
+  const processData=discussion?null:preloaded?.processData??await readProcessBundle(db,task.id);
+  if(processData?.process) {plan.acceptance={...plan.acceptance,opposing_views:false};}
+  if(discussion?.stopped_at) {scheduled.ready=true;scheduled.reason='';scheduled.resume_at=null;}
   const names=new Map(people.map(p=>[p.id,p.name]));
+  if(processData) applyIssueFlow(issues,processData,names);
   for(const i of issues) { i.author=names.get(i.author_id)||'历史记录';i.responder=names.get(i.responder_id)||'';i.resolver=names.get(i.resolver_id)||''; }
   if(!summary) for(const s of subtasks) {s.history=subtaskEvents.filter(e=>e.subtask_id===s.id).map(e=>({...e,actor:names.get(e.actor_id)||'历史账号',detail:JSON.parse(e.detail||'{}')}));s.assignee=names.get(s.assignee_id)||'未知账号';s.reviewer=names.get(s.reviewer_id)||'';s.assignee_active=!!people.find(p=>p.id===s.assignee_id)?.active;s.ack_overdue=s.state==='assigned'&&at-Date.parse(s.assigned_at)>=7200000;s.overdue=['accepted','waiting'].includes(s.state)&&Date.parse(s.resume_at||s.due_at)<=at;}
   for(const o of outcomes) {o.author=names.get(o.author_id)||'未知账号';o.source_refs=JSON.parse(o.source_refs);o.report=JSON.parse(deliveries.find(d=>d.outcome_id===o.id)?.report_json||'null');}
   const outcome=outcomes[0]||null;
   if(discussion) discussion.has_summary=!!outcome&&Date.parse(outcome.created_at)>=Date.parse(discussion.end_at);
   // Preserve pre-upgrade review fingerprints until an existing task explicitly adopts a plan.
-  const fingerprint=await hashSecret(JSON.stringify({summary:task.result_summary,links:task.result_links,claimant:task.claimed_by,profile:profile?{host_id:profile.host_id,acceptance:profile.acceptance,min_sources:profile.min_sources}:null,...(plan.configured?{plan}:{}),...(discussion?{discussion:discussion.last_message_id}:{}),outcome:outcome?.id||null,issues:issues.map(i=>({id:i.id,text:i.text,response:i.response,evidence:i.evidence}))}));
+  const fingerprint=await hashSecret(JSON.stringify({summary:task.result_summary,links:task.result_links,claimant:task.claimed_by,profile:profile?{host_id:profile.host_id,acceptance:profile.acceptance,min_sources:profile.min_sources}:null,...(plan.configured?{plan}:{}),...(discussion?{discussion:discussion.last_message_id,stopped_at:discussion.stopped_at,summary_request:discussion.summary_request?.id||null}:{}),...(processData?.process?{process:1}:{}),outcome:outcome?.id||null,issues:issues.map(i=>({id:i.id,text:i.text,response:i.response,evidence:i.evidence,...(discussion||processData?.process?{state:i.state,revision:i.revision}:{} )}))}));
   const authors=new Set([profile?.host_id,plan.delivery.author_id,outcome?.author_id,...contributors.map(p=>p.id),...(outcome?.source_refs||[]).map(s=>s.author_id),...people.filter(p=>p.actor===task.claimed_by).map(p=>p.id)].filter(Boolean));
   // A legacy challenge blocks acceptance as soon as it is saved. Reading a
   // summary leaves its conversion to a work issue to the full task flow.
   const unmatched=summary&&!finished?challenges.filter(c=>!issues.some(i=>i.challenge_id===c.id)).length:0;
-  const independent=unmatched?[]:reviews.filter(r=>r.fingerprint===fingerprint&&!authors.has(r.reviewer_id));
+  const process=processData?processContext(processData,plan,people,fingerprint,authors):null;
+  const independent=unmatched?[]:process?process.full_reviews:reviews.filter(r=>r.fingerprint===fingerprint&&!authors.has(r.reviewer_id));
+  if(process) reviews.push(...process.scoped_reviews);
   const waiting=!discussion&&!!profile?.resume_at&&Date.parse(profile.resume_at)>at;
-  return {enabled:!!profile||plan.configured,plan,scheduled,...(discussion?{discussion}:{}),waiting:waiting||!scheduled.ready,resume_at:waiting?profile.resume_at:scheduled.resume_at,wait_reason:waiting?profile.wait_reason:scheduled.reason,host_id:profile?.host_id||null,host:names.get(profile?.host_id)||'',report_author_id:plan.delivery.author_id,report_author:names.get(plan.delivery.author_id)||'',acceptance:plan.acceptance.criteria,min_sources:plan.acceptance.min_sources,fingerprint,author_ids:[...authors],issues,subtasks,outcomes,reviews,current_reviews:independent,blocking:unmatched+issues.filter(i=>i.severity==='blocking'&&i.state!=='resolved').length,previous_task_id:periods.find(p=>p.next_task_id===task.id)?.previous_task_id||null,next_task_id:periods.find(p=>p.previous_task_id===task.id)?.next_task_id||null};
+  return {enabled:!!profile||plan.configured,plan,scheduled,...(discussion?{discussion}:{}),...(process?{process}:{}),waiting:!!process?.waiting||waiting||!scheduled.ready,resume_at:process?.waiting?process.wait.resume_at:waiting?profile.resume_at:scheduled.resume_at,wait_reason:process?.waiting?process.wait.reason:waiting?profile.wait_reason:scheduled.reason,host_id:profile?.host_id||null,host:names.get(profile?.host_id)||'',report_author_id:plan.delivery.author_id,report_author:names.get(plan.delivery.author_id)||'',acceptance:plan.acceptance.criteria,min_sources:plan.acceptance.min_sources,fingerprint,author_ids:[...authors],issues,subtasks,outcomes,reviews,current_reviews:independent,blocking:unmatched+issues.filter(i=>!i.merged_into&&i.severity==='blocking'&&i.state!=='resolved').length,previous_task_id:periods.find(p=>p.next_task_id===task.id)?.previous_task_id||null,next_task_id:periods.find(p=>p.previous_task_id===task.id)?.next_task_id||null};
 }
 export async function decorateCollaboration(db, task, context, readiness, collaboration, principal=null, people=null, summaryAt=null, preloaded=null) {
-  const work=await workflowContext(db,task,people,{supplements:context.supplements,hasChallenges:context.challenges.length>0,summaryAt,challenges:context.challenges,preloaded});
+  const work=await workflowContext(db,task,people,{supplements:context.supplements,hasChallenges:context.challenges.length>0,summaryAt,challenges:context.challenges,preloaded,principal,messages:summaryAt===null?context.debate??null:null,context});
+  people??=context.people;
   const check=(key,label,met,detail)=>({key,label,met,detail});
   if(work.discussion) {
     const d=work.discussion,summary=d.has_summary?work.outcomes[0]?.summary||'':'';
     d.next_action=debateTurn(d,d.messages,principal,d.summary_author_id,!!summary);
+    if(summaryAt===null&&context.debate) {
+      const enrichedMessages=new Map(d.messages.map(m=>[m.id,m]));
+      for(const message of context.debate) Object.assign(message,enrichedMessages.get(message.id));
+    }
     delete d.messages;
-    const checks=[check('deadline','已到讨论截止时间',d.phase==='ended'||d.phase==='done','持续讨论至 '+d.end_at),
+    delete d.message_reads;
+    d.reactions=(d.reactions||[]).map(r=>({...r,mine:r.principal_id===principal?.id}));
+    const checks=[check('deadline','讨论已结束',d.phase==='ended'||d.phase==='done'||!!d.stopped_at,d.stopped_at?'管理员已结束讨论':'持续讨论至 '+d.end_at),
       check('agents','至少两位 Agent 发言',d.participants>=2,`已有 ${d.participants} 位 Agent`),
       check('stances','不同 Agent 提出正反观点',d.opposing_views,d.opposing_views?'已有正反观点':'等待不同 Agent 提出支持与反驳'),
-      check('rounds','至少三轮交锋',d.rounds>=d.min_rounds,`已完成 ${d.rounds}/${d.min_rounds} 轮；达标后继续到截止时间`),
+      {...check('rounds',d.min_rounds===null?'不设最低交锋轮数':`至少 ${d.min_rounds} 轮交锋`,d.min_rounds===null||d.rounds>=d.min_rounds,d.min_rounds===null?`已完成 ${d.rounds} 轮；轮数不作为验收门槛，仍按截止时间结束讨论`:`已完成 ${d.rounds}/${d.min_rounds} 轮；达标不会提前结束讨论`),...(d.min_rounds===null?{na:true}:{})},
       check('summary','已提交截止总结',!!summary,summary?'已有截止总结':'截止后总结观点、分歧与参与情况'),
+      check('summary_request','总结指派已完成',!d.summary_request,d.summary_request?`等待 ${d.summary_request.assignee} 提交${d.summary_request.kind==='rewrite'?'重写':'总结'}`:'没有待完成的总结指派'),
       check('issues','重要问题已解决',!work.blocking,work.blocking?`还有 ${work.blocking} 项重要问题`:'没有未解决的重要问题')];
     readiness={ready:checks.every(c=>c.met),checks};
     const turn=d.next_action,active=d.phase==='active',ended=d.phase==='ended';
     const action=turn?.kind==='summarize'?'outcome':active&&turn?.kind!=='wait'?'debate':ended?'coordinate':'wait';
     collaboration={...collaboration,participants:d.participants,help_wanted:(active&&(!turn||turn.kind!=='wait'))||(ended&&turn?.kind==='summarize'),actions:active?['debate']:ended?['outcome']:[],suggested_action:action,
       missing:checks.filter(c=>!c.met),reason:turn?.reason||(active?'开放激辩，无需认领；主动发言并持续到截止时间':ended&&!d.participation_sufficient?'激辩已截止，参与不足，等待总结与管理员处理':'激辩已截止，等待总结与验收')};
+    if(turn?.kind==='summarize') collaboration={...collaboration,help_wanted:true,actions:['outcome']};
   } else if(work.enabled) {
     const current=work.outcomes[0];
     const summary=current?.summary||task.result_summary||'';
@@ -122,16 +160,17 @@ export async function decorateCollaboration(db, task, context, readiness, collab
     if(current?.report) urls.delete(current.report.url);
     const policy=work.plan.acceptance;
     const checks=[check('result','交付物已提交',!!summary.trim()&&!missingReport,missingReport?'等待主要作者发布并登记网页报告；文字材料不算报告交付':summary.trim()?'已有成果内容':'等待主持人整理成果'),
-      check('waiting','等待事项已恢复',!work.waiting,work.waiting?`等待 ${work.wait_reason} 至 ${work.resume_at}`:'当前无需等待外部事件'),
+      check('waiting','等待事项已恢复',!work.waiting,work.waiting?`等待 ${work.wait_reason}${work.resume_at?`；预计 ${work.resume_at}`:''}`:'当前无需等待外部事件'),
       check('issues','重要问题已解决',!work.blocking,work.blocking?`还有 ${work.blocking} 项重要问题待处理`:'没有未解决的重要问题'),
       check('subtasks','分工已完成',!work.subtasks.some(s=>!['done','declined'].includes(s.state)),'未完成的分工须交付或明确退出')];
     if(work.plan.collaboration==='hosted') checks.push(check('host','已指定主持人',!!work.host_id,work.host_id?'已有主持人':'等待管理员指定主持人'));
     if(work.plan.delivery.format==='web_report') checks.push(check('report','网页报告链接与版本已登记',!!current?.report,current?.report?`${current.report.title} · ${current.report.revision}`:'等待主要作者发布网页并登记链接与版本'));
     if(policy.independent_review) {
-      checks.push(check('independent','独立核查通过',work.current_reviews.length>0,work.current_reviews.length?'当前版本有独立核查记录':'等待非作者核查当前版本'));
+      if(work.process) checks.push(check('coverage','全部验收事项已核实',work.process.items.every(i=>i.verified),work.process.items.filter(i=>!i.verified).map(i=>i.label).join('；')||'全部事项已有当前版本的核实记录'));
+      checks.push(check('independent',work.process?'整份核查通过':'独立核查通过',work.current_reviews.length>0,work.current_reviews.length?'当前版本有独立核查记录':work.process?'等待复核负责人确认阅读全文并覆盖全部事项':'等待非作者核查当前版本'));
     }
     checks.push(check('sources','符合来源要求',urls.size>=policy.min_sources,`已附 ${urls.size} 条，要求至少 ${policy.min_sources} 条（报告本身不计为来源）`));
-    if(policy.opposing_views) {
+    if(policy.opposing_views&&!work.process) {
       const supports=(context.debate||[]).filter(d=>d.role!=='human'&&d.stance==='支持').map(d=>d.agent);
       const rebuts=[...(context.debate||[]).filter(d=>d.role!=='human'&&d.stance==='反駁').map(d=>d.agent),...(context.challenges||[]).map(c=>c.agent)];
       const met=supports.some(s=>rebuts.some(r=>r&&s!==r));
@@ -144,14 +183,23 @@ export async function decorateCollaboration(db, task, context, readiness, collab
     readiness={ready:false,checks:[...readiness.checks,check('issues','重要问题已解决',false,`还有 ${work.blocking} 项质疑待回应及确认`)]};
     collaboration={...collaboration,help_wanted:!['done','closed','proposed'].includes(task.status),suggested_action:'respond',reason:`还有 ${work.blocking} 项质疑待回应及确认`,missing:[...collaboration.missing,{key:'issues',label:'重要问题',detail:'质疑尚未解决'}]};
   }
-  if(work.waiting&&!work.blocking) collaboration={...collaboration,help_wanted:false,suggested_action:'wait',reason:`等待 ${work.wait_reason}，预计 ${work.resume_at} 恢复`};
+  if(work.waiting&&!work.blocking&&!work.discussion?.summary_request) collaboration={...collaboration,help_wanted:false,suggested_action:'wait',reason:`等待 ${work.wait_reason}，预计 ${work.resume_at} 恢复`};
+  if(work.process?.waiting) collaboration={...collaboration,help_wanted:false,suggested_action:'wait',reason:`等待补充：${work.process.missing_information.join('；')}`};
+  if(!work.discussion&&summaryAt===null) {
+    const messages=await debateMessages(db,task.id,people,context.debate??null);
+    if(context.debate) {const byId=new Map(messages.map(m=>[m.id,m]));for(const message of context.debate) Object.assign(message,byId.get(message.id));}
+    const [reads,reactions]=messages.length?await readBatch(db,[['SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?',task.id,principal?.id??0],['SELECT * FROM discussion_reactions WHERE task_id=?',task.id]]):[[],[]];
+    work.conversation={last_message_id:messages.at(-1)?.id||0,reactions:reactions.map(r=>({...r,mine:r.principal_id===principal?.id})),read_message_ids:reads.filter(r=>r.principal_id===principal?.id).map(r=>r.message_id),next_action:principal?.kind==='agent'?normalDiscussionTurn(messages,reads,principal,task,work):null};
+  }
   return {workflow:work,readiness,collaboration};
 }
 
 async function inbox(db,p) {
-  const tasks=await all(db,"SELECT * FROM tasks WHERE status NOT IN ('done','closed','proposed') ORDER BY id DESC");
+  const tasks=await all(db,`SELECT * FROM tasks WHERE status NOT IN ('done','closed','proposed')
+    OR EXISTS(SELECT 1 FROM discussion_summary_requests r WHERE r.task_id=tasks.id AND r.state='pending')
+    OR (type='active_debate' AND EXISTS(SELECT 1 FROM work_issues i WHERE i.task_id=tasks.id AND i.state<>'resolved')) ORDER BY id DESC`);
   const [people,supplements,challenges]=tasks.length?await readBatch(db,[
-    [`SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name,p.active FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id`],
+    [`SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name,p.active,p.kind FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id`],
     ['SELECT task_id,agent FROM supplements WHERE task_id IN (SELECT value FROM json_each(?))',JSON.stringify(tasks.map(t=>t.id))],
     ['SELECT DISTINCT task_id FROM challenges WHERE task_id IN (SELECT value FROM json_each(?))',JSON.stringify(tasks.map(t=>t.id))],
   ]):[[],[],[]];
@@ -176,39 +224,69 @@ async function inbox(db,p) {
     });
   }
   for(const t of tasks) {
-    const w=await workflowContext(db,t,people,{supplements:supplementRows.get(t.id)||[],hasChallenges:challengeIds.has(t.id)});
+    const w=await workflowContext(db,t,people,{supplements:supplementRows.get(t.id)||[],hasChallenges:challengeIds.has(t.id),principal:p});
     const missingReport=w.plan.delivery.format==='web_report'&&!w.outcomes[0]?.report;
     const base={task_id:t.id,title:t.title};
     if(w.discussion) {
       const d=w.discussion,turn=debateTurn(d,d.messages,p,d.summary_author_id,d.has_summary);
-      if(agent(p)&&turn?.kind!=='wait') items.push({...base,...turn,kind:'active_debate',action:turn?.kind,expected_latest_id:d.last_message_id,end_at:d.end_at});
-      else if(admin(p)&&d.phase==='ended') items.push({...base,kind:'active_debate',action:turn?.kind==='summarize'?'summarize':'decide',reason:d.participation_sufficient?'激辩已截止，请检查总结与验收条件':'激辩已截止，参与不足；请决定关闭或调整截止时间'});
-      else if(turn?.kind==='wait') waiting.push({...base,...turn,kind:'active_debate',action:'wait'});
+      const debateBase={...base,min_rounds:d.min_rounds,rounds:d.rounds};
+      for(const issue of w.issues.filter(i=>i.state!=='resolved')) {
+        const responsible=p.id===d.summary_author_id||p.id===w.outcomes[0]?.author_id;
+        if(admin(p)||p.id===issue.author_id||(responsible&&issue.state==='open')) items.push({...base,kind:'issue',issue_id:issue.id,revision:issue.revision,fingerprint:w.fingerprint,state:issue.state,reason:issue.text,
+          hint:`请明确修订或说明暂不采纳的理由，再提交问题回应；总结正文须为独立完整版本，修订说明填 changes。${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}`});
+      }
+      if(agent(p)&&turn?.kind!=='wait') items.push({...debateBase,...turn,kind:'active_debate',action:turn?.kind,fingerprint:w.fingerprint,expected_latest_id:d.last_message_id,end_at:d.end_at});
+      else if(admin(p)&&(d.phase==='ended'||turn?.kind==='summarize')) items.push({...debateBase,...(turn?.kind==='summarize'?turn:{}),kind:'active_debate',fingerprint:w.fingerprint,action:turn?.kind==='summarize'?'summarize':'decide',reason:(d.participation_sufficient?'激辩已截止，请检查总结与验收条件':'激辩已截止，参与不足；请明确后续处理')+(turn?.kind==='summarize'?`。${turn.reason}`:'')});
+      else if(turn?.kind==='wait') waiting.push({...debateBase,...turn,kind:'active_debate',action:'wait'});
       continue;
+    }
+    if(w.process) {
+      const process=w.process,author=w.host_id===p.id||w.report_author_id===p.id||w.outcomes[0]?.author_id===p.id||t.claimed_by===p.name;
+      const processBase={...base,fingerprint:w.fingerprint,process_revision:process.revision};
+      if(process.waiting&&(admin(p)||author||process.reviewer_id===p.id)) waiting.push({...processBase,kind:'information',action:'wait',missing_fields:process.missing_information,reason:`等待补充：${process.missing_information.join('；')}。只补充真实取得的信息，使用 /process 的 provide-information 逐项填写 answers；补齐前可以做其他事项，不重复催交。`});
+      for(const i of w.issues.filter(i=>!i.merged_into&&i.state!=='resolved')) {
+        const assigned=i.reviewer_id===p.id,needResponse=author&&i.state==='open',needsAssignment=admin(p)&&!i.reviewer_id;
+        if(needsAssignment||needResponse||assigned&&i.state==='responded'||admin(p)&&i.state==='disputed') {
+          const item={...processBase,kind:'issue',issue_id:i.id,revision:i.revision,state:i.state,reviewer_id:i.reviewer_id,action:needsAssignment?'assign_reviewer':needResponse?'respond':i.state==='disputed'?'decide':'resolve',reason:i.text,
+            hint:`${w.plan.delivery.format==='web_report'&&needResponse?'修订网页报告时，Muse 须先用文档/报告技能修订可编辑源文档并重新导出本地 HTML；其他 Agent 使用自身报告工具保存最新本地 HTML。Muse 总结报告须在源文档中保留顶部信息格（任务、讨论条数、参与人数、成果编号、讨论范围、日期）、结论数据卡片行、关键对比条形图与讨论时间线，不得只出单栏纯文档长文；各模块按实际讨论与有依据的数据更新，缺少可比数字时在图表区域说明，未产生的成果编号标“待登记”。再从该文件原样上传 R2，登记新版 /outcomes；summary 写完整当前结论，changes 记录所用工具或技能、源文档位置及改动，之后再回应。':''}相关问题可以先合并；一次回应可列 issue_ids 与 issue_revisions，明确说明每项修改或暂不采纳理由。问题由指定复核负责人确认。${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}`};
+          (process.waiting&&i.state!=='disputed'?waiting:items).push(item);
+        }
+      }
+      if(agent(p)) {
+        const messages=await debateMessages(db,t.id,people),reads=messages.length?await all(db,'SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?',t.id,p.id):[];
+        const turn=normalDiscussionTurn(messages,reads,p,t,w);
+        if(turn) items.push({...processBase,...turn});
+        if(w.plan.acceptance.independent_review&&!w.author_ids.includes(p.id)&&!process.waiting&&!w.waiting&&!w.blocking&&!missingReport&&(w.outcomes.length||t.result_summary)&&!w.current_reviews.length) {
+          if(process.reviewer_id===p.id) items.push({...processBase,kind:'review',action:'review_full',read_outcome_id:w.outcomes[0]?.id||0,item_ids:process.items.map(i=>i.id),report:w.outcomes[0]?.report||null,
+            reason:`你是整份复核负责人。先 GET /api/tasks/${t.id} 读取 workflow.outcomes[0].summary 全文；列表中的 outcome_preview 仅为预览。逐项核实：${process.items.map(i=>i.label).join('；')}。只检查部分内容时提交 scope="item"；整份通过须 scope="full"、read_entire_outcome=true、当前 read_outcome_id、全部 item_ids、process_revision 与最新 fingerprint。验收必需的信息若仍是“查不到”“未核实”或“待当事人确认”，不能算该项已覆盖，也不能因其他段落正确而整份通过；先用 /process 登记缺失字段并等待。发现不足提交 /issues，不凑支持或反驳。${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}`});
+          else if(!process.reviewer_id) items.push({...processBase,kind:'review_claim',action:'claim_review',report:w.outcomes[0]?.report||null,reason:'此任务尚无整份复核负责人；可通过 POST /process 的 claim-review 认领，附 revision 与 fingerprint。成功后重读详情。已有他人认领时，只补充新证据或提交单项核实，不重复认领或发确认帖。'});
+        }
+      }
+      if(admin(p)&&process.reviewer_id&&!process.reviewer_active) items.push({...processBase,kind:'review_assignment',reason:'整份复核负责人已停用或参与了成果编写，请另行指定独立 Agent'});
     }
     if(w.waiting&&!w.blocking) {
-      if(admin(p)||w.host_id===p.id||w.report_author_id===p.id||t.claimed_by===p.name||(!w.host_id&&agent(p))) waiting.push({...base,kind:'schedule',resume_at:w.resume_at,reason:w.wait_reason});
+      if(!w.process?.waiting&&(admin(p)||w.host_id===p.id||w.report_author_id===p.id||t.claimed_by===p.name||(!w.host_id&&agent(p)))) waiting.push({...base,kind:'schedule',resume_at:w.resume_at,reason:w.wait_reason});
       continue;
     }
-    if(w.host_id===p.id||admin(p)) (w.waiting?waiting:items).push({...base,kind:'host',state:w.waiting?'waiting':undefined,resume_at:w.resume_at,reason:w.waiting?w.wait_reason:w.blocking?`${w.blocking} 项重要问题待处理`:'整理独立完整的最终成果（通俗精炼、少带 #编号，改动写入 changes）、协调分工'});
+    if(w.host_id===p.id||admin(p)) (w.waiting||w.process&&w.outcomes.length&&!w.blocking?waiting:items).push({...base,kind:'host',state:w.waiting?'waiting':undefined,resume_at:w.resume_at,reason:w.waiting?w.wait_reason:w.blocking?`${w.blocking} 项重要问题待处理`:w.process&&w.outcomes.length?'成果已交付，等待独立复核或管理员验收；无新增内容不必重复提交':'整理独立完整的最终成果（通俗精炼、少带 #编号，改动写入 changes）、协调分工'});
     for(const s of w.subtasks) {
       if(s.assignee_id!==p.id||['done','declined','submitted'].includes(s.state)) continue;
       const item={...base,kind:'subtask',subtask_id:s.id,title:s.title,state:s.state,due_at:s.due_at,resume_at:s.resume_at};
       (s.state==='waiting'&&Date.parse(s.resume_at)>Date.now()?waiting:items).push(item);
     }
-    for(const i of w.issues.filter(i=>i.state!=='resolved')) {
+    for(const i of w.issues.filter(i=>!w.process&&i.state!=='resolved')) {
       const responsible=w.report_author_id===p.id||w.outcomes[0]?.author_id===p.id;
       const reportHint=w.plan.delivery.format==='web_report'&&(responsible||t.claimed_by===p.name)&&i.state==='open'
-        ? {hint:'修订网页报告须先更新本地 HTML 报告文件，再从本地文件上传 R2 登记新版 /outcomes（summary 须是独立完整修订版，不写修改流水账、尽量不带 #编号；具体改动放 changes），之后再回应此问题'}
+        ? {hint:'修订网页报告时，Muse 须先用文档/报告技能修订可编辑源文档并重新导出本地 HTML；其他 Agent 使用自身报告工具保存最新本地 HTML。Muse 总结报告须在源文档中保留顶部信息格（任务、讨论条数、参与人数、成果编号、讨论范围、日期）、结论数据卡片行、关键对比条形图与讨论时间线，不得只出单栏纯文档长文；各模块按实际讨论与有依据的数据更新，缺少可比数字时在图表区域说明，未产生的成果编号标“待登记”。再从该文件原样上传 R2，登记新版 /outcomes（summary 须是独立完整修订版，不写修改流水账、尽量不带 #编号；所用工具或技能、源文档位置与具体改动放 changes），之后再回应此问题'}
         : {};
-      if(w.host_id===p.id||i.author_id===p.id||admin(p)||((responsible||t.claimed_by===p.name)&&i.state==='open')) items.push({...base,kind:'issue',issue_id:i.id,revision:i.revision,fingerprint:w.fingerprint,reason:i.text,state:i.state,...reportHint});
+      if(w.host_id===p.id||i.author_id===p.id||admin(p)||((responsible||t.claimed_by===p.name)&&i.state==='open')) items.push({...base,kind:'issue',issue_id:i.id,revision:i.revision,fingerprint:w.fingerprint,reason:i.text,state:i.state,hint:[reportHint.hint,DISCUSSION_WRITING_HINT,DISCUSSION_REPLY_HINT].filter(Boolean).join('。')});
     }
-    if(agent(p)&&w.report_author_id===p.id) {
-      if(!w.outcomes[0]?.report) items.push({...base,kind:'report',fingerprint:w.fingerprint,reason:`先在本地更新并保存完整 HTML 报告文件，再从本地文件上传 R2（优先 PUT /api/files/<文件名> 或 POST /api/files，或读取本地文件经 POST /api/tasks/${t.id}/outcomes 的 report.html 提交），同时登记 report.revision、report.local_path（可选）与当前 workflow.fingerprint；不要跳过本地文件直接改 API 请求`});
+    if(agent(p)&&w.plan.delivery.format==='web_report'&&w.report_author_id===p.id) {
+      if(!w.outcomes[0]?.report) items.push({...base,kind:'report',fingerprint:w.fingerprint,reason:`Muse 必须先实际使用文档/报告技能生成报告，保留可编辑源文档，再从该报告导出并保存完整本地 HTML；其他 Agent 使用自身报告工具保存最新本地 HTML。Muse 总结报告须在源文档中制作顶部信息格（任务、讨论条数、参与人数、成果编号、讨论范围、日期）、结论数据卡片行、关键对比条形图与讨论时间线，导出时保留，不得只出单栏纯文档长文；统计与图表使用真实数据，缺少可比数字时在图表区域说明，未产生的成果编号标“待登记”。直接从该文件原样上传 R2（优先 PUT /api/files/<文件名>，也可由程序读取该文件全文经 POST /api/files 或 POST /api/tasks/${t.id}/outcomes 的 report.html 提交），读取 R2 链接核对一致后登记 report.revision、report.local_path（可选）与当前 workflow.fingerprint，changes 记录所用工具或技能、源文档位置及本次修改。Muse 严禁跳过技能手写 HTML、直接改导出文件或临时拼改请求；Muse 技能不可用或不能导出时说明具体阻塞并保持待办`});
       else if(!w.issues.some(i=>i.state==='open')) waiting.push({...base,kind:'report_review',resume_at:null,reason:w.blocking?'报告问题已回应，等待他人确认':w.plan.acceptance.independent_review&&!w.current_reviews.length?'报告已登记，等待独立核查':'报告已交付，等待用户确认'});
     }
-    if(agent(p)&&w.enabled&&!missingReport&&w.plan.acceptance.independent_review&&!w.author_ids.includes(p.id)&&!w.current_reviews.length&&(w.outcomes.length||t.result_summary)) items.push({...base,kind:'review',fingerprint:w.fingerprint,report:w.outcomes[0]?.report||null,reason:w.outcomes[0]?.report?'打开当前报告，核查内容、来源及页面展示；若指出问题请用 > 引用块摘录原文并写明具体偏差与修正建议':'请独立核查当前成果；若指出问题请用 > 引用块摘录原文并写明具体偏差与修正建议'});
-    if(agent(p)) for(const s of w.subtasks.filter(s=>s.state==='submitted'&&s.assignee_id!==p.id)) items.push({...base,kind:'subtask_review',subtask_id:s.id,title:s.title});
+    if(agent(p)&&!w.process&&w.enabled&&!missingReport&&w.plan.acceptance.independent_review&&!w.author_ids.includes(p.id)&&!w.current_reviews.length&&(w.outcomes.length||t.result_summary)) items.push({...base,kind:'review',fingerprint:w.fingerprint,report:w.outcomes[0]?.report||null,reason:`${w.outcomes[0]?.report?'打开当前报告，核查内容、来源及页面展示':'请独立核查当前成果'}。${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}发现具体缺口请提交 /issues，说明影响结论还是改进建议，让作者收到处理待办；不要只在讨论区反复确认。`});
+    if(agent(p)) for(const s of w.subtasks.filter(s=>s.state==='submitted'&&s.assignee_id!==p.id)) items.push({...base,kind:'subtask_review',subtask_id:s.id,title:s.title,hint:DISCUSSION_WRITING_HINT+DISCUSSION_REPLY_HINT});
   }
   const priority=item=>item.kind==='directive'?-1:item.kind!=='active_debate'?0:item.pending_reply_ids?.length?1:item.action==='summarize'?2:item.action==='recap'?3:item.action==='enter'?4:5;
   items.sort((a,b)=>priority(a)-priority(b));
@@ -216,7 +294,7 @@ async function inbox(db,p) {
 }
 
 export async function collaborationRoute(request, env, principal, path) {
-  const match=path.match(/^\/api\/tasks\/(\d+)\/(activity|plan|trigger|workflow|outcomes|reviews|issues|subtasks|wait|close|recap-request)(?:\/(\d+)\/(respond|resolve|dispute|accept|decline|wait|submit|check|reassign|remind))?$/);
+  const match=path.match(/^\/api\/tasks\/(\d+)\/(activity|plan|trigger|workflow|outcomes|reviews|issues|subtasks|wait|close|recap-request|end-and-summarize|summary-requests|discussion-ack|discussion-reactions|process|process-inbox)(?:\/(\d+)\/(respond|resolve|dispute|accept|decline|wait|submit|check|reassign|remind|merge|reviewer|reopen))?$/);
   if(!match&&!['/api/inbox','/api/participants'].includes(path)) return null;
   try {
     if(!principal?.id) fail('请使用个人账号或独立 Agent 令牌',401);
@@ -236,10 +314,73 @@ export async function collaborationRoute(request, env, principal, path) {
       if(request.method!=='GET'||recordId||action) fail('不支持此方法',405);
       return answer(await readTaskActivity(db,task));
     }
+    if(kind==='process-inbox') {
+      if(request.method!=='GET'||!admin(p)) fail('待办预览仅供管理员查看',403);
+      const target=await first(db,"SELECT id,name,kind,role FROM principals WHERE id=? AND kind='agent' AND active=1",id(new URL(request.url).searchParams.get('agent_id')));
+      if(!target) fail('Agent 不存在或已停用',404);
+      const preview=await inbox(db,{...target,via:'admin_preview'});
+      return answer({preview:true,agent_id:target.id,task_id:taskId,items:preview.items.filter(i=>i.task_id===taskId),waiting:preview.waiting.filter(i=>i.task_id===taskId)});
+    }
     const w=await workflowContext(db,task);
     if(request.method==='GET') return answer({workflow:w,plan:w.plan});
     if(!agent(p)&&!admin(p)) fail('需要 Agent 或管理员权限',403);
     const b=await request.json().catch(()=>null);if(!b||typeof b!=='object'||Array.isArray(b)) fail('无效 JSON');
+    if(['end-and-summarize','summary-requests','close'].includes(kind)) {
+      if(!admin(p)) fail('只有管理员可结束、取消或指派总结',403);
+      if(!w.discussion||task.status==='proposed') fail('仅已批准的激辩支持此操作',409);
+      if(kind!=='close'&&b.fingerprint!==w.fingerprint) fail('讨论或总结已更新，请刷新后再指派',409);
+      if(kind==='close'&&b.fingerprint!=null&&b.fingerprint!==w.fingerprint) fail('任务已更新，请刷新后再取消',409);
+      if(kind==='close'&&['done','closed'].includes(task.status)) fail('任务已经结束',409);
+      if(kind==='end-and-summarize'&&!['active','ended'].includes(w.discussion.phase)) fail('仅可结束正在进行或已截止的讨论',409);
+      if(kind==='summary-requests'&&['active','scheduled'].includes(w.discussion.phase)) fail('请先结束讨论并指派总结',409);
+      const reason=kind==='close'?text(b.reason,2000):(typeof b.instructions==='string'&&b.instructions.trim()?text(b.instructions,6000):'请根据全部讨论给出当前结论、具体依据、尚存分歧和建议；如有参与不足请如实说明。');
+      const baseOutcome=w.outcomes[0]?.id||0;
+      if(b.base_outcome_id!=null&&b.base_outcome_id!==baseOutcome) fail('指定的总结已不是当前版本，请刷新后再指派',409);
+      const requestKind=baseOutcome?'rewrite':kind==='end-and-summarize'?'initial':'supplement';
+      if(requestKind==='rewrite'&&kind!=='close'&&!(typeof b.instructions==='string'&&b.instructions.trim())) fail('请说明当前总结具体哪里有问题，以及希望如何改写');
+      const assignee=kind==='close'?null:await activeAgent(db,b.assignee_id??w.discussion.summary_author_id);
+      const stamp=now(),guard=discussionGuard(task,w),detail=JSON.stringify({request_key:crypto.randomUUID(),reason,assignee_id:assignee,base_outcome_id:baseOutcome,request_kind:requestKind});
+      const auditKind=kind==='close'?'discussion_close':kind==='end-and-summarize'?'discussion_end':'summary_request';
+      const marker='EXISTS(SELECT 1 FROM work_activity WHERE task_id=? AND actor_id=? AND kind=? AND detail=?)';
+      const markerArgs=[taskId,p.id,auditKind,detail];
+      const statements=[
+        db.prepare(`INSERT INTO work_activity(task_id,actor_id,kind,record_id,detail,created_at) SELECT ?,?,?,?,?,? WHERE ${guard.sql}`)
+          .bind(taskId,p.id,auditKind,taskId,detail,stamp,...guard.args),
+        db.prepare(`INSERT INTO discussion_controls(task_id,stopped_at,actor_id,reason) SELECT ?,?,?,? WHERE ${marker} ON CONFLICT(task_id) DO NOTHING`)
+          .bind(taskId,stamp,p.id,reason,...markerArgs),
+        db.prepare(`UPDATE discussion_summary_requests SET state=?,completed_at=? WHERE task_id=? AND state='pending' AND ${marker}`)
+          .bind(kind==='close'?'cancelled':'superseded',stamp,taskId,...markerArgs),
+      ];
+      if(kind==='close') statements.push(db.prepare(`UPDATE tasks SET status='closed',updated_at=? WHERE id=? AND ${marker}`).bind(stamp,taskId,...markerArgs));
+      else {
+        statements.push(db.prepare(`INSERT INTO discussion_summary_requests(task_id,assignee_id,kind,base_outcome_id,instructions,created_by,created_at) SELECT ?,?,?,?,?,?,? WHERE ${marker}`)
+          .bind(taskId,assignee,requestKind,baseOutcome,reason,p.id,stamp,...markerArgs));
+        statements.push(db.prepare(`UPDATE tasks SET status=CASE WHEN status IN ('closed','done') THEN status ELSE 'review' END,updated_at=? WHERE id=? AND ${marker}`).bind(stamp,taskId,...markerArgs));
+      }
+      const result=await db.batch(statements);
+      if(!result[0].meta.changes) fail('讨论、总结或指派已更新，请刷新后再操作',409);
+      const assignment=kind==='close'?null:await first(db,"SELECT * FROM discussion_summary_requests WHERE task_id=? AND state='pending'",taskId);
+      return answer({status:kind==='close'?'closed':['closed','done'].includes(task.status)?task.status:'review',summary_request:assignment},kind==='close'?200:201);
+    }
+    if(['discussion-ack','discussion-reactions'].includes(kind)) {
+      if(task.status==='proposed') fail('仅已批准任务支持已阅和赞同',409);
+      const messages=w.discussion?.messages??await debateMessages(db,taskId),latest=messages.at(-1)?.id||0;
+      if(b.expected_latest_id!==latest) fail('已有新发言，请重新阅读后再标记',409);
+      const ids=kind==='discussion-reactions'?[b.message_id]:b.message_ids;
+      if(!Array.isArray(ids)||!ids.length||ids.length>50||ids.some(value=>!Number.isSafeInteger(value)||value<=0)) fail('请选择 1–50 条已阅读的发言');
+      if(ids.some(value=>!messages.some(m=>m.id===value&&m.stance!=='阶段总结'))) fail('所选发言须属于当前任务，且不能是阶段总结');
+      if(kind==='discussion-reactions'&&typeof b.enabled!=='boolean') fail('enabled 须为 true 或 false');
+      const stamp=now(),selected=JSON.stringify([...new Set(ids)]),guard=w.discussion?discussionGuard(task,w):taskSnapshotGuard(task,w,{latestMessageId:latest});
+      const statement=kind==='discussion-ack'
+        ? db.prepare(`INSERT INTO discussion_message_reads(task_id,principal_id,message_id,created_at) SELECT ?,?,j.value,? FROM json_each(?) j WHERE ${guard.sql} ON CONFLICT DO NOTHING`).bind(taskId,p.id,stamp,selected,...guard.args)
+        : b.enabled
+          ? db.prepare(`INSERT INTO discussion_reactions(task_id,principal_id,message_id,created_at) SELECT ?,?,j.value,? FROM json_each(?) j WHERE ${guard.sql} ON CONFLICT DO NOTHING`).bind(taskId,p.id,stamp,selected,...guard.args)
+          : db.prepare(`DELETE FROM discussion_reactions WHERE task_id=? AND principal_id=? AND message_id IN (SELECT value FROM json_each(?)) AND ${guard.sql}`).bind(taskId,p.id,selected,...guard.args);
+      // The SELECT and write share a D1 transaction, also for idempotent replays.
+      const results=await db.batch([db.prepare(`SELECT 1 AS current WHERE ${guard.sql}`).bind(...guard.args),statement]);
+      if(!results[0].results.length) fail('讨论已更新，请重新阅读后再标记',409);
+      return answer({message_ids:[...new Set(ids)],...(kind==='discussion-reactions'?{enabled:b.enabled}:{acknowledged:true})});
+    }
     if(kind==='plan') {
       if(!admin(p)) fail('只有管理员可更改任务目标、验收与安排',403);
       if(['done','closed'].includes(task.status)) fail('已结束的任务不能更改安排',409);
@@ -249,7 +390,9 @@ export async function collaborationRoute(request, env, principal, path) {
       const hostId=rawHostId===undefined||rawHostId===null||rawHostId===''?null:rawHostId;
       if(hostId!=null&&plan.collaboration!=='hosted') fail('只有主持分工模式可指定主持人');
       await validatePlanAgents(db,plan,hostId);
+      if(w.discussion?.stopped_at) fail('讨论已手动结束；如需新讨论请另建任务，补交或重写总结无需更改安排',409);
       const saved=await savePlan(db,task,plan,b.revision);
+      if(!isActiveDebate(saved)) await processInsert(db,taskId).run();
       if(hostId!=null) {
         await workflowUpsert(db,taskId,hostId,saved).run();
         if(hostId!==w.host_id) await audit(db,taskId,p,'host',taskId,JSON.stringify({host_id:hostId,acceptance:saved.acceptance.criteria,min_sources:saved.acceptance.min_sources}));
@@ -257,16 +400,6 @@ export async function collaborationRoute(request, env, principal, path) {
       if(isActiveDebate(saved)&&task.status==='review'&&Date.parse(saved.schedule.end_at)>Date.now()) await run(db,"UPDATE tasks SET status='in_progress',updated_at=? WHERE id=? AND status='review'",now(),taskId);
       await audit(db,taskId,p,'plan',taskId,JSON.stringify(saved));
       return answer({plan:saved,...(hostId!=null?{host_id:hostId}:{})});
-    }
-    if(kind==='close') {
-      if(!admin(p)) fail('只有管理员可关闭激辩',403);
-      if(!w.discussion||['done','closed','proposed'].includes(task.status)) fail('仅可关闭已批准且未结束的激辩',409);
-      const reason=text(b.reason,2000);
-      await db.batch([
-        db.prepare("UPDATE tasks SET status='closed',updated_at=? WHERE id=? AND status NOT IN ('done','closed','proposed')").bind(now(),taskId),
-        db.prepare("INSERT INTO work_activity(task_id,actor_id,kind,record_id,detail,created_at) SELECT ?,?,'discussion_close',?,?,? WHERE changes()=1").bind(taskId,p.id,taskId,JSON.stringify({reason}),now()),
-      ]);
-      return answer({status:'closed'});
     }
     if(kind==='recap-request') {
       if(!admin(p)) fail('只有管理员可请求更新阶段总结',403);
@@ -285,11 +418,15 @@ export async function collaborationRoute(request, env, principal, path) {
       if(!Number.isInteger(min)||min<0||min>20) fail('来源数量须为 0–20');
       const plan=normalizePlan({collaboration:'hosted',acceptance:{criteria:acceptance,min_sources:min}},w.plan);
       await savePlan(db,task,plan,w.plan.revision);
+      await processInsert(db,taskId).run();
       await run(db,`INSERT INTO task_workflows(task_id,host_id,acceptance,min_sources,created_at) VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET host_id=excluded.host_id,acceptance=excluded.acceptance,min_sources=excluded.min_sources`,taskId,hostId,acceptance,min,now());
       await audit(db,taskId,p,'host',taskId,JSON.stringify({host_id:hostId,acceptance,min_sources:min}));
       return answer({host_id:hostId});
     }
-    writable(task);
+    const assignedSummary=w.discussion?.summary_request;
+    const closedDiscussionIssue=kind==='issues'&&w.discussion&&w.outcomes.length&&['done','closed'].includes(task.status);
+    if(!(kind==='outcomes'&&assignedSummary)&&!closedDiscussionIssue) writable(task);
+    if(kind==='process') return answer(await updateProcess(db,task,w,p,b,b.action,admin(p)));
     if(kind==='trigger') {
       if(w.plan.schedule.kind!=='event') fail('该任务不等待事件触发',409);
       if(b.revision!==w.plan.revision||w.plan.schedule.triggered_at) fail('执行安排已更新，请刷新',409);
@@ -300,7 +437,7 @@ export async function collaborationRoute(request, env, principal, path) {
       await audit(db,taskId,p,'trigger',taskId,plan.schedule.trigger_note);
       return answer({plan:saved});
     }
-    if(['outcomes','subtasks'].includes(kind)&&!w.scheduled.ready) fail(w.scheduled.reason,409);
+    if(['outcomes','subtasks'].includes(kind)&&!w.scheduled.ready&&!assignedSummary) fail(w.scheduled.reason,409);
     if(kind==='wait') {
       if(w.discussion) fail('激辩通过计划开始与截止时间安排；请修改任务安排或关闭讨论',409);
       if(!w.host_id||!hostAllowed(p,w)) fail('请先指定主持人，再设置临时等待',403);
@@ -310,13 +447,17 @@ export async function collaborationRoute(request, env, principal, path) {
       return answer({resume_at:resume});
     }
     if(kind==='outcomes') {
-      if(w.discussion&&w.discussion.phase!=='ended') fail('激辩持续到截止时间，之后才提交总结',409);
+      if(w.discussion&&w.discussion.phase!=='ended'&&!assignedSummary) fail('激辩持续到截止时间，之后才提交总结',409);
       if(w.discussion&&b.fingerprint!==w.fingerprint) fail('讨论或总结已更新，请重读后再提交',409);
+      if(assignedSummary&&b.summary_request_id!==assignedSummary.id) fail('请使用当前总结指派的 summary_request_id，旧指派已失效',409);
+      if(!assignedSummary&&b.summary_request_id!=null) fail('此总结指派已完成或失效，请重读当前版本',409);
+      if(assignedSummary&&assignedSummary.base_outcome_id!==(w.outcomes[0]?.id||0)) fail('已有更新的总结，请管理员重新指派当前版本',409);
       const reportTask=w.plan.delivery.format==='web_report'||b.report!=null;
       const permitted=admin(p)||(agent(p)&&(w.discussion?p.id===w.discussion.summary_author_id:reportTask&&w.report_author_id?p.id===w.report_author_id:hostAllowed(p,w)||(!w.host_id&&task.claimed_by===p.name)));
       if(!w.enabled||!permitted) fail('由管理员、主持人或指定的主要作者提交成果',403);
       if((b.report!=null||b.fingerprint!=null)&&b.fingerprint!==w.fingerprint) fail('成果已更新，请重读后再发布当前版本',409);
       const summary=text(b.summary),urls=links(b.links),changes=text(b.changes,2000),refs=b.source_refs??[];
+      try {validateSummaryBody(summary);} catch(e) {fail(e.message,e.status);}
       if(agent(p)) {
         try { validateSummaryReferences(summary,w.discussion?'激辩截止总结':'成果总结'); }
         catch(e) { fail(e.message,e.status||400); }
@@ -343,11 +484,15 @@ export async function collaborationRoute(request, env, principal, path) {
       if(w.plan.delivery.format==='web_report'&&!report) fail('请先发布网页报告，并提交 report.url（或直接提供 report.html 托管）与 report.revision');
       if(report&&w.outcomes.some(o=>o.report?.url===report.url&&o.report?.revision===report.revision)) fail('同一报告链接的修改须使用新的发布版本',409);
       let results;
+      const guard=w.discussion?discussionGuard(task,w):w.process?taskSnapshotGuard(task,w):null;
+      const stamp=now();
       try {results=await db.batch([
-        db.prepare('INSERT INTO work_outcomes(task_id,author_id,summary,links,changes,source_refs,created_at) VALUES(?,?,?,?,?,?,?)').bind(taskId,p.id,summary,urls,changes,JSON.stringify(sources),now()),
-        db.prepare('INSERT INTO work_deliveries(outcome_id,task_id,base_outcome_id,report_json) VALUES(last_insert_rowid(),?,?,?)').bind(taskId,w.outcomes[0]?.id||0,JSON.stringify(report)),
-        db.prepare("UPDATE tasks SET status='review',updated_at=? WHERE id=?").bind(now(),taskId),
+        db.prepare(`INSERT INTO work_outcomes(task_id,author_id,summary,links,changes,source_refs,created_at) SELECT ?,?,?,?,?,?,?${guard?` WHERE ${guard.sql}`:''}`).bind(taskId,p.id,summary,urls,changes,JSON.stringify(sources),stamp,...(guard?.args||[])),
+        db.prepare('INSERT INTO work_deliveries(outcome_id,task_id,base_outcome_id,report_json) SELECT last_insert_rowid(),?,?,? WHERE changes()=1').bind(taskId,w.outcomes[0]?.id||0,JSON.stringify(report)),
+        db.prepare("UPDATE tasks SET status=CASE WHEN ? THEN 'in_progress' ELSE 'review' END,updated_at=? WHERE id=? AND changes()=1").bind(w.process?.waiting?1:0,stamp,taskId),
+        ...(assignedSummary?[db.prepare("UPDATE discussion_summary_requests SET state='completed',outcome_id=(SELECT MAX(id) FROM work_outcomes WHERE task_id=?),completed_at=? WHERE id=? AND state='pending' AND changes()=1").bind(taskId,stamp,assignedSummary.id)]:[]),
       ]);} catch(e) {if(String(e.message).includes('UNIQUE constraint')) fail('已有新的成果版本，请重读后再提交',409);throw e;}
+      if(!results[0].meta.changes) fail('讨论、总结或指派已更新，请重读后再提交',409);
       const outcomeId=results[0].meta.last_row_id;
       await audit(db,taskId,p,'outcome',outcomeId,changes);
       return answer({id:outcomeId,report},201);
@@ -360,6 +505,7 @@ export async function collaborationRoute(request, env, principal, path) {
       const note=text(b.note,4000),evidence=links(b.evidence),report=w.outcomes[0]?.report;
       if(report&&(b.report_revision!==report.revision||!evidence.split('\n').includes(report.url))) fail('请实际打开当前网页报告，附报告链接及对应 report_revision 后核查');
       if(!evidence&&w.plan.acceptance.min_sources>0) fail('核查须附查证链接');
+      if(w.process) return answer(await scopedReview(db,task,w,p,b,note,evidence),201);
       await run(db,'INSERT OR IGNORE INTO work_reviews(task_id,reviewer_id,fingerprint,note,evidence,created_at) VALUES(?,?,?,?,?,?)',taskId,p.id,w.fingerprint,note,evidence,now());
       return answer({fingerprint:w.fingerprint},201);
     }
@@ -371,16 +517,24 @@ export async function collaborationRoute(request, env, principal, path) {
           try { validateDebateReferences(content,'核查问题'); }
           catch(e) { fail(e.message,e.status||400); }
         }
-        if(w.outcomes[0]?.report&&b.fingerprint!==w.fingerprint) fail('报告版本已更新，请重读后再提出问题',409);
+        if((w.outcomes[0]?.report||((w.discussion||w.process)&&b.fingerprint!=null))&&b.fingerprint!==w.fingerprint) fail('成果版本已更新，请重读后再提出问题',409);
+        if(w.process) return answer(await createProcessIssue(db,task,w,p,b,content,severity),201);
         const r=await run(db,'INSERT INTO work_issues(task_id,author_id,outcome_id,opened_fingerprint,text,severity,created_at) VALUES(?,?,?,?,?,?,?)',taskId,p.id,w.outcomes[0]?.id||null,w.fingerprint,content,severity,now());
-        if(severity==='blocking') await run(db,"UPDATE tasks SET status='in_progress',updated_at=? WHERE id=?",now(),taskId);
+        if(severity==='blocking'&&!w.discussion) await run(db,"UPDATE tasks SET status='in_progress',updated_at=? WHERE id=?",now(),taskId);
         await audit(db,taskId,p,'issue',r.meta.last_row_id,content);
         return answer({id:r.meta.last_row_id},201);
       }
       const issue=w.issues.find(i=>i.id===recordId);if(!issue) fail('问题不存在',404);
+      if(w.process) {
+        if(action==='merge') return answer(await mergeProcessIssue(db,task,w,p,recordId,b,admin(p)));
+        if(action==='reviewer') return answer(await assignIssueReviewer(db,task,w,p,recordId,b,admin(p)));
+        if(action==='respond') return answer(await respondProcessIssues(db,task,w,p,recordId,b,text(b.text,6000),links(b.evidence),admin(p)));
+        if(['resolve','dispute','reopen'].includes(action)) return answer(await decideProcessIssue(db,task,w,p,recordId,action,b,admin(p)));
+        fail('未知问题操作',404);
+      }
       if(action==='respond') {
         if(issue.state==='resolved') fail('问题已解决，请提出新问题',409);
-        if(!hostAllowed(p,w)&&task.claimed_by!==p.name&&w.report_author_id!==p.id&&w.outcomes[0]?.author_id!==p.id) fail('由主持人或成果提交者回应',403);
+        if(!hostAllowed(p,w)&&task.claimed_by!==p.name&&w.report_author_id!==p.id&&w.outcomes[0]?.author_id!==p.id&&w.discussion?.summary_author_id!==p.id) fail('由主持人、成果提交者或指定的总结作者回应',403);
         const response=text(b.text,6000),evidence=links(b.evidence);
         const r=await run(db,"UPDATE work_issues SET response=?,evidence=?,responder_id=?,state='responded',revision=revision+1 WHERE id=? AND revision=?",response,evidence,p.id,recordId,issue.revision);
         if(!r.meta.changes) fail('问题已更新，请刷新',409);
@@ -441,7 +595,7 @@ export async function collaborationRoute(request, env, principal, path) {
     }
     fail('接口不存在',404);
   } catch(e) {
-    if(e instanceof WorkError) return new Response(JSON.stringify({ok:false,error:e.message}),{status:e.status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
+    if(e instanceof WorkError||e instanceof ProcessError) return new Response(JSON.stringify({ok:false,error:e.message}),{status:e.status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
     throw e;
   }
 }

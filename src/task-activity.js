@@ -2,13 +2,17 @@ const ACTIONS = {
   task_claim: ['assign', '认领任务'], task_result: ['deliver', '提交文字成果'],
   task_verify: ['accept', '验收任务'], task_approve: ['publish', '批准提案'],
   task_reject: ['publish', '驳回提案'], task_reopen: ['assign', '退回待认领'],
-  discussion_close: ['accept', '关闭激辩'],
+  discussion_close: ['accept', '取消激辩任务'],
+  discussion_end: ['deliver', '结束讨论并指派总结'],
+  summary_request: ['deliver', '指派补交或重写总结'],
   discussion_recap_request: ['execute', '请求更新阶段总结'],
   plan: ['assign', '更新目标、验收与执行安排'], host: ['assign', '设置主持与验收'],
   trigger: ['start', '确认执行事件'], wait: ['execute', '设置等待'],
   outcome: ['deliver', '提交成果版本'], issue: ['check', '提出问题'],
   issue_response: ['check', '回应问题'], issue_dispute: ['check', '提交争议裁决'],
   issue_resolution: ['check', '确认问题解决'], contribution: ['execute', '确认采用贡献'],
+  process_reviewer:['check','指定整份复核负责人'],process_wait:['execute','等待补充信息'],process_information:['execute','补充缺失信息'],
+  issue_reviewer:['check','指定问题复核人'],issue_merge:['check','合并重复问题'],issue_duplicate:['check','补充已有问题'],issue_batch_response:['check','合并回应问题'],issue_reopen:['check','凭新证据重新质疑'],
 };
 const SUBTASK_ACTIONS = {
   assigned: ['assign', '指派子任务'], reassign: ['assign', '改派子任务'],
@@ -46,9 +50,10 @@ export async function readTaskActivity(db, task) {
     ['SELECT * FROM work_contributions WHERE task_id=? ORDER BY id', task.id],
     ["SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id"],
     ['SELECT r.previous_task_id,r.next_task_id,t.created_at FROM task_recurrences r JOIN tasks t ON t.id=r.next_task_id WHERE r.previous_task_id=? OR r.next_task_id=?',task.id,task.id],
+    ['SELECT * FROM work_scoped_reviews WHERE task_id=? ORDER BY id',task.id],
   ];
   const results = await db.batch(queries.map(([sql, ...args]) => db.prepare(sql).bind(...args)));
-  const [audits, subEvents, subtasks, outcomes, reviews, issues, challenges, supplements, debate, forced, credits, contributions, people, periods] = results.map(result => result.results);
+  const [audits, subEvents, subtasks, outcomes, reviews, issues, challenges, supplements, debate, forced, credits, contributions, people, periods, scopedReviews] = results.map(result => result.results);
   const names = new Map(people.map(person => [person.id, person.name]));
   const actors = new Map();
   for (const person of people) {
@@ -77,7 +82,13 @@ export async function readTaskActivity(db, task) {
       else if (audit.kind === 'host') description = lines(`主持人：${byId(detail.host_id)}`, detail.acceptance, `至少 ${detail.min_sources} 条来源`);
       else if (audit.kind === 'wait') description = detail.resume_at ? lines(detail.reason, `计划恢复：${detail.resume_at}`) : detail.resume_at===null ? '恢复任务，结束临时等待' : detail.reason || audit.detail;
       else if (audit.kind === 'issue_response') description = lines(detail.response, detail.evidence);
-      else if (audit.kind === 'discussion_close') description = detail.reason || '';
+      else if(audit.kind==='issue_batch_response') description=lines(`回应问题：${(detail.issue_ids||[]).map(id=>`#${id}`).join('、')}`,detail.response,detail.evidence);
+      else if(audit.kind==='issue_merge') description=lines(`问题 #${detail.issue_id} 并入 #${detail.target_id}，保留原文与历史`,detail.reason,`复核负责人：${byId(detail.reviewer_id)}`);
+      else if(['issue_reviewer','process_reviewer'].includes(audit.kind)) description=`复核负责人：${byId(detail.reviewer_id)}`;
+      else if(audit.kind==='process_wait') description=lines(detail.reason,`待补：${(detail.missing_fields||[]).join('；')}`);
+      else if(audit.kind==='process_information') description=lines(...Object.entries(detail.answers||{}).map(([key,value])=>`${key}：${value}`),detail.remaining?.length?`仍待补：${detail.remaining.join('；')}`:'缺失信息已补齐，等待复核');
+      else if(audit.kind==='issue_duplicate') description=detail.text;
+      else if (['discussion_close','discussion_end','summary_request'].includes(audit.kind)) description = lines(detail.reason,detail.assignee_id?`总结作者：${byId(detail.assignee_id)}`:'',detail.base_outcome_id?`针对成果 #${detail.base_outcome_id}`:'');
       else if (audit.kind === 'discussion_recap_request') description = detail.messages_since_recap ? `请求总结此前新增的 ${detail.messages_since_recap} 条讨论` : '请求总结负责人更新阶段总结';
       else if (audit.kind === 'task_verify') description = lines(detail.forced ? `强制验收：${detail.reason}` : '按当前验收条件确认任务完成', detail.outcome_id ? `成果版本 #${detail.outcome_id}` : '', detail.report_revision ? `报告版本 ${detail.report_revision}` : '');
       else description = lines(detail.summary, detail.links, detail.role ? `认领角色：${ROLES[detail.role]||detail.role}` : '', detail.previous_status ? `操作前状态：${STATUSES[detail.previous_status]||detail.previous_status}` : '', detail.note);
@@ -91,9 +102,10 @@ export async function readTaskActivity(db, task) {
     add(`outcome:${outcome.id}`, 'deliver', 'outcome', report ? `登记网页报告 ${report.revision}` : `提交成果版本 #${outcome.id}`, {actorId: outcome.author_id, at: outcome.created_at, description: lines(outcome.changes, outcome.summary, report?.url), entityType: 'outcome', entityId: outcome.id});
   }
   for (const review of reviews) add(`review:${review.id}`, 'check', 'review', '提交独立核查', {actorId: review.reviewer_id, at: review.created_at, description: lines(review.note, review.evidence), entityType: 'review', entityId: review.id});
+  for(const review of scopedReviews) add(`scoped-review:${review.id}`,'check','review',review.scope==='full'?'确认整份通过':'记录单项核实',{actorId:review.reviewer_id,at:review.created_at,description:lines(`核查事项：${(parse(review.item_labels_json)||[]).join('；')}`,review.note,review.evidence),entityType:'review',entityId:`scoped-${review.id}`});
   for (const issue of issues) {
     if (!issue.challenge_id || !challenges.some(row => row.id === issue.challenge_id)) add(`issue:${issue.id}`, 'check', 'issue', issue.severity === 'blocking' ? '提出重要问题' : '提出改进建议', {actorId: issue.author_id, at: issue.created_at, description: issue.text, entityType: 'issue', entityId: issue.id});
-    const responses = audits.filter(row => row.kind === 'issue_response' && row.record_id === issue.id);
+    const responses = audits.filter(row => row.kind === 'issue_response' && row.record_id === issue.id || row.kind === 'issue_batch_response' && parse(row.detail)?.issue_ids?.includes(issue.id));
     const latest = responses.at(-1);
     if (issue.response && (!latest || parse(latest.detail)?.response !== issue.response || latest.actor_id !== issue.responder_id)) add(`response-undated:${issue.id}`, 'check', 'issue_response', '当前保存的回应（时间未记录）', {actorId: issue.responder_id, description: lines(issue.response, issue.evidence), entityType: 'issue', entityId: issue.id, source: 'undated'});
     const kind = issue.state === 'disputed' ? 'issue_dispute' : 'issue_resolution';

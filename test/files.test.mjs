@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import worker from '../src/index.js';
-import { fixture } from './helpers.mjs';
+import { fixture, fullReviewContext } from './helpers.mjs';
 
 test('JSON media uploads infer MIME from filename or Data URL without defaulting to HTML', async () => {
   const f = await fixture();
@@ -186,7 +186,7 @@ test('POST /api/tasks/:id/outcomes accepts inline report.html, auto-hosts in R2,
   assert.match(await reportRes.text(), /芯片行业分析 v1/);
 
   const review = await f.request('POST', `/api/tasks/${taskId}/reviews`, {
-    fingerprint: detail.workflow.fingerprint,
+    ...await fullReviewContext(f,taskId),
     report_revision: 'v1',
     note: '已直接读取白板托管的 HTML 报告 v1，数据与出处核对一致',
     evidence: [outcome.data.report.url, 'https://example.com/official-filing'],

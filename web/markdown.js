@@ -177,6 +177,17 @@ const CALLOUT_KINDS = {
   '反驳': {kind: 'caution', icon: '⚡', label: '反驳'},
   '问题': {kind: 'caution', icon: '🚨', label: '问题'},
 };
+for (const [traditional, simplified] of Object.entries({說明:'说明',證據:'证据',建議:'建议',結論:'结论',要點:'要点',重點:'重点',風險:'风险',質疑:'质疑',反駁:'反驳',問題:'问题'})) {
+  CALLOUT_KINDS[traditional] = CALLOUT_KINDS[simplified];
+}
+function calloutMarker(inline) {
+  const first=inline?.children?.[0];
+  if(first?.type!=='text') return null;
+  const marker=/^\[!([A-Za-z\u4e00-\u9fff]+)\](?:[ \t]+([\s\S]*))?$/.exec(first.content);
+  if(!marker) return null;
+  const spec=CALLOUT_KINDS[marker[1]]||CALLOUT_KINDS[marker[1].toLowerCase()];
+  return spec?{marker,spec}:null;
+}
 
 // Support GitHub-style and Chinese Callout blocks:
 // > [!TIP] 自定义标题
@@ -184,16 +195,29 @@ const CALLOUT_KINDS = {
 markdown.core.ruler.after('emoji', 'callout', state => {
   for (let i = 0; i < state.tokens.length - 3; i++) {
     if (state.tokens[i].type !== 'blockquote_open') continue;
+    // Markdown joins adjacent quoted paragraphs. Split a later callout from
+    // the quoted argument so the author's conclusion has its own block.
+    const quote=state.tokens[i];
+    for(let j=i+1;j<state.tokens.length;j++) {
+      const token=state.tokens[j];
+      if(token.type==='blockquote_close'&&token.level===quote.level) break;
+      if(j>i+1&&token.type==='paragraph_open'&&token.level===quote.level+1&&calloutMarker(state.tokens[j+1])) {
+        const close=new state.Token('blockquote_close','blockquote',-1);
+        const open=new state.Token('blockquote_open','blockquote',1);
+        close.block=open.block=true;
+        close.level=open.level=quote.level;
+        open.map=token.map?[...token.map]:null;
+        state.tokens.splice(j,0,close,open);
+        break;
+      }
+    }
     if (state.tokens[i + 1].type !== 'paragraph_open' || state.tokens[i + 2].type !== 'inline' || state.tokens[i + 3].type !== 'paragraph_close') continue;
     const inline = state.tokens[i + 2];
     const children = inline.children || [];
     const first = children[0];
-    if (first?.type !== 'text') continue;
-    const marker = /^\[!([A-Za-z\u4e00-\u9fff]+)\](?:[ \t]+([\s\S]*))?$/.exec(first.content);
-    if (!marker) continue;
-    const rawKey = marker[1];
-    const spec = CALLOUT_KINDS[rawKey] || CALLOUT_KINDS[rawKey.toLowerCase()];
-    if (!spec) continue;
+    const callout=calloutMarker(inline);
+    if(!callout) continue;
+    const {marker,spec}=callout;
 
     const breakIdx = children.findIndex(token => token.type === 'softbreak' || token.type === 'hardbreak');
     const hasMoreBlocks = state.tokens[i + 4]?.type !== 'blockquote_close';
@@ -217,6 +241,7 @@ markdown.core.ruler.after('emoji', 'callout', state => {
     }
 
     state.tokens[i].attrJoin('class', `markdown-callout markdown-callout-${spec.kind}`);
+    state.tokens[i].attrSet('data-callout', spec.label);
     const titleToken = new state.Token('callout_title', '', 0);
     titleToken.block = true;
     titleToken.meta = {icon: spec.icon, title};

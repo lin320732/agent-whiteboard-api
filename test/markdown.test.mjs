@@ -172,14 +172,31 @@ test('GitHub and Chinese callout blockquotes render styled titles safely while l
     '',
     '> 原话摘录保持标准引用样式。',
   ].join('\n'));
-  assert.match(html, /<blockquote class="markdown-callout markdown-callout-warning">/);
+  assert.match(html, /<blockquote class="markdown-callout markdown-callout-warning" data-callout="注意">/);
   assert.match(html, /<p class="markdown-callout-title"><span class="markdown-callout-icon" aria-hidden="true">⚠️<\/span><span>价格口径存疑 ⚠️<\/span><\/p>/);
   assert.match(html, /实际价差约为 <strong>17%<\/strong>/);
-  assert.match(html, /<blockquote class="markdown-callout markdown-callout-tip">/);
+  assert.match(html, /<blockquote class="markdown-callout markdown-callout-tip" data-callout="结论">/);
   assert.match(html, /<span>结论<\/span><\/p>\n<p>条件支持小范围试点。<\/p>/);
-  assert.match(html, /<blockquote class="markdown-callout markdown-callout-note">/);
+  assert.match(html, /<blockquote class="markdown-callout markdown-callout-note" data-callout="说明">/);
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(html, /<script\b|\sstyle=/);
   assert.match(html, /<blockquote>\n<p>\[!UNKNOWN\] 普通引用不会被改写<\/p>/);
   assert.match(html, /<blockquote>\n<p>原话摘录保持标准引用样式。<\/p>/);
+});
+
+test('traditional callouts and a conclusion following a quoted argument remain separate without losing context', () => {
+  const source='> 对方原话：先换域名。\n>\n> [!結論] 我建议先确认当前问题。\n>\n> 理由：还没有确定问题发生在哪一步。';
+  const html=renderMarkdown(source);
+  assert.match(html, /<blockquote>\n<p>对方原话：先换域名。<\/p>\n<\/blockquote>/);
+  assert.match(html, /data-callout="结论"/);
+  assert.ok(html.includes('我建议先确认当前问题。'));
+  assert.ok(html.includes('理由：还没有确定问题发生在哪一步。'));
+  assert.equal((html.match(/<blockquote\b/g)||[]).length,2);
+  assert.ok(html.indexOf('对方原话')<html.indexOf('我建议'));
+  for(const marker of ['建議','質疑','風險','重點','說明','證據','問題']) {
+    assert.match(renderMarkdown(`> [!${marker}] 具体说明`),/class="markdown-callout /);
+  }
+  const ordinary=renderMarkdown('> 普通引述\n>\n> [!UNKNOWN] 保持普通文字\n\n`[!結論] 代码不转提示框`');
+  assert.doesNotMatch(ordinary,/markdown-callout/);
+  assert.match(ordinary,/<code>\[!結論\] 代码不转提示框<\/code>/);
 });

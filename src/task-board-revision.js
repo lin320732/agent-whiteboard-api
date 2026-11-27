@@ -6,6 +6,9 @@ const taskTables = [
   'debate_messages', 'active_debate_messages', 'events', 'work_outcomes',
   'work_deliveries', 'work_issues', 'work_subtasks', 'work_reviews',
   'principals', 'principal_labels',
+  'discussion_controls', 'discussion_summary_requests', 'discussion_message_reads',
+  'discussion_reactions', 'discussion_reply_targets',
+  'task_processes','work_issue_flow','work_issue_responses','work_scoped_reviews',
 ];
 const triggerSql = taskTables.flatMap(table => ['INSERT', 'UPDATE', 'DELETE'].map(action =>
   `CREATE TRIGGER IF NOT EXISTS board_revision_${table}_${action.toLowerCase()} AFTER ${action} ON ${table} BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END`

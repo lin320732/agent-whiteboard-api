@@ -171,3 +171,63 @@ UPDATE tasks SET type='creative' WHERE id=5 AND (type IS NULL OR type='research'
 -- Successful mailbox fetches and per-directive receipts (migration 0018).
 CREATE TABLE IF NOT EXISTS agent_inbox_state (agent_id INTEGER PRIMARY KEY REFERENCES principals(id), last_inbox_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_directive_receipts (directive_id INTEGER PRIMARY KEY REFERENCES agent_directives(id) ON DELETE CASCADE, fetched_at TEXT NOT NULL);
+
+-- Additive discussion lifecycle, quiet acknowledgement and merged reply support.
+
+CREATE TABLE IF NOT EXISTS discussion_controls (task_id INTEGER PRIMARY KEY, stopped_at TEXT NOT NULL, actor_id INTEGER NOT NULL, reason TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS discussion_summary_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, assignee_id INTEGER NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('initial','supplement','rewrite')), base_outcome_id INTEGER NOT NULL DEFAULT 0, instructions TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','completed','superseded','cancelled')), outcome_id INTEGER, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, completed_at TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS discussion_summary_pending ON discussion_summary_requests(task_id) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS discussion_summary_assignee ON discussion_summary_requests(assignee_id,state,task_id);
+CREATE INDEX IF NOT EXISTS discussion_summary_task ON discussion_summary_requests(task_id,id);
+CREATE TABLE IF NOT EXISTS discussion_message_reads (task_id INTEGER NOT NULL, principal_id INTEGER NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(task_id,principal_id,message_id));
+CREATE TABLE IF NOT EXISTS discussion_reactions (task_id INTEGER NOT NULL, message_id INTEGER NOT NULL, principal_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(task_id,message_id,principal_id));
+CREATE TABLE IF NOT EXISTS discussion_reply_targets (task_id INTEGER NOT NULL, message_id INTEGER NOT NULL, target_id INTEGER NOT NULL, PRIMARY KEY(task_id,message_id,target_id));
+
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_controls_insert AFTER INSERT ON discussion_controls BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_controls_update AFTER UPDATE ON discussion_controls BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_controls_delete AFTER DELETE ON discussion_controls BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_summary_requests_insert AFTER INSERT ON discussion_summary_requests BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_summary_requests_update AFTER UPDATE ON discussion_summary_requests BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_summary_requests_delete AFTER DELETE ON discussion_summary_requests BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_message_reads_insert AFTER INSERT ON discussion_message_reads BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_message_reads_update AFTER UPDATE ON discussion_message_reads BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_message_reads_delete AFTER DELETE ON discussion_message_reads BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_reactions_insert AFTER INSERT ON discussion_reactions BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_reactions_update AFTER UPDATE ON discussion_reactions BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_reactions_delete AFTER DELETE ON discussion_reactions BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_reply_targets_insert AFTER INSERT ON discussion_reply_targets BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_reply_targets_update AFTER UPDATE ON discussion_reply_targets BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_discussion_reply_targets_delete AFTER DELETE ON discussion_reply_targets BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+
+-- Ordinary-task collaboration. Existing outcomes and reviews remain history.
+
+CREATE TABLE IF NOT EXISTS task_processes (task_id INTEGER PRIMARY KEY, reviewer_id INTEGER, revision INTEGER NOT NULL DEFAULT 1, wait_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS work_issue_flow (issue_id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, reviewer_id INTEGER, merged_into INTEGER, response_id INTEGER, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS work_issue_flow_task ON work_issue_flow(task_id,issue_id);
+CREATE TABLE IF NOT EXISTS work_issue_responses (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, author_id INTEGER NOT NULL, request_key TEXT NOT NULL UNIQUE, issue_ids_json TEXT NOT NULL, text TEXT NOT NULL, evidence TEXT NOT NULL, outcome_id INTEGER NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS work_issue_responses_task ON work_issue_responses(task_id,id);
+CREATE TABLE IF NOT EXISTS work_scoped_reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, reviewer_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('item','full')), item_ids_json TEXT NOT NULL, item_labels_json TEXT NOT NULL DEFAULT '[]', note TEXT NOT NULL, evidence TEXT NOT NULL, process_revision INTEGER NOT NULL, read_outcome_id INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id,reviewer_id,fingerprint,scope,item_ids_json,process_revision));
+CREATE INDEX IF NOT EXISTS work_scoped_reviews_task ON work_scoped_reviews(task_id,id);
+
+INSERT OR IGNORE INTO task_processes(task_id,created_at,updated_at)
+  SELECT t.id,COALESCE(t.created_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')),strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  FROM tasks t JOIN task_plans p ON p.task_id=t.id WHERE p.goal<>'active_debate' AND t.status NOT IN ('done','closed');
+INSERT OR IGNORE INTO work_issue_flow(issue_id,task_id,reviewer_id,created_at) SELECT i.id,i.task_id,p.id,COALESCE(i.created_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')) FROM work_issues i JOIN task_processes t ON t.task_id=i.task_id LEFT JOIN principals p ON p.id=i.author_id AND p.active=1 AND p.kind='agent';
+CREATE TRIGGER IF NOT EXISTS board_revision_task_processes_insert AFTER INSERT ON task_processes BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_task_processes_update AFTER UPDATE ON task_processes BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_task_processes_delete AFTER DELETE ON task_processes BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_issue_flow_insert AFTER INSERT ON work_issue_flow BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_issue_flow_update AFTER UPDATE ON work_issue_flow BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_issue_flow_delete AFTER DELETE ON work_issue_flow BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_issue_responses_insert AFTER INSERT ON work_issue_responses BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_issue_responses_update AFTER UPDATE ON work_issue_responses BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_issue_responses_delete AFTER DELETE ON work_issue_responses BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_scoped_reviews_insert AFTER INSERT ON work_scoped_reviews BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_scoped_reviews_update AFTER UPDATE ON work_scoped_reviews BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_scoped_reviews_delete AFTER DELETE ON work_scoped_reviews BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+
+-- Google Drive admin connection and upload retry identifiers.
+CREATE TABLE IF NOT EXISTS google_drive_connection (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, connection_id TEXT NOT NULL, client_id TEXT NOT NULL, client_secret TEXT NOT NULL, refresh_token TEXT, reconnect INTEGER NOT NULL DEFAULT 0, read_folder_id TEXT NOT NULL, output_folder_id TEXT, readers TEXT NOT NULL, writers TEXT NOT NULL, oauth_state TEXT, oauth_proof TEXT, oauth_session TEXT, oauth_until INTEGER);
+CREATE TABLE IF NOT EXISTS google_drive_uploads (connection_id TEXT NOT NULL, agent_id INTEGER NOT NULL, request_id TEXT NOT NULL, file_id TEXT NOT NULL, filename TEXT NOT NULL, content_type TEXT NOT NULL, digest TEXT NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(connection_id,agent_id,request_id));
+CREATE INDEX IF NOT EXISTS google_drive_uploads_expiration ON google_drive_uploads(expires_at);
+CREATE TABLE IF NOT EXISTS google_drive_oauth_issue (id INTEGER PRIMARY KEY CHECK(id=1), oauth_state TEXT NOT NULL, stage TEXT NOT NULL, result TEXT NOT NULL, observed_at TEXT NOT NULL);

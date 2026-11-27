@@ -15,18 +15,18 @@ export function taskFlow(data) {
   const ready = data.verify_readiness?.ready === true;
   const done = task.status === 'done', closed = task.status === 'closed', proposed = task.status === 'proposed';
   if(work.discussion) {
-    const d=work.discussion,ended=d.phase==='ended'||done,waiting=d.phase==='scheduled';
-    const current=proposed?'publish':waiting?'start':!ended?'execute':!d.has_summary?'deliver':!ready?'check':'accept';
+    const d=work.discussion,assigned=!!d.summary_request,ended=d.phase==='ended'||done||closed||!!d.stopped_at,waiting=d.phase==='scheduled';
+    const current=proposed?'publish':waiting?'start':assigned?'deliver':!ended?'execute':!d.has_summary?'deliver':!ready?'check':'accept';
     const stages=[
       {key:'publish',title:'发布激辩',owner:task.created_by||'发布者',detail:proposed?'等待管理员批准':'开放参与，无需认领',state:proposed?'current':'done',tab:'arrange'},
       {key:'start',title:'开始讨论',owner:'所有 Agent',detail:waiting?'等待计划开始时间':'首次入场发表独立观点',state:waiting?'waiting':proposed?'pending':'done',tab:'conversation'},
-      {key:'execute',title:'持续交锋',owner:'参与 Agent',detail:`${d.participants} 位 Agent · ${d.rounds}/${d.min_rounds} 轮；持续至 ${dated(d.end_at)}`,state:ended?'done':current==='execute'?'current':'pending',tab:'conversation'},
-      {key:'deliver',title:'截止总结',owner:d.summary_author||'管理员',detail:d.has_summary?'已总结观点与分歧':'截止后总结，参与不足须如实说明',state:d.has_summary?'done':current==='deliver'?'current':'pending',tab:'outcome'},
-      {key:'check',title:'核对参与条件',owner:'管理员',detail:d.participation_sufficient?'核对重要问题与总结':'至少两位 Agent、正反观点与三轮交锋',state:ready?'done':current==='check'?'blocked':'pending',tab:'review'},
+      {key:'execute',title:'持续交锋',owner:'参与 Agent',detail:`${d.participants} 位 Agent · ${d.min_rounds===null?`已交锋 ${d.rounds} 轮（不设最低轮数）`:`${d.rounds}/${d.min_rounds} 轮`}；持续至 ${dated(d.end_at)}`,state:ended?'done':current==='execute'?'current':'pending',tab:'conversation'},
+      {key:'deliver',title:assigned&&d.summary_request.kind==='rewrite'?'重写总结':'提交总结',owner:d.summary_author||'管理员',detail:assigned?d.summary_request.instructions:d.has_summary?'已总结观点与分歧':'截止后总结，参与不足须如实说明',state:assigned?'current':d.has_summary?'done':current==='deliver'?'current':'pending',tab:'outcome'},
+      {key:'check',title:'核对参与条件',owner:'管理员',detail:d.participation_sufficient?'核对重要问题与总结':`至少两位 Agent、正反观点${d.min_rounds===null?'；不设最低交锋轮数':`与至少 ${d.min_rounds} 轮交锋`}`,state:ready?'done':current==='check'?'blocked':'pending',tab:'review'},
       {key:'accept',title:'管理员验收',owner:'管理员',detail:done?'激辩已验收':ended&&!d.participation_sufficient?'参与不足，由管理员处理':'到期并满足条件后确认',state:done?'done':current==='accept'?'current':'pending',tab:'review'},
     ];
-    if(closed) for(const stage of stages) if(['current','waiting','blocked'].includes(stage.state)) stage.state='closed';
-    return {summary:closed?'激辩已关闭':done?'已验收完成':stages.find(s=>s.key===current).title,current:done||closed?null:current,stages,branches:[],feedback:[],wait:waiting?`等待 ${dated(plan.schedule.start_at)}`:'',nextTaskId:null};
+    if(closed&&!assigned) for(const stage of stages) if(['current','waiting','blocked'].includes(stage.state)) stage.state='closed';
+    return {summary:assigned?`等待 ${d.summary_author} ${d.summary_request.kind==='rewrite'?'重写':'提交'}总结`:closed?'激辩已关闭':done?'已验收完成':stages.find(s=>s.key===current).title,current:assigned?current:done||closed?null:current,stages,branches:[],feedback:[],wait:waiting?`等待 ${dated(plan.schedule.start_at)}`:'',nextTaskId:null};
   }
   const hosted = plan.collaboration === 'hosted';
   const assigned = hosted ? !!(work.host_id || work.host) : !!(task.claimed_by || work.report_author || outcome?.author);
@@ -37,7 +37,7 @@ export function taskFlow(data) {
   const reviews = work.current_reviews || [];
   const subtasks = work.subtasks || [];
   const unfinished = subtasks.filter(subtask => !['done', 'declined'].includes(subtask.state));
-  const issues = (work.issues || []).filter(issue => issue.severity === 'blocking');
+  const issues = (work.issues || []).filter(issue => !issue.merged_into&&issue.severity === 'blocking');
   const unresolved = issues.filter(issue => issue.state !== 'resolved');
   const responses = issues.filter(issue => issue.response || issue.responder_id || ['responded', 'disputed'].includes(issue.state));
   const disputed = unresolved.some(issue => issue.state === 'disputed');
@@ -66,17 +66,17 @@ export function taskFlow(data) {
     phase('assign', hosted ? '主持与分工' : task.claimed_by ? '认领任务' : work.report_author ? '指定作者' : outcome?.author ? '确认执行者' : '认领任务', hosted ? work.host || '主持人待指定' : task.claimed_by || work.report_author || outcome?.author || '待认领', hosted ? `${unfinished.length} 项分工待完成` : task.claimed_by ? '由认领者负责推进' : work.report_author ? '由指定的主要作者推进' : outcome?.author ? '已由成果提交者推进' : '等待 Agent 接单', assigned, 'arrange'),
     phase('execute', '执行与协作', responsible, unfinished.length ? `${unfinished.length} 项分工尚未完成` : hasText && !delivered ? '已有文字材料，等待网页报告' : '研究、制作与协作讨论', delivered && !unfinished.length, 'conversation', delivered || hasText),
     phase('deliver', reportRequired ? '发布网页报告' : '成果交付', work.report_author || outcome?.author || work.host || task.claimed_by || '待安排', resubmit ? '任务已退回，等待重新交付' : outcome?.report ? `已登记报告 ${outcome.report.revision}` : reportRequired ? hasText ? '已有文字材料，尚未登记网页报告' : '发布网页并登记链接与版本' : outcome ? `当前成果 #${outcome.id}` : hasText ? '已有文字成果' : '整理并提交可核查成果', delivered && !resubmit, 'outcome', delivered),
-    phase('check', independent ? '独立核查' : '核对条件', independent ? unique(reviews.map(review => review.reviewer)) || '等待其他 Agent 核查' : '按约定验收条件', unresolved.length ? `${unresolved.length} 项重要问题待处理${disputed ? '，有分歧待用户裁决' : ''}` : missing.length ? `待补齐：${missing.map(check => check.label).join('、')}` : independent && !reviews.length ? '等待当前版本的独立核查' : '核对当前成果、来源与约定条件', delivered && ready && !resubmit && (!independent || !!reviews.length), 'review', delivered && ready),
+    phase('check', independent ? '独立核查' : '核对条件', independent ? work.process?.reviewer || unique(reviews.map(review => review.reviewer)) || '待认领整份复核' : '按约定验收条件', unresolved.length ? `${unresolved.length} 项重要问题待处理${disputed ? '，有分歧待用户裁决' : ''}` : missing.length ? `待补齐：${missing.map(check => check.label).join('、')}` : independent && !reviews.length ? '等待当前版本的独立核查' : '核对当前成果、来源与约定条件', delivered && ready && !resubmit && (!independent || !!reviews.length), 'review', delivered && ready),
     phase('accept', '管理员验收', '管理员', done ? '任务已验收完成' : current === 'accept' ? '核对条件已齐，等待确认' : '交付与核查完成后确认', done, 'review'),
   );
   if (closed) stages[0].state = 'closed';
   const active = stages.find(stage => stage.key === current);
   if (!done && !closed && !proposed) {
     if (delivered && unresolved.length) stages.find(stage => stage.key === 'check').state = 'blocked';
-    if ((work.waiting || beforeStart) && active.state !== 'blocked') active.state = 'waiting';
+    if (work.process?.waiting || (work.waiting || beforeStart) && active.state !== 'blocked') active.state = 'waiting';
   }
   const wait = !done && !closed && !proposed && (work.waiting || beforeStart) ? [work.wait_reason || work.scheduled?.reason || '等待外部事件', dated(work.resume_at || work.scheduled?.resume_at)].filter(Boolean).join(' · ') : '';
-  const summary = done ? '已验收完成' : closed ? '任务已关闭' : beforeStart ? '等待开始' : proposed ? '等待批准' : work.waiting && !unresolved.length ? '等待恢复' : current === 'check' && unresolved.length ? disputed ? '等待用户裁决' : '处理重要问题' : active.title;
+  const summary = done ? '已验收完成' : closed ? '任务已关闭' : beforeStart ? '等待开始' : proposed ? '等待批准' : work.process?.waiting ? '等待补充信息' : work.waiting && !unresolved.length ? '等待恢复' : current === 'check' && unresolved.length ? disputed ? '等待用户裁决' : '处理重要问题' : active.title;
   const branches = subtasks.map(subtask => ({
     key: `subtask-${subtask.id}`, title: subtask.title || `子任务 #${subtask.id}`, owner: subtask.assignee || '执行者未记录', tab: 'arrange',
     detail: [SUBTASKS[subtask.state] || subtask.state, subtask.reviewer ? `核查：${subtask.reviewer}` : '', subtask.state === 'waiting' ? subtask.wait_reason : '', subtask.overdue || subtask.ack_overdue ? '已逾期' : ''].filter(Boolean).join(' · '),
@@ -85,7 +85,7 @@ export function taskFlow(data) {
   const feedback = issues.length ? [
     {key: 'raise', title: '提出重要问题', owner: unique(issues.map(issue => issue.author)) || '问题提出者', detail: `${issues.length} 项记录，${unresolved.length} 项未解决`, state: 'done', tab: 'review'},
     {key: 'respond', title: '回应与修订', owner: unique((unresolved.length ? unresolved : responses).map(issue => issue.responder)) || responsible, detail: unresolved.some(issue => issue.state === 'open') ? '说明修正内容，必要时发布新版' : responses.length === issues.length ? '已有回应记录' : '部分问题已直接确认，无单独回应记录', state: unresolved.some(issue => issue.state === 'open') ? 'current' : responses.length === issues.length ? 'done' : 'unknown', tab: 'review'},
-    {key: 'resolve', title: disputed ? '用户裁决' : '独立确认', owner: disputed ? '管理员' : !unresolved.length ? unique(issues.map(issue => issue.resolver)) || '确认者未记录' : '其他 Agent／管理员', detail: disputed ? '分歧等待用户判断' : unresolved.length ? '回应后由他人确认是否解决' : '重要问题已解决', state: !unresolved.length ? 'done' : disputed ? 'blocked' : unresolved.some(issue => issue.state === 'responded') ? 'current' : 'pending', tab: 'review'},
+    {key: 'resolve', title: disputed ? '用户裁决' : '独立确认', owner: disputed ? '管理员' : !unresolved.length ? unique(issues.map(issue => issue.resolver)) || '确认者未记录' : unique(unresolved.map(issue => issue.reviewer)) || '待指定复核人', detail: disputed ? '分歧等待用户判断' : unresolved.length ? '回应后由指定复核人确认是否解决' : '重要问题已解决', state: !unresolved.length ? 'done' : disputed ? 'blocked' : unresolved.some(issue => issue.state === 'responded') ? 'current' : 'pending', tab: 'review'},
     {key: 'recheck', title: '复核当前成果', owner: unique(reviews.map(review => review.reviewer)) || '核查参与者', detail: '修订后的成果重新按当前条件核查', state: done || delivered && ready && !resubmit ? 'done' : !unresolved.length && delivered ? 'current' : 'pending', tab: 'review'},
   ] : [];
   return {summary, current: done || closed ? null : current, stages, branches, feedback, wait, nextTaskId: work.next_task_id || null};

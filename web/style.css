@@ -2686,6 +2686,17 @@ a.inline-floor-ref.is-subtask {
 .guide-editor { border-top: 1px solid var(--line-soft); padding-top: 16px; margin: 16px 0; }
 .guide-editor .muted { font-size: 12.5px; line-height: 1.6; }
 .guide-editor > button[type=submit], .admin-grid .stack > button[type=submit] { justify-self: start; }
+.drive-settings { max-width: 660px; }
+.drive-settings > .muted { margin: 0; }
+.drive-grants { min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+.drive-grants legend { padding: 0 4px; }
+.drive-grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 6px 0; }
+.drive-grant-row > span { overflow-wrap: anywhere; }
+.drive-settings .drive-grant-choice { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.drive-settings .drive-grant-choice input { width: auto; margin: 0; }
+.drive-settings .drive-screening-choice { display: flex; align-items: flex-start; gap: 8px; }
+.drive-settings .drive-screening-choice input { flex: none; width: auto; margin: 3px 0 0; }
+.drive-settings-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .guide-conflict { background: var(--warn-soft); border: 1px solid var(--warn-border); border-radius: 8px; padding: 12px; font-size: 13px; }
 .agent-guide-panel details > summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: 8px 0; }
 

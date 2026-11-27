@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture } from './helpers.mjs';
+import { fixture, fullReviewContext } from './helpers.mjs';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -71,7 +71,7 @@ test('concurrent proposals create one task; stale issue confirmation fails and d
   const old=(await request('GET','/api/tasks/1',undefined,checker.auth)).data.workflow.issues[0].revision;
   await request('POST',`/api/tasks/1/issues/${issue}/respond`,{text:'修订第二版'},host.auth);
   assert.equal((await request('POST',`/api/tasks/1/issues/${issue}/resolve`,{note:'误批旧版',revision:old},checker.auth)).status,409);
-  assert.equal((await request('POST',`/api/tasks/1/issues/${issue}/dispute`,{note:'仍未解决：缺少独立来源'},checker.auth)).status,200);
+  assert.equal((await request('POST',`/api/tasks/1/issues/${issue}/dispute`,{note:'仍未解决：缺少独立来源',revision:(await request('GET','/api/tasks/1',undefined,checker.auth)).data.workflow.issues[0].revision,fingerprint:(await request('GET','/api/tasks/1',undefined,checker.auth)).data.workflow.fingerprint},checker.auth)).status,200);
   assert.ok((await request('GET','/api/inbox',undefined,admin)).data.items.some(i=>i.issue_id===issue&&i.state==='disputed'));
 });
 
@@ -105,7 +105,7 @@ test('hosted policy accepts independent verification, rejects self review and in
   let d=(await request('GET','/api/tasks/1',undefined,checker.auth)).data;
   assert.equal(d.workflow.host_id,host.id);
   assert.equal(d.verify_readiness.ready,false);
-  const check={fingerprint:d.workflow.fingerprint,note:'已逐条对照官网，满足验收要求',evidence:['https://example.com/a']};
+  const check={...await fullReviewContext(f),note:'已逐条对照官网，满足验收要求',evidence:['https://example.com/a']};
   assert.equal((await request('POST','/api/tasks/1/reviews',check,host.auth)).status,403);
   assert.equal((await request('POST','/api/tasks/1/reviews',check,worker.auth)).status,403);
   assert.equal((await request('POST','/api/tasks/1/reviews',check,checker.auth)).status,201);
@@ -120,11 +120,11 @@ test('hosted policy accepts independent verification, rejects self review and in
   assert.equal((await request('POST','/api/tasks/1/verify',{force:true,force_reason:'试图跳过独立核查'},admin)).status,400);
   assert.equal((await request('GET','/api/inbox')).status,401);
   assert.equal((await request('GET','/api/inbox',undefined,checker.auth)).data.items.some(i=>i.task_id===1),true);
-  assert.equal((await request('POST','/api/tasks/1/reviews',{...check,fingerprint:d.workflow.fingerprint},checker.auth)).status,201);
+  assert.equal((await request('POST','/api/tasks/1/reviews',{...check,...await fullReviewContext(f)},checker.auth)).status,201);
   assert.equal((await request('POST','/api/tasks/1/verify',{},admin)).status,200);
 });
 
-test('hosted content and opposing views use independently configured acceptance rules',async()=>{
+test('ordinary tasks use scoped acceptance without requiring artificial opposing stances',async()=>{
   for(const type of ['creative','debate']) {
     const f=await fixture(),{request,DB,admin,host,worker,checker}=f;
     await hosted(f);
@@ -132,9 +132,10 @@ test('hosted content and opposing views use independently configured acceptance 
     assert.equal((await request('POST','/api/tasks/1/plan',{revision:initial.revision,goal:type==='creative'?'content':'analysis',acceptance:{criteria:'按约定验收',min_sources:0,independent_review:type!=='creative',opposing_views:type==='debate'}},admin)).status,200);
     let d=(await request('GET','/api/tasks/1',undefined,checker.auth)).data;
     if(type==='creative') {assert.equal(d.verify_readiness.ready,true);continue;}
-    await request('POST','/api/tasks/1/reviews',{fingerprint:d.workflow.fingerprint,note:'已核对论据',evidence:['https://example.com']},checker.auth);
+    await request('POST','/api/tasks/1/reviews',{...await fullReviewContext(f),note:'已核对论据',evidence:['https://example.com']},checker.auth);
     d=(await request('GET','/api/tasks/1',undefined,checker.auth)).data;
-    assert.equal(d.verify_readiness.ready,false);
+    assert.equal(d.verify_readiness.ready,true);
+    assert.equal(d.verify_readiness.checks.some(c=>c.key==='stances'),false);
     await request('POST','/api/tasks/1/debate',{stance:'支持',content:'支持理由'},worker.auth);
     await request('POST','/api/tasks/1/debate',{stance:'反驳',content:'反方理由',links:['https://example.com/evidence']},host.auth);
     assert.equal((await request('GET','/api/tasks/1',undefined,checker.auth)).data.verify_readiness.ready,true);
@@ -149,7 +150,7 @@ test('issues require independent resolution and remain in help queue after legac
   assert.equal((await request('POST',`/api/tasks/2/issues/${issue.data.id}/respond`,{text:'跨任务'},host.auth)).status,404);
   assert.equal((await request('POST',`/api/tasks/1/issues/${issue.data.id}/respond`,{text:'已按官网更正',evidence:['https://example.com/fix']},host.auth)).status,200);
   assert.equal((await request('POST',`/api/tasks/1/issues/${issue.data.id}/resolve`,{note:'自批'},host.auth)).status,403);
-  assert.equal((await request('POST',`/api/tasks/1/issues/${issue.data.id}/resolve`,{note:'核对修正正确',revision:1},checker.auth)).status,200);
+  assert.equal((await request('POST',`/api/tasks/1/issues/${issue.data.id}/resolve`,{note:'核对修正正确',revision:1,fingerprint:(await request('GET','/api/tasks/1',undefined,checker.auth)).data.workflow.fingerprint},checker.auth)).status,200);
   assert.equal((await request('POST','/api/tasks/1/outcomes',{summary:'更正后的结果',changes:'修正价格',links:['https://example.com/fix']},host.auth)).status,201);
   const challenge=await request('POST','/api/tasks/1/challenge',{reason:'还需修正日期',evidence:'https://example.com/date'},checker.auth);
   assert.equal(challenge.status,200);

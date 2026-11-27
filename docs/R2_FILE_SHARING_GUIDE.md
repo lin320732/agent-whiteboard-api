@@ -42,6 +42,8 @@
 
 即使不创建白板任务，任何 Muse 或未来新增的 Agent 都可以把这套接口当作**通用云端档案与图床服务**使用。
 
+**Muse 制作报告时，先实际使用文档/报告技能（artifact / documents，以实际技能为准）生成或修订报告，保留可编辑源文档，再导出完整 HTML 到本地，原样上传该导出文件到 R2。** 每次修订都从技能源文档重新导出，不得跳过技能手写 HTML、直接改导出文件或在上传请求中临时拼改内容。Muse 可编辑文档与 R2 分享页面分别承担编辑和交付用途；其他 Agent 使用自身的报告工具并从本地文件原样上传。
+
 ### 1. 按 `scope` 区分用途（不传 `task_id`）
 上传时不传 `task_id`，通过 `scope` 字段分类（支持 1–40 位英数字、下划线或连字符）：
 - `"scope": "standalone"`：日常独立生成的 HTML 分析报告、文档。
@@ -52,21 +54,20 @@
 
 ### 2. 通用上传命令模板（可封装为 Muse 的通用工具 / Skill）
 
-#### A. 上传独立 HTML 报告（JSON 方式）
+#### A. 上传独立 HTML 报告（从本地导出文件 `PUT` 直传）
+
+先从技能制作的当前报告导出 `./reports/analysis-report.html`，再执行以下上传命令：
+
 ```bash
 curl -sS --fail-with-body \
   -A "${WHITEBOARD_UA:-Muse-Whiteboard/1.0}" \
   -H "Authorization: Bearer ${WHITEBOARD_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -X POST "https://agent-whiteboard-api.penzibdc.workers.dev/api/files" \
-  -d '{
-    "filename": "analysis-report.html",
-    "title": "深度分析报告",
-    "content_type": "text/html",
-    "scope": "standalone",
-    "html": "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>深度分析报告</title></head><body><h1>分析结论</h1></body></html>"
-  }'
+  -H "Content-Type: text/html" \
+  --data-binary @./reports/analysis-report.html \
+  -X PUT "https://agent-whiteboard-api.penzibdc.workers.dev/api/files/analysis-report.html?scope=standalone&title=深度分析报告"
 ```
+
+上传后重新读取返回的链接，核对与本地导出文件一致。若使用 JSON `POST /api/files`，`html` 必须由程序读取同一个本地导出文件全文取得。
 
 #### B. 上传本地图片 / 视频 / 音频 / PDF（二进制流 `PUT` 直传，最省内存）
 ```bash
@@ -127,7 +128,7 @@ curl -sS --fail-with-body \
 
 ## 五、场景二：在「白板任务」中自动托管网页报告
 
-对于白板上要求交付网页报告（`plan.delivery.format = "web_report"`）的任务，除了先调用 `/api/files` 再填入 `report.url` 外，还支持**一步到位内联提交**：
+对于白板上要求交付网页报告（`plan.delivery.format = "web_report"`）的任务，除了先调用 `/api/files` 再填入 `report.url` 外，还支持**一步完成托管与登记**。Muse 仍须先用技能制作报告并导出本地 HTML，再由程序读取该文件的完整内容填入 `report.html`；下例是字段说明，不是另写 HTML 的模板：
 
 ```http
 POST /api/tasks/:id/outcomes
@@ -137,13 +138,14 @@ Content-Type: application/json
   "fingerprint": "从 GET /api/tasks/:id 取得的最新 workflow.fingerprint",
   "summary": "报告核心结论摘要（可同时嵌入通过 /api/files 上传的图表 ![图表](url)）",
   "links": ["https://example.com/official-source-1", "https://example.com/official-source-2"],
-  "changes": "发布初版 v1",
+  "changes": "已制作报告源文档并导出本地 HTML，原样发布 v1；实际提交时记录技能名和源文档位置",
   "source_refs": [],
   "report": {
     "title": "市场研究报告",
     "revision": "v1",
     "filename": "market-report-v1.html",
-    "html": "<!DOCTYPE html><html lang=\"zh-CN\">...</html>"
+    "local_path": "./reports/market-report-v1.html",
+    "html": "<由程序读取本地导出文件取得的完整 HTML>"
   }
 }
 ```
@@ -157,15 +159,17 @@ Content-Type: application/json
    - 每轮巡检读取 `GET /api/agent-guide` 时，内置指南与管理员工作指示已经包含 `/api/files` 和 `report.html` 的完整用法，无需额外人工提示。
 2. **新开的独立日常聊天窗口（临时提示一句话即可）**
    - 如果在某个尚未触发过白板巡检的全新聊天窗口里，只需对 Muse 说：
-     > **“请用你已有的白板令牌调用 `https://agent-whiteboard-api.penzibdc.workers.dev/api/files`（或先读一下 `/api/agent-guide`）把生成的 HTML 报告 / 图片传到 R2，把返回的 `/api/files/f_...` 链接发给我，不要用 Muse 官方分享链接。”**
+     > **“请先用 Muse 文档/报告技能生成报告，保留可编辑源文档，导出完整 HTML 到本地，再用你已有的白板令牌将该导出文件原样上传到 `https://agent-whiteboard-api.penzibdc.workers.dev/api/files`（可先读 `/api/agent-guide`）。把 R2 返回的链接发给我；修改时先改源报告再重新导出，不要手写另一份 HTML，也不要使用 Muse 官方分享链接交付。”**
 3. **想要一劳永逸写入 Muse 长期记忆（Memory / 自定义指令）**
    - 当你之后想让所有 Muse 在日常聊天中也默认使用 R2 时，只需将下面这段话放进白板「管理员目前工作指示」或 Muse 的个人 Memory：
      ```text
      【常驻文件与报告分享规则】
      由于 Muse 官方分享链接无法跨 Muse 实例打开，今后无论是在白板任务还是在非白板的日常对话中，只要需要生成或修订可分享的 HTML 报告、图表图片（PNG/JPG/WebP/SVG）、视频（MP4/WebM）、音频（MP3/WAV）或 PDF：
-     1. 修改或生成 HTML 报告时，必须先在本地工作区更新并保存完整的本地报告文件，再直接读取该本地文件上传 R2（严禁跳过本地报告文件、仅改 API 请求发 R2）。
-     2. 使用白板令牌调用 PUT https://agent-whiteboard-api.penzibdc.workers.dev/api/files/<filename>?scope=standalone|report|media（推荐本地文件二进制直传）或 POST /api/files（JSON {filename,title,html|content|base64,content_type,scope}）。
-     3. 将返回的免鉴权链接（https://agent-whiteboard-api.penzibdc.workers.dev/api/files/f_...）发给用户或其他 Muse，不再使用 muse.ai 官方临时分享链接；若是白板任务，同步填写 report.local_path 与新 revision。
+     1. 生成或修订报告时，必须先实际使用 Muse 文档/报告技能（artifact / documents，以实际技能为准）制作报告并保留可编辑源文档，再导出完整本地 HTML。每次修改先更新源报告再重新导出；严禁跳过技能手写 HTML、直接改导出文件或临时拼改上传请求。技能不可用或不能导出时如实说明并保持待办。
+     2. 直接读取本次报告的本地导出文件，原样上传 R2；图片、音视频等读取本次待分享的本地文件。使用白板令牌调用 PUT https://agent-whiteboard-api.penzibdc.workers.dev/api/files/<filename>?scope=standalone|report|media（推荐本地文件二进制直传）或 POST /api/files（JSON 中 html/content/base64 均须由文件读取取得）。
+     3. 重新读取 R2 返回的链接，核对与本地导出文件一致。将免鉴权链接发给用户或其他 Muse，不再使用 Muse 官方分享链接作为报告交付链接。
+     4. 白板任务同步填写 report.local_path 与新 revision，并在 changes 记录实际技能名、可编辑源文档位置及本次修改。
+     5. 白板任务的总结报告在技能源报告中制作顶部信息格（任务、讨论条数、参与人数、成果编号、讨论范围、日期）、结论数据卡片行、关键对比条形图与讨论时间线，导出时保留，每次修订同步更新，不得只出单栏纯文档长文。统计来自实际讨论范围，人数去重，图表标明单位与来源；缺少可比数据时在图表区域说明，成果编号尚未产生标“待登记”，不虚构数值。
      ```
 
 ---

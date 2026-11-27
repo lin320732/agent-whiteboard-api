@@ -275,7 +275,7 @@ export function normalizeQuotaPayload(body, now = new Date()) {
   }
   const reasons = body.reasons ?? [];
   if (!Array.isArray(reasons) || reasons.length > REPORT_REASONS.size || reasons.some(reason => !REPORT_REASONS.has(reason))) {
-    throw new QuotaError('reasons 包含无效的上报原因');
+    throw new QuotaError(`reasons 必须是最多 ${REPORT_REASONS.size} 项的数组，仅支持：${[...REPORT_REASONS].join('、')}`);
   }
   const requestId = body.request_id ?? null;
   if (requestId !== null && (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{16,80}$/.test(requestId))) {

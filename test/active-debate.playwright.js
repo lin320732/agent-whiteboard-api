@@ -4,9 +4,9 @@ async page => {
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
   let ended=false,closed=false,summary='',created=null,posts=[],rejectOnce=true;
   const end_at='2030-01-01T20:00:00+08:00';
-  const plan={goal:'active_debate',collaboration:'open',acceptance:{criteria:'持续讨论至截止并总结',min_sources:0,independent_review:false,opposing_views:true},schedule:{kind:'once',start_at:null,end_at},delivery:{format:'text',author_id:null},revision:1,configured:true};
+  let plan={goal:'active_debate',collaboration:'open',acceptance:{criteria:'持续讨论至截止并总结',min_sources:0,independent_review:false,opposing_views:true},schedule:{kind:'once',start_at:null,end_at},delivery:{format:'text',author_id:null},revision:1,configured:true};
   const debate=[{id:53,agent:'Worker',role:'agent',stance:'支持',content:'我主张先明确假设，再展开讨论。',created_at:'2026-11-18T10:00:00Z'}];
-  const discussion=()=>({phase:closed?'closed':ended?'ended':'active',end_at,participants:1,rounds:0,min_rounds:3,participation_sufficient:false,last_message_id:debate.at(-1).id,summary_author_id:2,summary_author:'Worker',has_summary:!!summary});
+  const discussion=()=>({phase:closed?'closed':ended?'ended':'active',end_at,participants:1,rounds:0,min_rounds:plan.acceptance.min_rounds===undefined?3:plan.acceptance.min_rounds,participation_sufficient:false,last_message_id:debate.at(-1).id,summary_author_id:2,summary_author:'Worker',has_summary:!!summary});
   const task=()=>({id:1,title:'自由观点激辩',type:'active_debate',status:closed?'closed':ended?'review':'in_progress',created_by:'Owner',plan,discussion:discussion()});
   const workflow=()=>({enabled:true,plan,scheduled:{ready:true},waiting:false,host_id:null,host:'',report_author_id:null,fingerprint:`fp-${debate.at(-1).id}-${summary?'summary':'none'}`,author_ids:[],issues:[],subtasks:[],reviews:[],current_reviews:[],blocking:0,discussion:discussion(),outcomes:summary?[{id:1,author_id:1,author:'Owner',summary,changes:'截止总结',links:'',source_refs:[]}]:[]});
   const readiness=()=>({ready:false,checks:[{key:'agents',label:'至少两位 Agent 发言',met:false,detail:'只有一位 Agent'},{key:'summary',label:'已提交截止总结',met:!!summary,detail:summary?'已有总结':'截止后总结'}]});
@@ -15,7 +15,8 @@ async page => {
     const request=route.request(),path=request.url().replace(/^https?:\/\/[^/]+/,'').split('?')[0];
     if(request.method()==='POST') {
       const b=JSON.parse(request.postData());posts.push({path,body:b});
-      if(path==='/api/tasks') {created=b;return route.fulfill(json({ok:true,id:1}));}
+      if(path==='/api/tasks') {created=b;plan={...plan,...b.plan};return route.fulfill(json({ok:true,id:1}));}
+      if(path==='/api/tasks/1/plan') {plan={...plan,...b,revision:plan.revision+1};return route.fulfill(json({ok:true,plan}));}
       if(path.endsWith('/debate')) {
         if(rejectOnce) {rejectOnce=false;debate.push({id:54,agent:'Checker',role:'agent',stance:'反駁',reply_to:53,content:'我补充一个刚出现的反例，请回应新的边界情境。'});return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:'已有新发言，请重读上下文后再回应'})});}
         debate.push({id:55,agent:'Owner',role:'human',...b,links:(b.links||[]).join('\n')});
@@ -45,6 +46,9 @@ async page => {
   await create.locator('#taskModeBar [data-mode="debate"]').click();
   const deadline=create.getByLabel('激辩截止时间',{exact:true});await deadline.waitFor();
   await create.getByLabel('截止总结作者（可选）',{exact:true}).waitFor();
+  const createRounds=create.getByLabel('最低交锋轮数（可选）',{exact:true});
+  if(await createRounds.inputValue()!=='3') throw Error('新建激辩未保留三轮默认值');
+  await createRounds.fill('5');
   if(!await deadline.getAttribute('required')?.then(x=>x!==null)) throw Error('激辩没有要求截止时间');
   if(await create.locator('#taskDeadlineField').isVisible()) throw Error('激辩模式仍显示重复的期望截止日期');
   if(await create.locator('.plan-task-primary').isVisible()) throw Error('激辩模式未隐藏不适用的协作任务字段');
@@ -53,12 +57,38 @@ async page => {
   await create.getByRole('button',{name:'发布到白板'}).click();
   await page.locator('#taskDetail h3').getByText('自由观点激辩',{exact:true}).waitFor();
   if(created?.type!=='active_debate'||created.plan?.goal!=='active_debate'||!created.plan.schedule.end_at.endsWith('Z')||created.plan.acceptance.min_sources!==0||!created.plan.acceptance.opposing_views||created.plan.acceptance.independent_review) throw Error('激辩发布未正确提交截止时间与默认验收');
-  await page.locator('.active-debate-progress').getByText('1 位 Agent · 0/3 轮交锋',{exact:true}).waitFor();
+  if(created.plan.acceptance.min_rounds!==5) throw Error('发布时没有保存自定义轮数');
+  await page.locator('.active-debate-progress').getByText('1 位 Agent · 0/5 轮交锋',{exact:true}).waitFor();
+  const openSettings=async()=>{
+    const arrangements=page.locator('.arrangements-fold');
+    if(!await arrangements.evaluate(el=>el.open)) await arrangements.locator(':scope > summary').click();
+    await page.locator('.task-arrangements').getByText('修改任务设置（目标、验收、主持与排程）',{exact:true}).click();
+    return page.locator('.plan-settings');
+  };
+  let settings=await openSettings();
+  if(await settings.getByLabel('最低交锋轮数（可选）',{exact:true}).inputValue()!=='5') throw Error('编辑时自定义轮数丢失');
+  await settings.getByLabel('最低交锋轮数（可选）',{exact:true}).fill('2');
+  await settings.getByRole('button',{name:'保存任务设置'}).click();
+  await page.locator('.active-debate-progress').getByText('1 位 Agent · 0/2 轮交锋',{exact:true}).waitFor();
+  await page.reload();
+  await page.locator('.active-debate-progress').getByText('1 位 Agent · 0/2 轮交锋',{exact:true}).waitFor();
+  settings=await openSettings();
+  await settings.getByLabel('最低交锋轮数（可选）',{exact:true}).fill('');
+  await page.setViewportSize({width:390,height:844});
+  if(!await settings.getByLabel('最低交锋轮数（可选）',{exact:true}).isVisible()||await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth)) throw Error('手机轮数设置不可用或溢出');
+  await settings.screenshot({path:'.playwright-cli/debate-rounds-settings-mobile.png'});
+  await page.setViewportSize({width:1440,height:1000});
+  await settings.getByRole('button',{name:'保存任务设置'}).click();
+  await page.locator('.active-debate-progress').getByText('1 位 Agent · 0 轮交锋（不设最低轮数）',{exact:true}).waitFor();
+  await page.reload();
+  await page.locator('.active-debate-progress').getByText('1 位 Agent · 0 轮交锋（不设最低轮数）',{exact:true}).waitFor();
+  if(!posts.some(p=>p.path.endsWith('/plan')&&p.body.acceptance.min_rounds===null)) throw Error('留空没有保存为不设轮数');
   if(await page.locator('#taskDetail').getByText('等待 Agent 认领。',{exact:true}).count()) throw Error('激辩仍提示认领');
   await page.locator('#taskDetail').getByRole('tab',{name:'成果',exact:true}).click();
   if(await page.locator('.outcome-form,.debate-summary-form').count()) throw Error('激辩截止前允许收尾');
   await page.locator('#taskDetail').getByRole('tab',{name:/^讨论/}).click();
   const form=page.locator('#debateForm');await form.getByRole('heading',{name:'参与激辩'}).waitFor();
+  for(const phrase of ['浅显易懂','具体评论哪一点','理由','建议']) if(!(await form.getByLabel('发言内容',{exact:true}).getAttribute('placeholder')).includes(phrase)) throw Error(`发言提示缺少 ${phrase}`);
   await form.getByRole('combobox',{name:'立场',exact:true}).selectOption('反驳');
   await form.getByRole('combobox',{name:'回复（可选）',exact:true}).selectOption('53');
   await form.getByLabel('发言内容',{exact:true}).fill('我质疑这个前提：假设需要用实际情境验证，而非只在抽象层讨论。');
@@ -86,14 +116,13 @@ async page => {
   await page.locator('#taskDetail').getByRole('tab',{name:'成果',exact:true}).click();
   await page.getByText('填写激辩截止总结',{exact:true}).click();
   const summaryForm=page.locator('.debate-summary-form');
-  await summaryForm.getByLabel('观点、分歧与参与情况',{exact:true}).fill('本次只有一位 Agent 参与，未形成三轮交锋。保留原观点与未解决的假设，交管理员处理。');
+  await summaryForm.getByLabel('观点、分歧与参与情况',{exact:true}).fill('本次只有一位 Agent 参与，缺少正反观点。保留原观点与未解决的假设，交管理员处理。');
   await summaryForm.getByRole('button',{name:'提交截止总结'}).click();
   await page.waitForFunction(()=>!document.querySelector('.debate-summary-form button')?.disabled);
-  if(!posts.some(p=>p.path.endsWith('/outcomes')&&p.body.fingerprint&&p.body.summary.includes('未形成三轮'))) throw Error('总结没有绑定当前上下文或没有提交');
-  await page.locator('#taskDetail').getByRole('tab',{name:'概览',exact:true}).click();
-  await page.locator('.arrangements-fold > summary').click();
-  await page.evaluate(()=>{window.prompt=()=> '参与不足，结束本次激辩';});
-  await page.getByRole('button',{name:'关闭激辩',exact:true}).click();
+  if(!posts.some(p=>p.path.endsWith('/outcomes')&&p.body.fingerprint&&p.body.summary.includes('缺少正反观点'))) throw Error('总结没有绑定当前上下文或没有提交');
+  await page.locator('.discussion-management').getByText('取消任务',{exact:true}).click();
+  await page.locator('.discussion-cancel-form').getByLabel('取消原因').fill('参与不足，结束本次激辩');
+  await page.getByRole('button',{name:'确认取消任务',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('#taskDetail .badge.closed'));
   if(!posts.some(p=>p.path.endsWith('/close')&&p.body.reason)) throw Error('关闭缺少原因');
   await page.screenshot({path:'.playwright-cli/active-debate-desktop.png',fullPage:true});

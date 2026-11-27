@@ -32,6 +32,7 @@
             <div class="workspace-menu-items">
               <button type="button" data-settings="accounts" id="accountsMenu">成员与 Agent</button>
               <button type="button" data-settings="guide">Agent 工作指南</button>
+              <button type="button" data-settings="drive" id="driveMenu" hidden>Google Drive</button>
             </div>
           </details>
         </div>
@@ -318,12 +319,18 @@
           <div class="settings-tabs" role="tablist" aria-label="管理与工具">
             <button id="settings-accounts" class="settings-tab" type="button" role="tab" data-settings="accounts" aria-controls="adminPanel" aria-selected="false" tabindex="-1">成员与 Agent</button>
             <button id="settings-guide" class="settings-tab active" type="button" role="tab" data-settings="guide" aria-controls="agentGuidePanel" aria-selected="true">Agent 工作指南</button>
+            <button id="settings-drive" class="settings-tab" type="button" role="tab" data-settings="drive" aria-controls="googleDrivePanel" aria-selected="false" tabindex="-1" hidden>Google Drive</button>
           </div>
         </div>
 
         <section id="agentGuidePanel" class="panel agent-guide-panel" role="tabpanel" aria-labelledby="settings-guide">
           <div class="section-heading"><h2 id="agentGuideTitle">Agent 工作指南</h2><p>固定入口，集中维护，Agent 每轮自行读取</p></div>
           <div id="agentGuide"></div>
+        </section>
+
+        <section id="googleDrivePanel" class="panel" role="tabpanel" hidden aria-labelledby="settings-drive">
+          <div class="section-heading"><h2>Google Drive</h2></div>
+          <div id="googleDriveSettings"></div>
         </section>
 
         <section id="adminPanel" class="panel admin-panel" role="tabpanel" hidden aria-labelledby="settings-accounts">

@@ -11,8 +11,12 @@ import { AGENT_QUOTAS_SCHEMA, initAgentQuotas, pruneAgentQuotaReports, agentQuot
 import { AGENT_DIRECTIVES_SCHEMA, initAgentDirectives, agentDirectiveRoute, DirectiveError } from './agent-directives.js';
 import { ACTIVE_DEBATE_SCHEMA, initActiveDebate, isActiveDebate, postActiveDebate, DebateError, RECAP_STANCE, validateSummaryReferences, validateDebateReferences } from './active-debate.js';
 import { FILES_SCHEMA, initFilesSchema, filesRoute, servePublicFileRequest, FileError } from './files.js';
+import { GOOGLE_DRIVE_SCHEMA, googleDriveRoute, initGoogleDrive, pruneGoogleDriveOAuthIssue, pruneGoogleDriveUploads } from './google-drive.js';
 import { initBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
 import { readTaskSummaryData } from './task-summary.js';
+import { DISCUSSION_WORKFLOW_SCHEMA, initDiscussionWorkflow } from './discussion-workflow.js';
+import { debateMessages, DEBATE_MESSAGES_SQL } from './active-debate.js';
+import {TASK_PROCESS_SCHEMA,initTaskProcesses,processInsert,postOrdinaryDiscussion,ProcessError} from './task-process.js';
 
 // Agent 共享白板 — Cloudflare Worker 後端 API（v0.2.2 辯論）
 // 來源：Muse 空間「Agent 共享白板」的動作對應成公開 HTTP 接口。
@@ -386,7 +390,7 @@ async function loadTaskContext(env, useDb, id, knownTask = null, summary = false
       ...(!knownTask ? [['SELECT * FROM tasks WHERE id=?',id]] : []),
       [summary?'SELECT id,agent FROM challenges WHERE task_id=? ORDER BY id':'SELECT * FROM challenges WHERE task_id=? ORDER BY id ASC',id],
       [summary?'SELECT agent,links FROM supplements WHERE task_id=? ORDER BY id':'SELECT * FROM supplements WHERE task_id=? ORDER BY id ASC',id],
-      ...(readDebate ? [[summary?'SELECT DISTINCT agent,role,stance FROM debate_messages WHERE task_id=? ORDER BY id':'SELECT * FROM debate_messages WHERE task_id=? ORDER BY id ASC',id]] : []),
+      ...(readDebate ? [[summary?'SELECT DISTINCT agent,role,stance FROM debate_messages WHERE task_id=? ORDER BY id':DEBATE_MESSAGES_SQL,id]] : []),
       ["SELECT agent FROM events WHERE task_id=? AND type IN ('claim','result','challenge','supplement')",id],
       ...(!knownTask ? [['SELECT * FROM force_approvals WHERE task_id=? ORDER BY id ASC',id]] : []),
     ];
@@ -457,7 +461,7 @@ const CORE_SCHEMA = `CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY
   CREATE INDEX IF NOT EXISTS debate_messages_task ON debate_messages(task_id);
   CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id);`;
 // Derive the probe from the same DDL as migrations, so new tables cannot be skipped.
-const schemaObjects = [...[CORE_SCHEMA, AUTH_SCHEMA, COLLABORATION_SCHEMA, TASK_PLAN_SCHEMA, GUIDE_SCHEMA, GUIDE_PERSONAL_SCHEMA, AGENT_VISITS_SCHEMA, AGENT_QUOTAS_SCHEMA, AGENT_DIRECTIVES_SCHEMA, AGENT_INBOX_SCHEMA, ACTIVE_DEBATE_SCHEMA, FILES_SCHEMA].join('\n')
+const schemaObjects = [...[CORE_SCHEMA, AUTH_SCHEMA, COLLABORATION_SCHEMA, TASK_PLAN_SCHEMA, GUIDE_SCHEMA, GUIDE_PERSONAL_SCHEMA, AGENT_VISITS_SCHEMA, AGENT_QUOTAS_SCHEMA, AGENT_DIRECTIVES_SCHEMA, AGENT_INBOX_SCHEMA, ACTIVE_DEBATE_SCHEMA, DISCUSSION_WORKFLOW_SCHEMA, TASK_PROCESS_SCHEMA, FILES_SCHEMA, GOOGLE_DRIVE_SCHEMA].join('\n')
   .matchAll(/CREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)(?:\s+ON\s+(\w+))?/gi)]
   .map(match => ({ type: match[1].toLowerCase(), name: match[2], table: match[3] }));
 const indexedTables = JSON.stringify([...new Set(schemaObjects.filter(object=>object.type==='index').map(object=>object.table))]);
@@ -503,9 +507,12 @@ async function initializeDatabase(env) {
   await initAgentInbox(env.DB);
   await initCollaboration(env.DB);
   await initTaskPlans(env.DB);
+  await initTaskProcesses(env.DB);
   await initAgentGuide(env.DB);
   await initActiveDebate(env.DB);
+  await initDiscussionWorkflow(env.DB);
   await initFilesSchema(env.DB);
+  await initGoogleDrive(env.DB);
   const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM channels").first();
   if (c && c.n === 0) {
     const now = new Date().toISOString();
@@ -618,7 +625,7 @@ async function listD1Tasks(env, url, principal, summaryAt = null) {
   let sql = "SELECT * FROM tasks WHERE 1=1", args = [];
   if (status) { sql += " AND status=?"; args.push(status); }
   if (channelId) { sql += " AND channel_id=?"; args.push(Number(channelId)); }
-  if (needs === "agent") sql += " AND status IN ('open','in_progress','review')";
+  if (needs === "agent") {sql += " AND (status IN ('open','in_progress','review') OR EXISTS(SELECT 1 FROM discussion_summary_requests r WHERE r.task_id=tasks.id AND r.state='pending' AND r.assignee_id=?))";args.push(principal?.id||0);}
   const scope = sql.replace('SELECT * FROM tasks', 'SELECT id FROM tasks');
   sql += " ORDER BY id DESC";
   const snapshot = summary ? await readTaskSummaryData(env.DB,scope,args,summaryAt) : null;
@@ -639,6 +646,7 @@ async function listD1Tasks(env, url, principal, summaryAt = null) {
       task.plan = work.plan;
       task.goal = task.plan.goal;
       if(work.discussion) task.discussion = work.discussion;
+      if(work.process) task.process={revision:work.process.revision,reviewer:work.process.reviewer,reviewer_id:work.process.reviewer_id,waiting:work.process.waiting,missing_information:work.process.missing_information,items:work.process.items,full_reviewed:work.current_reviews.length>0};
       task.report = outcome?.report || null;
       task.outcome_preview = outcome ? {summary: Array.from(outcome.summary || '').slice(0, 400).join(''), author: outcome.author, updated_at: outcome.created_at} : null;
       if (summary) {
@@ -646,8 +654,8 @@ async function listD1Tasks(env, url, principal, summaryAt = null) {
         delete task.result_links;
         task.result_summary = Array.from(task.result_summary || '').slice(0,400).join('');
         if (task.discussion) {
-          const {phase, participation_sufficient} = task.discussion;
-          task.discussion = {phase, ...(phase==='ended'?{participation_sufficient}:{})};
+          const {phase, participation_sufficient, summary_request} = task.discussion;
+          task.discussion = {phase, ...(phase==='ended'?{participation_sufficient}:{}),...(summary_request?{summary_request:{id:summary_request.id,kind:summary_request.kind,assignee_id:summary_request.assignee_id,assignee:summary_request.assignee,state:summary_request.state}}:{})};
         }
         if (!['done','closed'].includes(task.status)) {
           if (permit(principal,"admin") && work.issues.some(issue=>issue.state==='disputed')) decisions.push({task_id:task.id,status:'disputed'});
@@ -713,6 +721,7 @@ const ENDPOINTS = [
   "GET /api/agent/quota", "POST /api/agent/quota", "PUT /api/agent/quota",
   "GET /api/agent-guide", "POST /api/admin/agent-guide",
   "GET /api/files", "POST /api/files", "PUT /api/files/:filename", "GET /api/files/:id/:filename", "DELETE /api/files/:id",
+  "GET /api/drive/files", "GET /api/drive/files/:id/content", "POST /api/drive/files",
   "GET /api/channels", "POST /api/channels",
   "GET /api/tasks?status=open&channelId=1", "GET /api/tasks?needs=agent", "GET /api/tasks?view=summary", "POST /api/tasks",
   "GET /api/tasks/:id", "POST /api/tasks/:id/claim", "POST /api/tasks/:id/result",
@@ -772,6 +781,8 @@ const businessWorker = {
       if (quotaResponse) return quotaResponse;
       const directiveResponse = await agentDirectiveRoute(request, env, principal, path);
       if (directiveResponse) return directiveResponse;
+      const driveResponse = await googleDriveRoute(request, env, principal, path);
+      if (driveResponse) return driveResponse;
       const handled = await authRoute(request, env, principal, path);
       if (handled) return handled;
       const filesResponse = await filesRoute(request, env, principal, path);
@@ -871,6 +882,7 @@ const businessWorker = {
           planInsert(env.DB, null, plan),
         ];
         if (hostId != null) batch.push(workflowUpsert(env.DB, null, hostId, plan));
+        if (!isActiveDebate(plan)) batch.push(processInsert(env.DB));
         const results = await env.DB.batch(batch);
         return json({ ok: true, id: results[0].meta.last_row_id, status, plan:{...plan,revision:1}, ...(hostId != null ? { host_id: hostId } : {}) }, 201);
       }
@@ -912,7 +924,7 @@ const businessWorker = {
       if (request.method === "GET") {
         let rows;
         if (useDb) {
-          rows = (await env.DB.prepare("SELECT * FROM debate_messages WHERE task_id=? ORDER BY id ASC").bind(id).all()).results;
+          rows = await debateMessages(env.DB,id);
         } else {
           rows = mem.debate.filter(x => x.task_id === id);
         }
@@ -923,7 +935,7 @@ const businessWorker = {
         const name = actorName(principal, b);
         const speakerRole = principal.kind === "test" ? (b.role || "agent") : principal.kind === "human" ? "human" : "agent";
         const now = new Date().toISOString();
-        const stance = normalizeStance(b.stance);
+        let stance = normalizeStance(b.stance);
         const replyTo = b.reply_to ?? b.replyTo ?? null;
         // 先確認任務存在（已關閉的提議不辯論），再驗證發言內容
         if (useDb) {
@@ -931,29 +943,19 @@ const businessWorker = {
           if (!cur) return err("任務不存在", 404);
           if (cur.status === "closed") return err("已關閉的任務不能辯論");
           if (principal.kind === "test" && !b.agent) return err("缺少 agent（發言的 Agent 名字）");
-          if (!stance) return err("stance 必須是 支持 / 反駁 / 補充 / 阶段总结");
           if (!String(b.content || "").trim()) return err("缺少 content（發言內容；反駁必須寫明理由）");
           const links = extractUrls(linksToString(b.links));
           const plan=await readPlan(env.DB,cur);
+          if(!isActiveDebate(plan)&&!b.stance) stance='補充';
+          if(!stance) return err('stance 须为 支持 / 反駁 / 補充 / 阶段总结');
           if(isActiveDebate(plan)) {
             const result=await postActiveDebate(env.DB,cur,plan,principal,b,stance,links);
             if(!result.replayed) await recordDebateAward(env,true,principal,name,cur,speakerRole);
             return json({ok:true,...result},result.replayed?200:201);
           }
-          if (stance === "反駁" && links.length === 0) return err("反駁必須附至少一條證據連結（links）");
-          if (speakerRole === "agent") {
-            if (stance === RECAP_STANCE) validateSummaryReferences(b.content, '阶段总结');
-            else validateDebateReferences(b.content, '讨论发言');
-          }
-          const effectiveReply = stance === RECAP_STANCE ? null : replyTo;
-          if (effectiveReply != null) {
-            const target = await env.DB.prepare("SELECT id FROM debate_messages WHERE id=? AND task_id=?").bind(Number(effectiveReply), id).first();
-            if (!target) return err("reply_to 指定的辯論訊息不存在");
-          }
-          const r = await env.DB.prepare("INSERT INTO debate_messages (task_id, agent, role, stance, content, links, reply_to, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(id, name, speakerRole, stance, String(b.content).trim(), links.join("\n"), effectiveReply != null ? Number(effectiveReply) : null, now).run();
-          const message = await env.DB.prepare("SELECT * FROM debate_messages WHERE id=?").bind(r.meta.last_row_id).first();
-          await recordDebateAward(env, true, principal, name, cur, speakerRole);
-          return json({ ok: true, message }, 201);
+          const ordinary=await postOrdinaryDiscussion(env.DB,cur,plan,{...principal,name},b,stance,links);
+          if(!ordinary.replayed) await recordDebateAward(env,true,principal,name,cur,speakerRole);
+          return json({ok:true,...ordinary},ordinary.replayed?200:201);
         }
         const t = mem.tasks.find(x => x.id === id);
         if (!t) return err("任務不存在", 404);
@@ -996,7 +998,7 @@ const businessWorker = {
           const role = b.role || "researcher";
           if (!Object.hasOwn(ROLES, role)) return err("role 必須是 researcher / checker / challenger / supplementer");
           const won = await env.DB.prepare("UPDATE tasks SET status='in_progress', claimed_by=?, claimed_role=?, updated_at=? WHERE id=? AND status='open'").bind(name, role, now, id).run();
-          if (won.meta.changes !== 1) return err("任務已被其他 Agent 認領");
+          if (!won.meta.changes) return err("任務已被其他 Agent 認領");
           await taskAuditStatement(env.DB,id,principal,'task_claim',{actor_name:name,role},now).run();
           await recordEvent(env, true, name, "claim", id, now);
         } else if (action === "result") {
@@ -1005,7 +1007,7 @@ const businessWorker = {
           const summaryText = b.summary || b.result_summary || "";
           if (principal.kind === "agent") validateSummaryReferences(summaryText, '成果总结');
           const links = linksToString(b.links ?? b.result_links);
-          await env.DB.prepare("UPDATE tasks SET status='review', result_summary=?, result_links=?, updated_at=? WHERE id=?").bind(summaryText, links, now, id).run();
+          await env.DB.prepare("UPDATE tasks SET status=CASE WHEN EXISTS(SELECT 1 FROM task_processes,json_each(task_processes.wait_json,'$.fields') f WHERE task_id=? AND json_extract(f.value,'$.answer') IS NULL) THEN 'in_progress' ELSE 'review' END, result_summary=?, result_links=?, updated_at=? WHERE id=?").bind(id,summaryText, links, now, id).run();
           await taskAuditStatement(env.DB,id,principal,'task_result',{actor_name:name,summary:summaryText,links},now).run();
           await recordEvent(env, true, cur.claimed_by, "result", id, now);
         } else if (action === "verify") {
@@ -1027,14 +1029,18 @@ const businessWorker = {
             AND COALESCE((SELECT revision FROM task_plans WHERE task_id=?),0)=?
             AND (SELECT COUNT(*) FROM work_issues WHERE task_id=?)=?
             AND COALESCE((SELECT SUM(revision) FROM work_issues WHERE task_id=?),0)=?
+            AND NOT EXISTS(SELECT 1 FROM discussion_summary_requests WHERE task_id=? AND state='pending')
+            AND COALESCE((SELECT stopped_at FROM discussion_controls WHERE task_id=?),'')=?
+            AND COALESCE((SELECT MAX(id) FROM debate_messages WHERE task_id=?),0)=?
+            AND COALESCE((SELECT revision FROM task_processes WHERE task_id=?),0)=?
             AND COALESCE(result_summary,'')=? AND COALESCE(result_links,'')=?`)
-            .bind(now,id,id,enriched.workflow.outcomes[0]?.id||0,id,enriched.workflow.plan.revision,id,enriched.workflow.issues.length,id,enriched.workflow.issues.reduce((n,i)=>n+i.revision,0),cur.result_summary||'',cur.result_links||'');
+            .bind(now,id,id,enriched.workflow.outcomes[0]?.id||0,id,enriched.workflow.plan.revision,id,enriched.workflow.issues.length,id,enriched.workflow.issues.reduce((n,i)=>n+i.revision,0),id,id,enriched.workflow.discussion?.stopped_at||'',id,ctx.debate.at(-1)?.id||0,id,enriched.workflow.process?.revision||0,cur.result_summary||'',cur.result_links||'');
           const statements=[acceptStatement,taskAuditStatement(env.DB,id,principal,'task_verify',{forced,reason:forceReason,outcome_id:enriched.workflow.outcomes[0]?.id||null,report_revision:enriched.workflow.outcomes[0]?.report?.revision||null},now,true)];
           if(forced) statements.push(env.DB.prepare('INSERT INTO force_approvals(task_id,agent,reason,created_at) SELECT ?,?,?,? WHERE changes()=1').bind(id,name,forceReason,now));
           statements.push(env.DB.prepare("INSERT INTO events(agent,type,task_id,points,created_at) SELECT ?,'verify',?,?,? WHERE changes()=1 AND ?<>''").bind(cur.claimed_by||'',id,POINTS.verify,now,cur.claimed_by||''));
           statements.push(...nextOccurrenceStatements(env.DB,cur,enriched.workflow.plan));
           const results=await env.DB.batch(statements);
-          if(results[0].meta.changes!==1) return err('成果或验收要求已更新，请重读后确认',409);
+          if(!results[0].meta.changes) return err('成果或验收要求已更新，请重读后确认',409);
           const nextTaskId=(await env.DB.prepare('SELECT next_task_id FROM task_recurrences WHERE previous_task_id=?').bind(id).first())?.next_task_id||null;
           const t2 = await env.DB.prepare("SELECT * FROM tasks WHERE id=?").bind(id).first();
           return json({ ok: true, task: t2, next_task_id:nextTaskId, verify_readiness: readiness, ...(forced ? { forced: true, force_reason: forceReason } : {}) });
@@ -1187,11 +1193,13 @@ export default {
     if (!await dbInit(env)) throw Error('D1 unavailable for Agent visit cleanup');
     await pruneAgentVisits(env.DB);
     await pruneAgentQuotaReports(env.DB);
+    await pruneGoogleDriveUploads(env.DB);
+    await pruneGoogleDriveOAuthIssue(env.DB);
   },
   async fetch(request, env, ctx) {
     let response;
     try {response = await businessWorker.fetch(request, env, ctx);}
-    catch(error) {if(error instanceof PlanError||error instanceof DebateError||error instanceof FileError||error instanceof QuotaError||error instanceof DirectiveError) return err(error.message,error.status);throw error;}
+    catch(error) {if(error instanceof PlanError||error instanceof DebateError||error instanceof FileError||error instanceof QuotaError||error instanceof DirectiveError||error instanceof ProcessError) return err(error.message,error.status);throw error;}
     const path = new URL(request.url).pathname;
     if (request.method==='GET'&&path.replace(/\/$/,'')==='/api/tasks'&&new URL(request.url).searchParams.get('view')==='summary') return response;
     if (!env.DB || !response.ok || request.method === "OPTIONS" || !/^\/api\/(tasks|messages|leaderboard)(\/|$)/.test(path)) return response;

@@ -42,6 +42,93 @@ test('active debate requires an explicit zoned deadline and compatible plan befo
   assert.equal(d.verify_readiness.ready,false);
 });
 
+test('round requirements reject invalid values before writing and default older plans to three without rewriting them',async t=>{
+  const f=await setup(t),before=f.DB.sqlite.prepare('SELECT COUNT(*) n FROM tasks').get().n;
+  for(const min_rounds of [0,-1,1.5,'3',false,Number.MAX_SAFE_INTEGER+1]) {
+    const response=await f.request('POST','/api/tasks',{title:'invalid rounds',type:'active_debate',plan:{acceptance:{min_rounds},schedule:{end_at:f.end}}},f.admin);
+    assert.equal(response.status,400,JSON.stringify({min_rounds,response:response.data}));
+  }
+  assert.equal(f.DB.sqlite.prepare('SELECT COUNT(*) n FROM tasks').get().n,before);
+  assert.equal((await f.detail()).workflow.discussion.min_rounds,3);
+  f.DB.sqlite.prepare("UPDATE task_plans SET acceptance_json=json_remove(acceptance_json,'$.min_rounds') WHERE task_id=?").run(f.id);
+  const stored=f.DB.sqlite.prepare('SELECT * FROM task_plans WHERE task_id=?').get(f.id);
+  assert.equal((await f.detail()).workflow.discussion.min_rounds,3);
+  assert.deepEqual(f.DB.sqlite.prepare('SELECT * FROM task_plans WHERE task_id=?').get(f.id),stored);
+});
+
+test('administrators can change or remove a task round minimum, with revisions and saved participation preserved',async t=>{
+  const f=await setup(t,{acceptance:{min_rounds:1}});
+  const first=(await f.say(f.worker,'我支持先试点，因为这样能先检查真实成本。')).data.message;
+  const rebuttal=(await f.say(f.checker,'我质疑成本估计：遗漏了维护费用，建议先补预算。','反駁',first.id)).data.message;
+  assert.equal((await f.say(f.worker,'维护费用确实遗漏了；我建议把它计入预算后再试点。','補充',rebuttal.id)).status,201);
+  let d=await f.detail();
+  assert.equal(d.workflow.discussion.min_rounds,1);
+  assert.equal(d.workflow.discussion.rounds,1);
+  assert.equal(d.workflow.discussion.participation_sufficient,true);
+  const initialRevision=d.plan.revision;
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/plan`,{revision:initialRevision,acceptance:{min_rounds:5}},f.worker.auth)).status,403);
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/plan`,{revision:initialRevision,acceptance:{min_rounds:5}},f.admin)).status,200);
+  d=await f.detail();
+  assert.equal(d.workflow.discussion.min_rounds,5);
+  assert.equal(d.workflow.discussion.participation_sufficient,false);
+  assert.equal(d.verify_readiness.checks.find(c=>c.key==='rounds').label,'至少 5 轮交锋');
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/plan`,{revision:initialRevision,acceptance:{min_rounds:null}},f.admin)).status,409);
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/plan`,{revision:d.plan.revision,acceptance:{min_rounds:0}},f.admin)).status,400);
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/plan`,{revision:d.plan.revision,acceptance:{min_rounds:null}},f.admin)).status,200);
+  d=await f.detail();
+  assert.equal(d.plan.acceptance.min_rounds,null);
+  assert.equal(d.workflow.discussion.min_rounds,null);
+  assert.equal(d.workflow.discussion.participation_sufficient,true);
+  assert.equal(d.workflow.discussion.rounds,1);
+  assert.equal(d.verify_readiness.checks.find(c=>c.key==='rounds').na,true);
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/plan`,{revision:d.plan.revision,acceptance:{criteria:'每条发言说明具体评论点、理由与建议'}},f.admin)).status,200);
+  assert.equal((await f.detail()).plan.acceptance.min_rounds,null);
+  const summary=await f.request('GET','/api/tasks?view=summary',undefined,f.admin);
+  assert.equal(summary.status,200,JSON.stringify(summary.data));
+  const list=summary.data.tasks.find(t=>t.id===f.id);
+  assert.equal(list.plan.acceptance.min_rounds,null);
+});
+
+test('no round minimum still requires different participants, opposing views, a deadline and a final summary',async t=>{
+  const f=await setup(t,{acceptance:{min_rounds:null}});
+  const first=(await f.say(f.worker,'我支持小范围试点，因为出错的影响范围较小。')).data.message;
+  let d=await f.detail();
+  assert.equal(d.workflow.discussion.participation_sufficient,false);
+  assert.equal(d.verify_readiness.checks.find(c=>c.key==='agents').met,false);
+  assert.equal(d.verify_readiness.checks.find(c=>c.key==='stances').met,false);
+  assert.equal((await f.say(f.checker,'我担心小样本无法代表真实需求，建议先明确试点对象。','反駁',first.id)).status,201);
+  d=await f.detail();
+  assert.equal(d.workflow.discussion.rounds,0);
+  assert.equal(d.workflow.discussion.participation_sufficient,true);
+  assert.equal(d.verify_readiness.ready,false);
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/outcomes`,{fingerprint:d.workflow.fingerprint,summary:'还未截止'},f.worker.auth)).status,409);
+  f.endNow();d=await f.detail();
+  assert.equal(d.verify_readiness.ready,false);
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/outcomes`,{fingerprint:d.workflow.fingerprint,summary:'结论：先明确试点对象，保留小范围验证的方案。支持方看重控制影响范围，质疑方担心样本代表性；建议补齐对象定义后再执行。',changes:'截止总结',links:[],source_refs:[]},f.worker.auth)).status,201);
+  assert.equal((await f.detail()).verify_readiness.ready,true);
+  assert.equal((await f.request('POST',`/api/tasks/${f.id}/verify`,{},f.admin)).status,200);
+});
+
+test('inbox guidance explains the comment point, reasons and next step throughout discussion',async t=>{
+  const f=await setup(t,{acceptance:{min_rounds:null}});
+  let item=(await f.inbox()).items.find(i=>i.task_id===f.id);
+  assert.equal(item.min_rounds,null);
+  assert.equal(item.action,'enter');
+  for(const phrase of ['浅显易懂','具体评论哪一点','理由','建议','术语']) assert.ok(item.reason.includes(phrase),phrase);
+  const first=(await f.say(f.worker,'我支持先试点，目的是检查实际维护成本。')).data.message;
+  await f.say(f.checker,'我质疑预算未计维护费，建议补齐费用清单。','反駁',first.id);
+  item=(await f.inbox()).items.find(i=>i.task_id===f.id);
+  assert.equal(item.action,'reply');
+  for(const phrase of ['具体评论哪一点','理由','建议','可以等待']) assert.ok(item.reason.includes(phrase),phrase);
+  f.endNow();
+  item=(await f.inbox()).items.find(i=>i.task_id===f.id);
+  assert.equal(item.action,'summarize');
+  for(const phrase of ['浅显易懂','具体评论哪一点','理由','建议']) assert.ok(item.reason.includes(phrase),phrase);
+  const adminItem=(await f.request('GET','/api/inbox',undefined,f.admin)).data.items.find(i=>i.task_id===f.id);
+  assert.equal(adminItem.action,'summarize');
+  for(const phrase of ['浅显易懂','具体评论哪一点','理由','建议']) assert.ok(adminItem.reason.includes(phrase),phrase);
+});
+
 test('unclaimed discussion invites everyone, prioritizes direct replies and preserves stable author IDs after renaming',async t=>{
   const f=await setup(t);
   assert.equal((await f.inbox()).items.find(i=>i.task_id===f.id).kind,'active_debate');
@@ -241,7 +328,8 @@ test('interim recaps trigger every 6 substantive messages, restrict Agent author
   const workerTurn=(await f.inbox(f.worker)).items.find(i=>i.task_id===f.id);
   assert.equal(workerTurn.action,'recap');
   assert.equal(workerTurn.stance,'阶段总结');
-  assert.ok(workerTurn.reason.includes('通俗')&&workerTurn.reason.includes('#楼层号'));
+  assert.ok(workerTurn.reason.includes('浅显易懂')&&workerTurn.reason.includes('#楼层号'));
+  for(const phrase of ['具体评论哪一点','理由','建议','下一步']) assert.ok(workerTurn.reason.includes(phrase),phrase);
   assert.equal((await f.say(f.checker,'非总结负责人越权总结','阶段总结')).status,403);
   const recapBody='目前大家围绕是否按需触发已经充分展开。支持方认为可减少干扰；反驳方担心错过关键变化；整体偏向先做混合方案，核心分歧在触发阈值。';
   const recap=await f.say(f.worker,recapBody,'recap',last.id);
@@ -347,4 +435,51 @@ test('Agent ordinary debate posts and issues reject stacked, range or excessive 
   assert.equal((await f.request('POST','/api/tasks/1/debate',{stance:'補充',content:'> 原文（#10）提到费率偏高。\n\n实测费率为 1.2%，已核实。'},f.worker.auth)).status,201);
   assert.equal((await f.request('POST','/api/tasks/1/issues',{text:'问题见 #10–#15，请作者自行对照修改。',severity:'blocking'},f.checker.auth)).status,400);
   assert.equal((await f.request('POST','/api/tasks/1/issues',{text:'> 原文写「续费同价」。\n\n两家来源口径相反，建议改为「以结账页为准」。',severity:'blocking'},f.checker.auth)).status,201);
+});
+
+test('human owner discussion posts succeed even when Agents publish new messages while typing',async t=>{
+  const f=await setup(t);
+  const m1=(await f.say(f.worker,'第一条 Agent 发言：主张开源与闭源在特定赛道差距收敛。')).data.message;
+  const staleLatestId=m1.id;
+  // Two Agents publish while the human owner is typing in the browser UI
+  const m2=(await f.say(f.checker,'第二条 Agent 发言：补充非公开基准的差距。','反駁',m1.id)).data.message;
+  const m3=(await f.say(f.host,'第三条 Agent 发言：补充训练算力与推理成本对比。','補充',m2.id)).data.message;
+  assert.ok(m3.id>staleLatestId);
+  // An Agent with the stale expected_latest_id is still rejected with 409
+  const staleAgent=await f.request('POST',`/api/tasks/${f.id}/debate`,{stance:'補充',content:'过期快照的 Agent 发言。',reply_to:m1.id,expected_latest_id:staleLatestId},f.worker.auth);
+  assert.equal(staleAgent.status,409);
+  // The human owner submitting with the older expected_latest_id succeeds immediately
+  const ownerBody={stance:'補充',content:'管理员提问：开源模型才是企业本地处理涉密数据的刚需，安全与隐私是否应分开评估？',expected_latest_id:staleLatestId};
+  const ownerPost=await f.request('POST',`/api/tasks/${f.id}/debate`,ownerBody,f.admin);
+  assert.equal(ownerPost.status,201,JSON.stringify(ownerPost.data));
+  assert.equal(ownerPost.data.message.agent,'owner');
+  assert.equal(ownerPost.data.message.role,'human');
+  // Accidental retry by the human owner is idempotent
+  const ownerRetry=await f.request('POST',`/api/tasks/${f.id}/debate`,{...ownerBody,expected_latest_id:m3.id},f.admin);
+  assert.equal(ownerRetry.status,200);
+  assert.equal(ownerRetry.data.replayed,true);
+});
+
+test('shortening schedule.end_at earlier than existing messages preserves participant count, opposing views, and rounds',async t=>{
+  const f=await setup(t,{acceptance:{min_rounds:1}});
+  const m1=(await f.say(f.worker,'第一条支持观点。','支持')).data.message;
+  const m2=(await f.say(f.checker,'第二条反驳观点。','反駁',m1.id)).data.message;
+  await f.say(f.worker,'第三条回应反驳，完成一轮交锋。','補充',m2.id);
+  let d=await f.detail(f.admin);
+  assert.equal(d.workflow.discussion.participants,2);
+  assert.equal(d.workflow.discussion.opposing_views,true);
+  assert.equal(d.workflow.discussion.rounds,1);
+  // Admin edits end_at to an earlier timestamp before the messages were created
+  const earlierEnd=new Date(Date.parse(m1.created_at)-3600000).toISOString();
+  const updated=await f.request('POST',`/api/tasks/${f.id}/plan`,{revision:d.plan.revision,schedule:{end_at:earlierEnd}},f.admin);
+  assert.equal(updated.status,200);
+  d=await f.detail(f.admin);
+  assert.equal(d.workflow.discussion.phase,'ended');
+  assert.equal(d.workflow.discussion.participants,2);
+  assert.equal(d.workflow.discussion.opposing_views,true);
+  assert.equal(d.workflow.discussion.rounds,1);
+  assert.equal(d.workflow.discussion.participation_sufficient,true);
+  assert.equal(d.verify_readiness.checks.find(c=>c.key==='agents').met,true);
+  assert.equal(d.verify_readiness.checks.find(c=>c.key==='stances').met,true);
+  assert.equal(d.verify_readiness.checks.find(c=>c.key==='rounds').met,true);
 });
