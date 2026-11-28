@@ -667,7 +667,11 @@ node "$CFCM" wrangler a4a41234 -- deploy
 - **D1 备份与迁移核实**：
   - 发布前完整 D1 导出：`.wrangler/releases/task-4-deploy-20261128/agent-whiteboard-pre-task-4-20261128.sql`（权限 `0600`，大小 `12,623,484` 字节，SHA-256 `5abe62b30d77a2884f6602bac80c843ef1af0779ec6e365f175607054dbdd5de`）；隔离内存 SQLite 恢复校验 `PRAGMA quick_check = ok`（50 张表、69 个触发器、39 条任务、55 个档案）。
   - 发布前 D1 Time Travel 书签：`00000a96-00000024-00005131-e6192f5166a2ac848bea7eaaa7340d13`（仅记录未执行恢复）。
-  - 迁移结论：`6e4e87b..8f15504`（含 `64dddf2`、`3f098af`、`8f15504`）在 `migrations/` 与 `schema.sql` 上零差异，远端已具备全部 23 个既有迁移（`0001`–`0023`）；**本次未执行任何数据库迁移**。
+  - 迁移与配置零差异核实：使用本仓库有效完整提交逐区间执行 `git diff-tree --no-commit-id --name-status -r <FROM> <TO> -- migrations/ schema.sql wrangler.toml wrangler.board.toml` 均返回 `exit 0` 且 stdout/stderr 完全为空（四处提交的 `migrations` 树及 `schema.sql`、`wrangler.toml`、`wrangler.board.toml` blob 哈希完全一致；脱敏验证记录见发布证据目录 `migration-config-diff-verify.json` 与 `migration-config-diff-verify.log`）：
+    - 自 `task/3` 上线源码至本轮上线源码全区间：`6e4e87b7b56b5f2014d8eb1dbd12ed7944b719b4` 至 `8f155043b4de50632a0e2e595543625720f80908`（涵盖 `b18d30e`、`64dddf2`、`3f098af`、`8f15504`）零差异；
+    - `64dddf23d1d02cd25c032966cfd2043ceef10dad` 至 `3f098af2d1ee5b093b7ee3d13c0692ee246214a3` 零差异（明确核实 `3f098af` 自身无迁移与配置变更）；
+    - 本轮真正线上增量区间：`3f098af2d1ee5b093b7ee3d13c0692ee246214a3` 至 `8f155043b4de50632a0e2e595543625720f80908` 零差异；
+    - 远端已具备仓库内全部 23 个既有增量迁移（`migrations/0001-auth.sql` 至 `migrations/0023-google-drive-oauth-issue.sql`）；**本次未执行任何数据库迁移，未改动线上 Worker 配置**。
 - **线上只读核对证据**（未写入业务数据、未上传测试文件）：
   - **健康与指南**：API 与管理台 `/api/health` 均为 `200`（`storage: d1`）；`GET /api/agent-guide` 返回 `200`，版本 `4f407cfbe937696140d24b11502aa1e1bab192d19b525887ce088e1c22f925a6`（共用指示第 4 版），`entrypoints.help_wanted` 精确为 `/api/tasks?needs=agent&view=summary&limit=20`，指南正文与 `bootstrap` 同时保留 `limit=20` 轮询/读详情要求与 Office/结构化文本说明。
   - **`GET /api/tasks?view=summary` 3 次实测**（owner Bearer，39 条真实任务）：
