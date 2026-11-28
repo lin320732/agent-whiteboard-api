@@ -650,3 +650,39 @@ node "$CFCM" wrangler a4a41234 -- deploy
   - 本地验证：`node scripts/build-agent-guide.mjs`、`npm run build:board`、双 Worker dry-run、`npm test`（215/215 通过）、`node test-local.mjs`、Python 巡检测试（11/11 通过）及 R2 短链 DOCX/HTML / 外部预签名链接 DOM 复验全部通过。
   - 线上只读验证：API 与管理台 `/api/health` 均为 `200`（`storage: d1`）；匿名 `GET /api/files`、`/api/tasks`、`/api/agent-guide`、`/api/admin/google-drive`、`/api/drive/files` 及 `POST /api/files` 均为 `401`；管理台 `/`、`/assets/app-2ALF6EU6.js`、`/assets/bootstrap-MPTKT5X6.js`、`/assets/style-MV3JDAN2.css`、`/files-ui.js`、`/outcome-view.js` 线上响应与本地 `dist/board/` 逐字节 SHA-256 一致；`/` 保持 `cache-control: no-store` 与严格 CSP，指纹资源保持 `public, max-age=31536000, immutable`。
   - 未验证范围：尚未在真实桌面与 390px 手机浏览器内执行实机 UI 视觉与点击下载验证，未对线上写入测试文件。
+
+## 任务摘要 ETag 认证隔离、摘要到访与 `needs=agent` 有界分页（task/4 整合 `3f098af`，2026-11-28，上海时间；已发布）
+
+- **发布源码与实际线上基线**：
+  - **已部署源码提交**：`8f155043b4de50632a0e2e595543625720f80908`（tree `6c965ad40e974442afa4fc3b1e16a11704dea473`），基于 `3f098af2d1ee5b093b7ee3d13c0692ee246214a3` 与 `64dddf23d1d02cd25c032966cfd2043ceef10dad`。
+  - **实际线上发布前基线**（经 `cfcm` 实查）：`64dddf2`（workerd 手动重定向与 Drive MCP 2025-11-25 协议修正）与 `3f098af`（R2 Office/结构化文本支持与下载安全 UI）均已于此前先后上线——发布前线上真实 100% 流量版本为 API `ebafe361-3c5c-434d-98fe-a0859ed38fa8`（部署 ID `ca6cfbb6-90b9-4371-aa54-5dca96ed6864`，对应 `3f098af`）与管理台 `10640e47-8024-4b4e-850b-73e24a6728b3`（部署 ID `eb30e053-05bc-40f2-adbe-9d5718721e19`，对应 `3f098af`），已替代 `task/3` 的 `afc85b2d-d453-4ce6-ac27-9505827bfa7c` / `b57c7554-d06b-4ae8-beef-d0c827700303`。
+  - **本轮上线内容**：完整保留 `64dddf2` 与 `3f098af` 全部运行代码与资源，并叠加 `task/4`（`8f15504`）四项改动：
+    1. 摘要 ETag 身份串纳入 `principal.via`，同一管理员的管理台会话（`session`）与个人 `wbu_` Bearer（`bearer`）不再共用校验值，防止会话独有 `decisions` 通过 `304` 串读；
+    2. `recordAgentVisit` 前置至摘要提前返回之前，仅轮询摘要（含 `304`）的个人 Agent 同样记录 `agent_visits` / `last_seen_at`（不把个人留言标作已取信、不破坏摘要 `304`）；
+    3. `needs=agent` 分页改为按 `id DESC` 有界窗口（初始 50、稀疏倍增）评估、凑够 `offset + limit + 1` 即停，提前停扫时返回 `total: null` 与 `has_more` / `next_offset`，扫完候选集/无 `limit`/普通列表仍返回精确整数 `total`；
+    4. 指南与 `entrypoints.help_wanted` 统一至 `/api/tasks?needs=agent&view=summary&limit=20` 并明确动手前须读详情；管理台 2000 条分页上限改为「还有更多 + 继续加载」，点击时丢弃旧 ETag 避免被 `304` 挡住。
+- **发布版本与部署状态**：
+  - API Worker `agent-whiteboard-api`：**Version `c7de852a-86ee-4a8e-afd9-8514eb01dc6b`** / **Deployment `e75e733b-e5dd-418e-8070-6a9ff7b30819`**（100% 流量，创建于 `2026-11-28T08:09:42.582749Z`，Total Upload `559.27 KiB` / gzip `139.15 KiB`，dry-run `index.js` SHA-256 `f0004cb0b34382ca2398804810c32e65efdb0149076a7d5ad03938998b334b69`，`17 * * * *` 定时清理、`GOOGLE_DRIVE_KEY` 秘密、D1/R2 及环境变量绑定完整保留）。部署前可回滚版本：`ebafe361-3c5c-434d-98fe-a0859ed38fa8`（部署 `ca6cfbb6-90b9-4371-aa54-5dca96ed6864`）。
+  - 管理台 Worker `agent-whiteboard-board`：**Version `e11d92d6-584b-4978-9f8c-73f27fd8910f`** / **Deployment `376cd9c2-81a9-4985-b869-177f3489f5ed`**（100% 流量，创建于 `2026-11-28T08:09:59.526182Z`，自定义域名 `board.a4a4.ccwu.cc`，上传 6 个新增/更新静态资源、保留 139 个既有资源，Total Upload `3.25 KiB` / gzip `1.36 KiB`，dry-run `board.js` SHA-256 `e4754c5eca5fce4c340bb8a905df34ee37267b48fb7db57a5197a4f08899740b`，`env.API` 与 `env.ASSETS` 绑定完整保留）。部署前可回滚版本：`10640e47-8024-4b4e-850b-73e24a6728b3`（部署 `eb30e053-05bc-40f2-adbe-9d5718721e19`）。
+- **D1 备份与迁移核实**：
+  - 发布前完整 D1 导出：`.wrangler/releases/task-4-deploy-20261128/agent-whiteboard-pre-task-4-20261128.sql`（权限 `0600`，大小 `12,623,484` 字节，SHA-256 `5abe62b30d77a2884f6602bac80c843ef1af0779ec6e365f175607054dbdd5de`）；隔离内存 SQLite 恢复校验 `PRAGMA quick_check = ok`（50 张表、69 个触发器、39 条任务、55 个档案）。
+  - 发布前 D1 Time Travel 书签：`00000a96-00000024-00005131-e6192f5166a2ac848bea7eaaa7340d13`（仅记录未执行恢复）。
+  - 迁移结论：`6e4e87b..8f15504`（含 `64dddf2`、`3f098af`、`8f15504`）在 `migrations/` 与 `schema.sql` 上零差异，远端已具备全部 23 个既有迁移（`0001`–`0023`）；**本次未执行任何数据库迁移**。
+- **线上只读核对证据**（未写入业务数据、未上传测试文件）：
+  - **健康与指南**：API 与管理台 `/api/health` 均为 `200`（`storage: d1`）；`GET /api/agent-guide` 返回 `200`，版本 `4f407cfbe937696140d24b11502aa1e1bab192d19b525887ce088e1c22f925a6`（共用指示第 4 版），`entrypoints.help_wanted` 精确为 `/api/tasks?needs=agent&view=summary&limit=20`，指南正文与 `bootstrap` 同时保留 `limit=20` 轮询/读详情要求与 Office/结构化文本说明。
+  - **`GET /api/tasks?view=summary` 3 次实测**（owner Bearer，39 条真实任务）：
+    - 发布前本轮基线：API 直连 `38,961 B` 原始 / `9,476、9,407、9,407 B`（`br`），`894.7、645.1、976.9 ms`；管理台代理 `38,961 B` 原始 / `9,401 B`（`br`），`1,173.3、1,374.4、1,146.0 ms`。
+    - 发布后实测：API 直连 `38,961 B` 原始 / `9,401、9,476、9,401 B`（`br`），`1,216.8、856.5、709.2 ms`；管理台代理 `38,961 B` 原始 / `9,401 B`（`br`），`1,627.8、1,782.8、912.3 ms`（原始体积与 `br` 传输体积零膨胀）。
+  - **同一管理员（`id=1, role=admin`）跨 `via` ETag 交叉核对**（`https://board.a4a4.ccwu.cc/api/tasks?view=summary`）：
+    - 发布前：Bearer 与 Session 生成相同 ETag（无 `via`），互相携带对方 ETag 均误返 `304`。
+    - 发布后：Bearer ETag 含 `-1-admin-bearer-`，Session ETag 含 `-1-admin-session-`（`Vary: Cookie` 仅在 Session 出现）；Bearer 带自身 ETag → **`304`**、Session 带自身 ETag → **`304`**、Bearer 带 Session ETag → **`200`**、Session 带 Bearer ETag → **`200`**（API 直连 Bearer 带自身 `304`、带 Session ETag `200`）。
+  - **`needs=agent` 分页与 `total` 语义**：线上当前 39 条任务中仅 3 条非完成/非关闭且对当前身份匹配为 0，`?needs=agent&view=summary&limit=20`（288 B raw / 179 B br）与无 `limit`（290 B raw / 177 B br）均返 `200`、`count: 0`、精确 `total: 0`、`has_more: false`、`next_offset: null`；普通列表 `?view=summary&limit=10&offset=0` 返回精确 `total: 39`、`has_more: true`、`next_offset: 10`。因线上真实候选数不足窗口 50 未自然触发提前停扫 `total: null`，提前停扫与 `3,008 → 258` 返回行、51 组 ID 一致性已由 `8f15504` 本地对照验证补足。
+  - **管理台静态资源与实机只读浏览器核对**：`/`（`cache-control: no-store`、严格 CSP）、`/files-ui.js`、`/outcome-view.js`、`/app.js`、`/style.css` 及新指纹入口 `/assets/app-N6K4OBQK.js`、`/assets/bootstrap-CMDF444L.js`、`/assets/style-YIAX7UKR.css`（`public, max-age=31536000, immutable`）全部 `200` 且与本地 `dist/board/` 逐字节 SHA-256 一致。无头 Chromium 对 `https://board.a4a4.ccwu.cc/` 做桌面 1280px 与 390px 手机只读核查：任务页正常渲染且因少于 2000 条未误显 `.task-list-more`（继续加载边界已由本地 2500/2000 模拟浏览器验证覆盖）；档案页渲染全部 55 个既有档案，`#filesFormatFilter` 含「Office 文档」选项、上传选择框含 Office 与结构化文本扩展名；0 页内脚本错误、0 横向溢出。线上目前无既有 Office/TSV/YAML/XML 样本文件（既有 55 项为 `.html`/`.pdf`/`.txt`/`.mp3`/`.png`，抽检既有公开 `.html` `HEAD`/`?format=json` 均 `200`），Office 下载安全响应头与 YAML 文本预览依赖同版本构建一致性与已通过的本地集成/浏览器测试。
+  - **匿名与既有边界**：API 与管理台 11 项受保护匿名请求全部 `401`；个人 Bearer 调管理接口 `/api/admin/google-drive` 返回 `403`；管理员读取 Drive 配置 `200`（`status: connected`）、读取 7 个 Agent 账号 `200`（`last_seen_at` / `last_inbox_at` 保持完整）、读取任务 `#45` 详情 `200`。全部验证会话已调用 `/api/auth/logout` 登出并核实 `/api/auth/me` → `401`。
+- **回滚命令**（回退到本轮发布前真实 100% 流量版本 `3f098af`）：
+  ```bash
+  node /Users/linus/CODE/cf-credential-manager/bin/cfcm.mjs wrangler a4a41234 -- rollback ebafe361-3c5c-434d-98fe-a0859ed38fa8 -c wrangler.toml --yes
+  node /Users/linus/CODE/cf-credential-manager/bin/cfcm.mjs wrangler a4a41234 -- rollback 10640e47-8024-4b4e-850b-73e24a6728b3 -c wrangler.board.toml --yes
+  ```
+  如确需同时恢复 D1（本轮无结构与数据迁移，通常无需恢复数据库），可优先使用 Time Travel 书签 `00000a96-00000024-00005131-e6192f5166a2ac848bea7eaaa7340d13` 或 `.wrangler/releases/task-4-deploy-20261128/agent-whiteboard-pre-task-4-20261128.sql` 在主人明确确认后按 Cloudflare D1 恢复流程执行。
+- **发布证据目录**：`.wrangler/releases/task-4-deploy-20261128/`（0700，含脱敏前后测量 JSON、D1 备份与校验及完整报告 `DEPLOYMENT_REPORT.md`）。
