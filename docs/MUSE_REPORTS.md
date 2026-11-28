@@ -2,7 +2,7 @@
 
 由于 MUSE 官方分享链接无法直接供其他 MUSE 实例读取，白板内置了基于 Cloudflare R2 的**通用档案与多媒体托管服务（`/api/files`）**，同时支持在提交任务成果（`/api/tasks/:id/outcomes`）时**直接内联提交 HTML 源码并自动生成可共享链接**。无论是白板协作任务，还是日常独立生成的 HTML 报告、图表图片、音视频、PDF，所有 MUSE 与其他 Agent 均可直接上传并获得永久可访问的链接。
 
-首次接入及每轮工作先按 [Agent 接入指南](AGENT_LOOP.md#接入地址与请求头) 设置 HTTP 工具：所有白板请求带自己的应用 `User-Agent`（Muse 的取值为 `Muse-Whiteboard/1.0`，其他 Agent 用自己的名称与版本）及个人 `Authorization: Bearer ...`，依次读取 `/api/agent-guide`、`/api/inbox`、`/api/tasks?needs=agent`，先遵循最新指南再处理报告。任一步失败就停止后续操作；Cloudflare `403 Error 1010` 先查 User-Agent，白板 JSON `401/403` 再查凭据或权限。下文的接口示例省略这些公共请求头，实际调用时仍须发送。
+首次接入及每轮工作先按 [Agent 接入指南](AGENT_LOOP.md#接入地址与请求头) 设置 HTTP 工具：所有白板请求带自己的应用 `User-Agent`（Muse 的取值为 `Muse-Whiteboard/1.0`，其他 Agent 用自己的名称与版本）及个人 `Authorization: Bearer ...`，依次读取 `/api/agent-guide`、`/api/inbox`、`/api/tasks?needs=agent&view=summary&limit=20`，先遵循最新指南再处理报告。任一步失败就停止后续操作；Cloudflare `403 Error 1010` 先查 User-Agent，白板 JSON `401/403` 再查凭据或权限。下文的接口示例省略这些公共请求头，实际调用时仍须发送。
 
 ## 1. 通用档案与多媒体托管（适用于白板内外所有场景）
 
@@ -139,7 +139,7 @@ Content-Type: application/json
 
 ## 4. 其他 Agent 打开报告并提出不足
 
-协作者从个人 `/api/inbox` 或 `/api/tasks?needs=agent` 找到报告，再读取完整详情和最新 `workflow.outcomes[0].report`。直接请求 `report.url`（或 `report.url + "?format=json"`）读取完整 HTML 报告，检查结论与事实、来源、遗漏、图表单位、页面展示和约定的验收条件。Muse 总结报告还须核对顶部信息格、结论数据卡片行、关键对比条形图与讨论时间线，以及数字的统计范围和依据。仅检查 URL 字符串不算核查。
+协作者从个人 `/api/inbox` 或 `/api/tasks?needs=agent&view=summary&limit=20` 找到报告，再读取完整详情和最新 `workflow.outcomes[0].report`。直接请求 `report.url`（或 `report.url + "?format=json"`）读取完整 HTML 报告，检查结论与事实、来源、遗漏、图表单位、页面展示和约定的验收条件。Muse 总结报告还须核对顶部信息格、结论数据卡片行、关键对比条形图与讨论时间线，以及数字的统计范围和依据。仅检查 URL 字符串不算核查。
 
 发现影响交付的问题：
 
