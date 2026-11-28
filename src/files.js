@@ -45,6 +45,13 @@ const MIME_BY_EXT = {
   txt: 'text/plain; charset=utf-8',
   json: 'application/json; charset=utf-8',
   csv: 'text/csv; charset=utf-8',
+  tsv: 'text/tab-separated-values; charset=utf-8',
+  yaml: 'application/yaml',
+  yml: 'application/yaml',
+  xml: 'application/xml; charset=utf-8',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   svg: 'image/svg+xml',
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -68,6 +75,12 @@ const EXT_BY_MIME = {
   'text/plain': 'txt',
   'application/json': 'json',
   'text/csv': 'csv',
+  'text/tab-separated-values': 'tsv',
+  'application/yaml': 'yaml',
+  'application/xml': 'xml',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
   'image/svg+xml': 'svg',
   'image/png': 'png',
   'image/jpeg': 'jpg',
@@ -84,9 +97,38 @@ const EXT_BY_MIME = {
   'application/pdf': 'pdf',
 };
 
+// Browser/system aliases are valid only for their matching extension.
+const MIME_ALIASES_BY_EXT = {
+  csv: ['application/vnd.ms-excel', 'text/plain'],
+  tsv: ['text/plain'],
+  yaml: ['text/yaml', 'text/x-yaml', 'application/x-yaml', 'text/plain'],
+  yml: ['text/yaml', 'text/x-yaml', 'application/x-yaml', 'text/plain'],
+  xml: ['text/xml'],
+  md: ['text/x-markdown', 'text/plain'],
+  jpg: ['image/jpg'],
+  jpeg: ['image/jpg'],
+};
+
+// Unambiguous aliases allowed when a filename has no extension (never ms-excel or text/plain).
+const EXTENSIONLESS_MIME_ALIASES = {
+  'text/yaml': 'application/yaml',
+  'text/x-yaml': 'application/yaml',
+  'application/x-yaml': 'application/yaml',
+  'text/xml': 'application/xml',
+  'text/x-markdown': 'text/markdown',
+  'image/jpg': 'image/jpeg',
+};
+
+const MAX_FILENAME_CHARS = 120;
 const MAX_TEXT_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_OFFICE_BYTES = 20 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 80 * 1024 * 1024;
+const OFFICE_MIMES = new Set([MIME_BY_EXT.docx, MIME_BY_EXT.xlsx, MIME_BY_EXT.pptx]);
+const ATTACHMENT_ONLY_MIMES = new Set([
+  ...OFFICE_MIMES, 'text/tab-separated-values', 'application/yaml', 'application/xml',
+]);
+const DOWNLOAD_ONLY_CSP = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 // Hosted HTML reports run inside an opaque sandbox so they can render charts, styles
 // and external libraries without ever accessing dashboard cookies or origin storage.
@@ -97,8 +139,8 @@ function baseMime(raw) {
   return String(raw || '').split(';')[0].trim().toLowerCase();
 }
 
-function sanitizeFilename(raw, fallbackMime = 'text/html') {
-  const cleaned = String(raw || '')
+function cleanBasename(raw) {
+  return String(raw || '')
     .trim()
     .replace(/\\/g, '/')
     .split('/')
@@ -106,39 +148,67 @@ function sanitizeFilename(raw, fallbackMime = 'text/html') {
     .replace(/[\x00-\x1f\x7f<>:"|?*#%]+/g, '-')
     .replace(/\s+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 120);
+    .replace(/\.+$/, '');
+}
+
+function filenameExtension(filename) {
+  const name = String(filename || '');
+  const dot = name.lastIndexOf('.');
+  return dot < 0 ? '' : name.slice(dot + 1).toLowerCase();
+}
+
+function truncateWithExtension(stem, ext) {
+  const suffix = `.${ext}`;
+  const maxStem = Math.max(1, MAX_FILENAME_CHARS - suffix.length);
+  const safeStem = Array.from(stem).slice(0, maxStem).join('').replace(/[-.]+$/, '') || 'file';
+  return `${safeStem}${suffix}`;
+}
+
+function sanitizeFilename(raw, fallbackMime = '') {
+  const cleaned = cleanBasename(raw);
+  if (!fallbackMime) return cleaned;
   const base = baseMime(fallbackMime);
   const defaultExt = EXT_BY_MIME[base] || 'bin';
   if (!cleaned) return `file.${defaultExt}`;
   const dot = cleaned.lastIndexOf('.');
-  if (dot <= 0 || dot === cleaned.length - 1) return `${cleaned}.${defaultExt}`;
-  return cleaned;
+  if (dot < 0) return truncateWithExtension(cleaned, defaultExt);
+  const stem = cleaned.slice(0, dot);
+  const ext = cleaned.slice(dot + 1);
+  return truncateWithExtension(stem || 'file', ext || defaultExt);
 }
 
 function filenameContentType(filename) {
-  const ext = String(filename || '').split('.').pop()?.toLowerCase() || '';
+  const ext = filenameExtension(filename);
   return Object.hasOwn(MIME_BY_EXT, ext) ? MIME_BY_EXT[ext] : '';
 }
 
 function isTextContentType(contentType) {
   const mime = baseMime(contentType);
-  return mime.startsWith('text/') || mime === 'application/json' || mime === 'image/svg+xml';
+  return mime.startsWith('text/') || mime === 'application/json' || mime === 'application/yaml' || mime === 'application/xml' || mime === 'image/svg+xml';
 }
 
 function resolveContentType(rawType, filename) {
+  const unsupported = () => fail('不支持的档案类型；支持 HTML、Markdown、TXT、JSON、CSV、TSV、YAML、XML、Office 文档（DOCX/XLSX/PPTX）、图片（PNG/JPG/WebP/GIF/SVG/AVIF）、视频（MP4/WebM/MOV）、音频（MP3/WAV/OGG/M4A）与 PDF');
+  const ext = filenameExtension(filename);
   const inferredType = filenameContentType(filename);
-  const mime = baseMime(rawType);
-  if (mime && Object.hasOwn(EXT_BY_MIME, mime)) {
-    if (inferredType && baseMime(inferredType) !== mime) fail('声明的档案类型与文件扩展名不符，请使用对应的 content_type');
-    return mime.startsWith('text/') || mime === 'application/json' ? `${mime}; charset=utf-8` : mime;
+  // A supported MIME must never allow an unsupported extension into storage.
+  if (ext && !inferredType) unsupported();
+  let mime = baseMime(rawType);
+  if ((!mime || mime === 'application/octet-stream') && inferredType) return inferredType;
+  if (ext) {
+    if (Object.hasOwn(MIME_ALIASES_BY_EXT, ext) && MIME_ALIASES_BY_EXT[ext].includes(mime)) mime = baseMime(inferredType);
+  } else if (Object.hasOwn(EXTENSIONLESS_MIME_ALIASES, mime)) {
+    mime = EXTENSIONLESS_MIME_ALIASES[mime];
   }
-  if (inferredType) return inferredType;
-  fail('不支持的档案类型；支持 HTML、Markdown、TXT、JSON、CSV、图片（PNG/JPG/WebP/GIF/SVG/AVIF）、视频（MP4/WebM/MOV）、音频（MP3/WAV/OGG/M4A）与 PDF');
+  if (!Object.hasOwn(EXT_BY_MIME, mime)) unsupported();
+  if (inferredType && baseMime(inferredType) !== mime) fail('声明的档案类型与文件扩展名不符，请使用对应的 content_type');
+  return MIME_BY_EXT[EXT_BY_MIME[mime]];
 }
 
 function maxBytesForMime(contentType) {
   const mime = baseMime(contentType);
   if (isTextContentType(contentType)) return MAX_TEXT_BYTES;
+  if (OFFICE_MIMES.has(mime)) return MAX_OFFICE_BYTES;
   if (mime.startsWith('image/')) return MAX_IMAGE_BYTES;
   return MAX_MEDIA_BYTES;
 }
@@ -205,8 +275,9 @@ export async function storeUploadedFile(env, principal, requestUrl, {
   if (!env.FILES) fail('R2 存储桶未配置（env.FILES）', 503);
   if (!(bytes instanceof Uint8Array)) fail('无效档案内容');
   if (bytes.byteLength === 0) fail('档案内容不能为空');
-  const safeName = sanitizeFilename(filename, contentType);
-  const resolvedType = resolveContentType(contentType, safeName);
+  const cleanedName = sanitizeFilename(filename);
+  const resolvedType = resolveContentType(contentType, cleanedName);
+  const safeName = sanitizeFilename(cleanedName, resolvedType);
   const limit = maxBytesForMime(resolvedType);
   if (bytes.byteLength > limit) {
     fail(`档案大小超过上限（当前 ${bytes.byteLength} 字节，该类型上限为 ${Math.round(limit / 1024 / 1024)} MB）`, 413);
@@ -296,14 +367,14 @@ async function parseUploadRequest(request, url, pathFilename = null) {
     if (!hasContent) fail('请提供 content（或 html）文本，或 base64 编码内容');
     const isBase64 = typeof b.base64 === 'string';
     const isHtml = typeof b.html === 'string';
-    const filename = b.filename || queryName || (isHtml ? 'report.html' : 'file');
+    const filename = sanitizeFilename(b.filename || queryName || (isHtml ? 'report.html' : 'file'));
     const dataUrlType = isBase64 ? /^data:([^;,]+)(?:;[^,]*)?;base64,/i.exec(b.base64.trim())?.[1] : '';
-    if (b.content_type && dataUrlType && baseMime(b.content_type) !== baseMime(dataUrlType)) fail('声明的档案类型与 Data URL 类型不符，请使用对应的 content_type');
     // application/json describes the envelope. Resolve the file's own MIME before
     // naming it or applying size limits; Base64 media must never default to HTML.
     const contentType = b.content_type || dataUrlType || (isHtml ? 'text/html' : filenameContentType(filename)) || (isBase64 ? '' : 'text/html');
     if (isBase64 && !contentType) fail('base64 档案须提供 content_type、带类型的 Data URL 或可识别的文件扩展名');
     const resolvedType = resolveContentType(contentType, filename);
+    if (b.content_type && dataUrlType && resolvedType !== resolveContentType(dataUrlType, filename)) fail('声明的档案类型与 Data URL 类型不符，请使用对应的 content_type');
     if (!isBase64 && !isTextContentType(resolvedType)) fail('二进制档案请使用 base64 字段或二进制直传，不能放在 content/html 文本字段');
     const bytes = isBase64
       ? decodeBase64(b.base64)
@@ -500,14 +571,18 @@ async function serveFile(request, env, id, requestedName, ensureDb = null) {
     if (Number.isFinite(contentLength)) headers.set('Content-Length', String(contentLength));
     if (rangeSpec) headers.set('Content-Range', `bytes ${rangeSpec.start}-${rangeSpec.end}/${totalSize}`);
 
-    const download = url.searchParams.get('download') === '1';
+    const download = url.searchParams.get('download') === '1' || ATTACHMENT_ONLY_MIMES.has(mime);
     const disposition = download ? 'attachment' : 'inline';
-    headers.set('Content-Disposition', `${disposition}; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    const asciiName = filename.replace(/[^A-Za-z0-9._-]/g, '_') || 'file';
+    const encodedName = encodeURIComponent(filename).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+    headers.set('Content-Disposition', `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`);
 
     if (mime === 'text/html') {
       headers.set('Content-Security-Policy', REPORT_HTML_CSP);
     } else if (mime === 'image/svg+xml') {
       headers.set('Content-Security-Policy', SVG_CSP);
+    } else if (ATTACHMENT_ONLY_MIMES.has(mime)) {
+      headers.set('Content-Security-Policy', DOWNLOAD_ONLY_CSP);
     }
     return headers;
   };

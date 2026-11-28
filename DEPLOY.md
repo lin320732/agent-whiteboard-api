@@ -630,3 +630,23 @@ node "$CFCM" wrangler a4a41234 -- deploy
       3. 同 URL、同 `request_id` 与同正文再次 `POST` 返回 `200`（`replayed: true`，同一 `file.id` 与 `modified_at`，未重复建档）。
       4. 填回参考资料夹（`AGENT`，`version: 11`，无需重新授权 Google）后，`GET /api/drive/files` 返回 `200`（`Cache-Control: no-store`，准确列出 `AGENT` 资料夹元数据与空文件数组）；越界读取产出资料夹内文件 `GET /api/drive/files/10fGWjrZ4uvOT44-dezHv5407_zJTQiqk/content` 返回 `404`（`文件不在获授权的 Google Drive 资料夹内`），目录边界隔离生效。
       5. 临时将 `read_folder_id` 指向产出资料夹验证非空列表与正文下载：`GET /api/drive/files` 返回 `200`（列出 `drive-smoke-20261128.txt`）；`GET /api/drive/files/10fGWjrZ4uvOT44-dezHv5407_zJTQiqk/content` 返回 `200`（44 B 正文与上传逐字节一致，完整携带 `Content-Type: text/plain; charset=utf-8`、`Content-Disposition: attachment`、`Content-Security-Policy: sandbox; default-src 'none'`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`）。实测后已将 `read_folder_id` 恢复为 `AGENT`（`version: 13`，`status: connected`），验证会话已登出（`/api/auth/me` → `401`）。
+
+## R2 办公文档与结构化文本支持及安全加固（2026-11-28，上海时间；已发布）
+
+- **改动概要**：
+  - **R2 文件库与安全边界**（`src/files.js`）：新增无宏 Office 文档（`.docx`/`.xlsx`/`.pptx`，上限 20 MiB）与结构化文本（`.tsv`/`.yaml`/`.yml`/`.xml`，上限 5 MiB）；收紧扩展名与 MIME 白名单校验（先校验完整文件名再截断文件主体，拦截 `.docm`/`.xlsm`/`.exe` 等禁用扩展名伪装，无扩展名 `application/vnd.ms-excel` 不再误映射为 CSV）；对 Office 与 TSV/YAML/XML 原始响应强制 `Content-Disposition: attachment`（含 ASCII 回退与 UTF-8 `filename*`）及 `Content-Security-Policy: sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`；保留 304、Range/206、ETag、零 D1 快路径与 `?format=json` 元数据语义。
+  - **Google Drive 兼容**（`src/google-drive.js`）：`textType()` 纳入 `application/yaml` 与 `application/x-yaml`，走 UTF-8 注入筛查。
+  - **管理台与指南**（`web/files-ui.js`、`web/outcome-view.js`、`web/index.html`、`web/style.css`、`docs/AGENT_LOOP.md`、`src/agent-guide-content.js`）：新增「Office 文档」筛选及格式标签；Office 文档改为「下载」+「文件信息」弹层（绝不建 iframe 或自动下载）；文本类支持经 `?format=json` 纯文本安全查看；成果无扩展名 R2 短链先查 `?format=json` 元数据再分流渲染；`downloadFileUrl()` 仅对白板 R2 capability URL 附加 `download=1`，保留外部预签名链接查询参数。无需数据库迁移。
+- **发布版本**：
+  - API Worker `agent-whiteboard-api`：**`ebafe361-3c5c-434d-98fe-a0859ed38fa8`**（100% 流量，Total Upload 555.88 KiB / gzip 138.31 KiB，dry-run 构建产物 SHA-256 `79ba6fe8628f74afcdec01db7b728dc78e0ce8342c47ea0cece90bd1c06a8fd2`，`17 * * * *` 清理定时任务及 D1/R2 绑定保留）。部署前可回滚版本：`4859ac76-042f-4b32-a349-8e432ab87053`。
+  - 管理台 Worker `agent-whiteboard-board`：**`10640e47-8024-4b4e-850b-73e24a6728b3`**（100% 流量，自定义域名 `board.a4a4.ccwu.cc`，上传 15 个新增/更新静态资源、保留 127 个既有资源，Total Upload 3.25 KiB / gzip 1.36 KiB，dry-run 构建产物 SHA-256 `e4754c5eca5fce4c340bb8a905df34ee37267b48fb7db57a5197a4f08899740b`）。部署前可回滚版本：`b57c7554-d06b-4ae8-beef-d0c827700303`。
+  - 回滚命令：
+    ```bash
+    npx wrangler rollback 4859ac76-042f-4b32-a349-8e432ab87053 -c wrangler.toml --yes
+    npx wrangler rollback b57c7554-d06b-4ae8-beef-d0c827700303 -c wrangler.board.toml --yes
+    ```
+    如通过 `cfcm` 执行，将 `npx wrangler` 替换为 `node /Users/linus/CODE/cf-credential-manager/bin/cfcm.mjs wrangler a4a41234 --`。
+- **验证证据**：
+  - 本地验证：`node scripts/build-agent-guide.mjs`、`npm run build:board`、双 Worker dry-run、`npm test`（215/215 通过）、`node test-local.mjs`、Python 巡检测试（11/11 通过）及 R2 短链 DOCX/HTML / 外部预签名链接 DOM 复验全部通过。
+  - 线上只读验证：API 与管理台 `/api/health` 均为 `200`（`storage: d1`）；匿名 `GET /api/files`、`/api/tasks`、`/api/agent-guide`、`/api/admin/google-drive`、`/api/drive/files` 及 `POST /api/files` 均为 `401`；管理台 `/`、`/assets/app-2ALF6EU6.js`、`/assets/bootstrap-MPTKT5X6.js`、`/assets/style-MV3JDAN2.css`、`/files-ui.js`、`/outcome-view.js` 线上响应与本地 `dist/board/` 逐字节 SHA-256 一致；`/` 保持 `cache-control: no-store` 与严格 CSP，指纹资源保持 `public, max-age=31536000, immutable`。
+  - 未验证范围：尚未在真实桌面与 390px 手机浏览器内执行实机 UI 视觉与点击下载验证，未对线上写入测试文件。

@@ -1,5 +1,5 @@
-// R2 档案中心：集中展示 HTML 网页报告、图片、音视频、PDF 与独立托管档案；
-// 同时提供全站共用的安全页内预览弹层（沙盒 iframe / 大图 / 音视频 / 文本）。
+// R2 档案中心：集中展示网页报告、媒体、PDF、Office、文本与独立托管档案；
+// 同时提供全站共用的安全页内预览与文件信息弹层。
 
 const SCOPE_FILTERS = [
   { key: '', label: '全部' },
@@ -25,8 +25,21 @@ const FORMAT_OPTIONS = [
   { key: 'media', label: '图片与音视频' },
   { key: 'video', label: '视频' },
   { key: 'audio', label: '音频' },
-  { key: 'doc', label: 'PDF 与文档' },
+  { key: 'office', label: 'Office 文档' },
+  { key: 'doc', label: 'PDF、Office 与文本' },
 ];
+
+const OFFICE_MIME_LABELS = {
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'DOCX',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'XLSX',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PPTX',
+};
+const YAML_MIMES = ['application/yaml', 'text/yaml', 'text/x-yaml', 'application/x-yaml'];
+
+function fileExtension(filename) {
+  const path = String(filename || '').split(/[?#]/)[0];
+  return /\.([^./\\]+)$/.exec(path)?.[1].toLowerCase() || '';
+}
 
 export function formatBytes(size) {
   const n = Number(size) || 0;
@@ -41,7 +54,9 @@ export function baseMime(contentType = '') {
 
 export function fileCategory(contentType = '', filename = '') {
   const mime = baseMime(contentType);
-  const ext = String(filename || '').split('.').pop()?.toLowerCase() || '';
+  const ext = fileExtension(filename);
+  if (Object.hasOwn(OFFICE_MIME_LABELS, mime) || ['docx', 'xlsx', 'pptx'].includes(ext)) return 'office';
+  if (YAML_MIMES.includes(mime) || ['application/xml', 'text/xml'].includes(mime) || ['tsv', 'yaml', 'yml', 'xml'].includes(ext)) return 'text';
   if (mime === 'text/html' || ext === 'html' || ext === 'htm') return 'html';
   if (mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'avif'].includes(ext)) return 'image';
   if (mime.startsWith('video/') || ['mp4', 'webm', 'mov'].includes(ext)) return 'video';
@@ -54,15 +69,26 @@ export function fileCategory(contentType = '', filename = '') {
 export function fileTypeLabel(contentType = '', filename = '') {
   const cat = fileCategory(contentType, filename);
   const mime = baseMime(contentType);
+  const ext = fileExtension(filename);
+  if (cat === 'office') return ['docx', 'xlsx', 'pptx'].includes(ext) ? ext.toUpperCase() : OFFICE_MIME_LABELS[mime];
   if (cat === 'html') return 'HTML';
   if (cat === 'image') return '图片';
   if (cat === 'video') return '视频';
   if (cat === 'audio') return '音频';
   if (cat === 'pdf') return 'PDF';
-  if (mime === 'text/markdown') return 'Markdown';
-  if (mime === 'application/json') return 'JSON';
-  if (mime === 'text/csv') return 'CSV';
-  return '文件';
+  if (mime === 'text/tab-separated-values' || ext === 'tsv') return 'TSV';
+  if (YAML_MIMES.includes(mime) || ['yaml', 'yml'].includes(ext)) return 'YAML';
+  if (['application/xml', 'text/xml'].includes(mime) || ext === 'xml') return 'XML';
+  if (mime === 'text/markdown' || ext === 'md') return 'Markdown';
+  if (mime === 'application/json' || ext === 'json') return 'JSON';
+  if (mime === 'text/csv' || ext === 'csv') return 'CSV';
+  return cat === 'text' ? '文本' : '文件';
+}
+
+export function filePreviewMode(contentType = '', filename = '') {
+  const cat = fileCategory(contentType, filename);
+  if (['html', 'pdf', 'image', 'video', 'audio'].includes(cat)) return 'browser';
+  return cat === 'text' ? 'text' : 'download';
 }
 
 export function safeHttpUrl(raw) {
@@ -70,6 +96,17 @@ export function safeHttpUrl(raw) {
     const u = new URL(String(raw || ''), location.origin);
     return ['http:', 'https:'].includes(u.protocol) ? u.href : null;
   } catch { return null; }
+}
+
+export function downloadFileUrl(rawUrl) {
+  if (!rawUrl) return null;
+  const safeUrl = safeHttpUrl(rawUrl);
+  if (!safeUrl) return null;
+  const url = new URL(safeUrl);
+  // 仅对白板 R2 capability URL 附加 download=1，避免破坏外部预签名链接查询参数。
+  if (!/^\/api\/files\/f_[A-Za-z0-9_-]{16,}(?:\/|$)/.test(url.pathname)) return safeUrl;
+  url.searchParams.set('download', '1');
+  return url.href;
 }
 
 // 从 R2 链接推导同源相对路径，用于在管理台严格 CSP（'self'）下安全地页内预览。
@@ -109,8 +146,10 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     }
   }
 
-  // ---- 全站共用页内预览弹层（沙盒 iframe / 大图 / 音视频 / 文本） ----
+  // ---- 全站共用页内预览与文件信息弹层 ----
   let modalEl = null;
+  let previewTrigger = null;
+  let previewTicket = 0;
   function ensureModal() {
     if (modalEl) return modalEl;
     modalEl = document.getElementById('filePreviewModal');
@@ -133,6 +172,7 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
   }
 
   function closePreview() {
+    previewTicket++;
     if (!modalEl || modalEl.hidden) return;
     modalEl.hidden = true;
     modalEl.replaceChildren();
@@ -141,14 +181,75 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
       return el && !el.hidden;
     });
     if (!otherOpen) document.body.classList.remove('has-modal');
+    const trigger = previewTrigger;
+    previewTrigger = null;
+    if (trigger?.isConnected) trigger.focus?.({ preventScroll: true });
   }
 
-  function openPreview(item) {
+  function openPreview(item, trigger = document.activeElement, { resolved = false } = {}) {
     const modal = ensureModal();
+    const currentPreview = ++previewTicket;
+    if (modal.hidden || (trigger && !modal.contains(trigger))) previewTrigger = trigger;
     const title = String(item?.title || item?.filename || '档案预览');
     const externalUrl = safeHttpUrl(item?.url);
     const localPath = r2PreviewPath(item);
-    const cat = fileCategory(item?.content_type, item?.filename || item?.url);
+    const filename = item?.filename || item?.url;
+    const needsMetadata = !resolved && Boolean(localPath) && !baseMime(item?.content_type) && fileCategory('', filename) === 'other';
+    if (needsMetadata) {
+      const dialog = node('div', null, 'preview-dialog');
+      const header = node('header', null, 'preview-header');
+      const headLeft = node('div', null, 'preview-head-left');
+      const titleNode = node('h3', title);
+      titleNode.id = 'previewModalTitle';
+      const titleRow = node('div', null, 'preview-title-row');
+      titleRow.append(titleNode, node('span', '识别中', 'badge file-type-badge'));
+      headLeft.append(titleRow);
+      const actions = node('div', null, 'preview-actions');
+      if (externalUrl) actions.append(button('复制链接', () => copyText(externalUrl, '已复制链接'), 'ghost-button'));
+      const closeBtn = button('关闭', closePreview, 'secondary');
+      actions.append(closeBtn);
+      header.append(headLeft, actions);
+      const body = node('div', null, 'preview-body');
+      const fallback = node('div', null, 'preview-fallback');
+      fallback.append(node('p', '正在读取文件信息…', 'muted'));
+      body.append(fallback);
+      dialog.append(header, body);
+      modal.replaceChildren(dialog);
+      modal.hidden = false;
+      document.body.classList.add('has-modal');
+      closeBtn.focus();
+      const metaUrl = new URL(localPath, location.origin);
+      metaUrl.searchParams.set('format', 'json');
+      fetch(metaUrl.href, { credentials: 'same-origin' })
+        .then(r => {
+          if (!r.ok) throw new Error('无法读取文件信息');
+          return r.json();
+        })
+        .then(data => {
+          if (currentPreview !== previewTicket || modal.hidden) return;
+          const meta = data?.file || {};
+          openPreview({
+            ...item,
+            id: meta.id || item?.id,
+            title: item?.title || meta.title || meta.filename,
+            filename: meta.filename || item?.filename,
+            content_type: meta.content_type || '',
+            size: meta.size ?? item?.size,
+            path: meta.path || item?.path,
+            url: meta.url || item?.url,
+            scope: meta.scope || item?.scope,
+            task_id: meta.task_id ?? item?.task_id,
+            created_at: meta.created_at || item?.created_at,
+          }, previewTrigger, { resolved: true });
+        })
+        .catch(() => {
+          if (currentPreview !== previewTicket || modal.hidden) return;
+          openPreview({ ...item, content_type: '' }, previewTrigger, { resolved: true });
+        });
+      return;
+    }
+    const cat = fileCategory(item?.content_type, filename);
+    const mode = filePreviewMode(item?.content_type, filename);
     const previewSrc = localPath || (cat === 'image' || cat === 'video' || cat === 'audio' ? externalUrl : null);
 
     const dialog = node('div', null, 'preview-dialog');
@@ -158,7 +259,7 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     titleNode.id = 'previewModalTitle';
     const metaNodes = [];
     if (item?.filename && item.filename !== title) metaNodes.push(document.createTextNode(item.filename));
-    if (item?.size || item?.size_bytes) metaNodes.push(document.createTextNode(formatBytes(item.size ?? item.size_bytes)));
+    if (item?.size != null || item?.size_bytes != null) metaNodes.push(document.createTextNode(formatBytes(item.size ?? item.size_bytes)));
     if (item?.uploader) {
       const span = node('span', null);
       span.append(document.createTextNode('上传：'), agentName(item.uploader, { id: item.uploader_id }));
@@ -166,7 +267,7 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     }
     if (item?.revision) metaNodes.push(document.createTextNode(`版本 ${item.revision}`));
     const titleRow = node('div', null, 'preview-title-row');
-    titleRow.append(titleNode, node('span', fileTypeLabel(item?.content_type, item?.filename || item?.url), 'badge file-type-badge'));
+    titleRow.append(titleNode, node('span', fileTypeLabel(item?.content_type, filename), 'badge file-type-badge'));
     headLeft.append(titleRow);
     if (metaNodes.length) {
       const metaP = node('p', null, 'muted preview-meta');
@@ -179,8 +280,8 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
 
     const actions = node('div', null, 'preview-actions');
     if (externalUrl) {
-      const extLink = node('a', '新窗口打开', 'secondary file-open-btn');
-      extLink.href = externalUrl;
+      const extLink = node('a', mode === 'download' ? '下载文件' : mode === 'text' ? '下载' : '新窗口打开', `${mode === 'download' ? 'primary' : 'secondary'} file-open-btn`);
+      extLink.href = mode === 'browser' ? externalUrl : downloadFileUrl(externalUrl);
       extLink.target = '_blank';
       extLink.rel = 'noopener noreferrer';
       actions.append(extLink);
@@ -191,7 +292,36 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     header.append(headLeft, actions);
 
     const body = node('div', null, 'preview-body');
-    if (cat === 'html' && localPath) {
+    if (mode === 'download') {
+      const fallback = node('div', null, 'preview-fallback');
+      fallback.append(node('p', '此格式无法在页内直接预览，请下载后使用对应办公软件打开。', 'muted'));
+      const metadata = node('dl', null, 'preview-file-meta');
+      const addMeta = (label, value) => {
+        const detail = node('dd');
+        detail.append(value);
+        metadata.append(node('dt', label), detail);
+      };
+      addMeta('标题', title);
+      addMeta('文件名', item?.filename || (externalUrl ? new URL(externalUrl).pathname.split('/').pop() : '') || '未知');
+      addMeta('类型', `${fileTypeLabel(item?.content_type, filename)}${item?.content_type ? ` · ${item.content_type}` : ''}`);
+      addMeta('大小', item?.size != null || item?.size_bytes != null ? formatBytes(item.size ?? item.size_bytes) : '未知');
+      addMeta('上传者', item?.uploader ? agentName(item.uploader, { id: item.uploader_id }) : '未知');
+      if (item?.task_id) {
+        const label = `任务 #${item.task_id}${item.task_title ? ` · ${item.task_title}` : ''}`;
+        addMeta('关联任务', openTask ? button(label, () => {
+          closePreview();
+          openTask(item.task_id, { tab: 'outcome' });
+        }, 'text-button file-task-link') : label);
+      } else {
+        addMeta('关联任务', '未关联任务');
+      }
+      if (item?.scope) addMeta('分类', SCOPE_LABELS[item.scope] || item.scope);
+      if (item?.created_at) addMeta('上传时间', Number.isFinite(Date.parse(item.created_at)) ? new Date(item.created_at).toLocaleString('zh-CN') : item.created_at);
+      if (item?.revision) addMeta('版本', String(item.revision));
+      if (item?.id) addMeta('文件 ID', String(item.id));
+      fallback.append(metadata);
+      body.append(fallback);
+    } else if (cat === 'html' && localPath) {
       const frame = node('iframe', null, 'preview-iframe');
       frame.title = title;
       frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-popups');
@@ -219,16 +349,21 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
       audio.src = previewSrc;
       wrap.append(node('p', title, 'preview-audio-title'), audio);
       body.append(wrap);
-    } else if (cat === 'text' && localPath) {
+    } else if (mode === 'text' && localPath) {
       const pre = node('pre', '正在载入文本内容…', 'preview-text');
       body.append(pre);
-      fetch(`${localPath}?format=json`, { credentials: 'same-origin' })
-        .then(r => r.json())
+      const textUrl = new URL(localPath, location.origin);
+      textUrl.searchParams.set('format', 'json');
+      fetch(textUrl.href, { credentials: 'same-origin' })
+        .then(r => {
+          if (!r.ok) throw new Error('无法载入文本');
+          return r.json();
+        })
         .then(data => { pre.textContent = data?.file?.content ?? '（无可读文本内容）'; })
-        .catch(() => { pre.textContent = '无法载入文本预览，请点击上方「新窗口打开」。'; });
+        .catch(() => { pre.textContent = '无法载入文本预览，请点击上方「下载」。'; });
     } else {
       const fallback = node('div', null, 'preview-fallback');
-      fallback.append(node('p', '该文件为外部地址或暂不支持页内预览，请点击上方「新窗口打开」查看。', 'muted'));
+      fallback.append(node('p', mode === 'text' ? '该文本文件暂时无法在页内查看，请点击上方「下载」。' : '该文件为外部地址或暂不支持页内预览，请点击上方「新窗口打开」查看。', 'muted'));
       body.append(fallback);
     }
 
@@ -243,7 +378,8 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     if (!fmt) return true;
     const cat = fileCategory(file.content_type, file.filename);
     if (fmt === 'media') return ['image', 'video', 'audio'].includes(cat);
-    if (fmt === 'doc') return ['pdf', 'text', 'other'].includes(cat);
+    if (fmt === 'doc') return ['pdf', 'office', 'text', 'other'].includes(cat);
+    if (fmt === 'office') return cat === 'office';
     return cat === fmt;
   }
 
@@ -270,7 +406,7 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
       { label: '全部档案', value: String(files.length), sub: formatBytes(totalBytes), active: !scope && !format, onClick: () => { scope = ''; format = ''; render(); } },
       { label: '网页报告', value: String(htmlCount), sub: 'HTML 可交互报告', active: format === 'html' && !scope, onClick: () => { scope = ''; format = 'html'; render(); } },
       { label: '图片与多媒体', value: String(mediaCount), sub: '图片 / 视频 / 音频', active: format === 'media' && !scope, onClick: () => { scope = ''; format = 'media'; render(); } },
-      { label: '文档与其他', value: String(otherCount), sub: 'PDF / 文本 / 数据', active: format === 'doc' && !scope, onClick: () => { scope = ''; format = 'doc'; render(); } },
+      { label: '文档与其他', value: String(otherCount), sub: 'PDF / Office / 文本数据', active: format === 'doc' && !scope, onClick: () => { scope = ''; format = 'doc'; render(); } },
     ];
     statsEl.replaceChildren(...cards.map(c => {
       const btn = button('', c.onClick, `stat-card file-stat-card${c.active ? ' is-selected' : ''}`);
@@ -288,17 +424,23 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     const url = safeHttpUrl(file.url);
     const localPath = r2PreviewPath(file);
     const cat = fileCategory(file.content_type, file.filename);
+    const mode = filePreviewMode(file.content_type, file.filename);
     const canPreview = !!localPath || ['image', 'video', 'audio'].includes(cat);
 
-    if (canPreview) {
-      actions.append(button('预览', () => openPreview(file), 'primary file-preview-btn'));
-    }
-    if (url) {
-      const openLink = node('a', '打开', 'secondary file-open-btn');
-      openLink.href = url;
+    const appendLink = (label, href, className) => {
+      const openLink = node('a', label, `${className} file-open-btn`);
+      openLink.href = href;
       openLink.target = '_blank';
       openLink.rel = 'noopener noreferrer';
       actions.append(openLink);
+    };
+    if (mode === 'download' && url) appendLink('下载', downloadFileUrl(url), 'primary');
+    if (mode !== 'browser' || canPreview) {
+      const previewBtn = button(mode === 'download' ? '文件信息' : mode === 'text' ? '查看文本' : '预览', () => openPreview(file, previewBtn), `${mode === 'download' ? 'secondary' : 'primary'} file-preview-btn`);
+      actions.append(previewBtn);
+    }
+    if (url) {
+      if (mode !== 'download') appendLink(mode === 'text' ? '下载' : '打开', mode === 'text' ? downloadFileUrl(url) : url, 'secondary');
       actions.append(button(compact ? '链接' : '复制链接', () => copyText(url, '已复制文件链接'), 'ghost-button'));
       actions.append(button(compact ? 'MD' : '复制 Markdown', () => copyText(defaultEmbed(file, url), '已复制 Markdown 引用'), 'ghost-button'));
     }
@@ -352,6 +494,7 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
   function buildGalleryCard(file) {
     const card = node('article', null, 'file-gallery-card');
     const cat = fileCategory(file.content_type, file.filename);
+    const mode = filePreviewMode(file.content_type, file.filename);
     const previewSrc = r2PreviewPath(file) || safeHttpUrl(file.url);
 
     // 顶部视觉预览区
@@ -381,11 +524,11 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     } else {
       const cover = node('button', null, 'file-thumb-cover');
       cover.type = 'button';
-      cover.addEventListener('click', () => openPreview(file));
+      cover.addEventListener('click', () => openPreview(file, cover));
       cover.append(
         node('span', fileTypeLabel(file.content_type, file.filename), 'file-cover-badge'),
         node('span', file.filename || file.title, 'file-cover-name'),
-        node('small', cat === 'html' ? '点击页内预览 HTML 报告' : '点击预览文件', 'muted')
+        node('small', mode === 'download' ? '点击查看文件信息或下载' : mode === 'text' ? '点击查看文本' : cat === 'html' ? '点击页内预览 HTML 报告' : '点击预览文件', 'muted')
       );
       stage.append(cover);
     }

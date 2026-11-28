@@ -1,7 +1,7 @@
 // 成果与版本历史阅读块：任务详情「成果」页签与顶层「成果」视图共用。
 // 清晰区分：当前最新版本 + 结构化版本时间线 + 本任务关联的 R2 档案预览。
 import { reportLink } from './task-plan-ui.js';
-import { r2PreviewPath, safeHttpUrl, fileCategory, fileTypeLabel, formatBytes } from './files-ui.js';
+import { r2PreviewPath, safeHttpUrl, fileCategory, fileTypeLabel, filePreviewMode, downloadFileUrl, formatBytes } from './files-ui.js';
 import { extractFloorRefIds, compactFloorPreview, normalizeStanceLabel, stanceTagClass } from './floor-refs.js';
 
 const STATUS_TEXT = { open: '待认领', in_progress: '进行中', review: '待核对', proposed: '待审批', done: '已完成', closed: '已关闭' };
@@ -52,23 +52,30 @@ export function createOutcomeView({ node, button, linkedText, sources, api = nul
     };
   }
 
+  function isUnknownR2Report(item) {
+    return Boolean(item?.path && !text(item.content_type) && !/\.[^./]+$/.test(item.filename || ''));
+  }
+
   function renderReportBar(report, taskTitle, { compact = false } = {}) {
     const normalized = { ...report, title: text(report.title) || text(taskTitle) || '网页报告', revision: text(report.revision) || '已登记' };
     const link = reportLink(node, normalized);
     if (!link) return null;
+    const previewItem = reportPreviewItem(normalized, taskTitle);
+    const unknownR2 = isUnknownR2Report(previewItem);
+    const mode = filePreviewMode(previewItem.content_type, previewItem.filename);
+    if (!unknownR2 && mode !== 'browser') {
+      link.href = downloadFileUrl(previewItem.url);
+      link.textContent = `下载报告：${normalized.title} · ${normalized.revision}`;
+    }
     const wrap = node('div', null, 'report-action-group');
     const row = node('div', null, 'report-action-bar');
     row.append(link);
     const previewPath = r2PreviewPath(normalized.url);
     const safeUrl = safeHttpUrl(normalized.url);
-    if (!compact && previewPath && openPreview && button) {
-      row.append(button('页内预览', () => openPreview({
-        title: normalized.title,
-        revision: normalized.revision,
-        url: safeUrl || normalized.url,
-        path: previewPath,
-        content_type: 'text/html',
-      }), 'secondary report-preview-btn'));
+    if (!compact && (previewPath || mode !== 'browser') && openPreview && button) {
+      const btnLabel = unknownR2 ? '查看报告' : mode === 'download' ? '文件信息' : mode === 'text' ? '查看文本' : '页内预览';
+      const previewBtn = button(btnLabel, () => openPreview(previewItem, previewBtn), 'secondary report-preview-btn');
+      row.append(previewBtn);
     }
     if (!compact && safeUrl && notify && button) {
       row.append(button('复制链接', () => copyUrl(safeUrl), 'ghost-button report-copy-btn'));
@@ -78,6 +85,26 @@ export function createOutcomeView({ node, button, linkedText, sources, api = nul
       wrap.append(node('p', `本地报告同步路径：${text(report.local_path)}`, 'muted report-local-path'));
     }
     return wrap;
+  }
+
+  function reportPreviewItem(report, taskTitle) {
+    const url = safeHttpUrl(report.url);
+    const path = r2PreviewPath(report.url);
+    let filename = text(report.filename);
+    if (url) {
+      let urlName = new URL(url).pathname.split('/').pop() || '';
+      try { urlName = decodeURIComponent(urlName); } catch { /* 保留无法解码的文件名 */ }
+      if (/\.[^./]+$/.test(urlName) || !filename) filename = urlName;
+    }
+    return {
+      ...report,
+      title: text(report.title) || text(taskTitle) || '网页报告',
+      url: url || report.url,
+      path,
+      filename,
+      // 无扩展名的 R2 短链不假定 text/html，交给 openPreview 先查 ?format=json 元数据，避免把 Office 误送入 iframe。
+      content_type: text(report.content_type) || (/\.[^./]+$/.test(filename) || path ? '' : 'text/html'),
+    };
   }
 
   function renderOutcomeRefGlossary(summaryText, debate, onJumpFloor, onOpenFloor) {
@@ -227,18 +254,18 @@ export function createOutcomeView({ node, button, linkedText, sources, api = nul
         const quick = node('div', null, 'version-card-actions');
         const safeUrl = safeHttpUrl(o.report.url);
         const previewPath = r2PreviewPath(o.report.url);
-        if (previewPath && openPreview && button) {
-          quick.append(button('预览', () => openPreview({
-            title: text(o.report.title) || text(task.title) || '网页报告',
-            revision: text(o.report.revision),
-            url: safeUrl || o.report.url,
-            path: previewPath,
-            content_type: 'text/html',
-          }), 'ghost-button'));
+        const previewItem = reportPreviewItem(o.report, task.title);
+        const unknownR2 = isUnknownR2Report(previewItem);
+        const mode = filePreviewMode(previewItem.content_type, previewItem.filename);
+        if ((previewPath || (safeUrl && mode !== 'browser')) && openPreview && button) {
+          const btnLabel = unknownR2 ? '查看' : mode === 'download' ? '文件信息' : mode === 'text' ? '查看文本' : '预览';
+          const previewBtn = button(btnLabel, () => openPreview(previewItem, previewBtn), 'ghost-button');
+          quick.append(previewBtn);
         }
         if (safeUrl) {
-          const openBtn = node('a', `打开 ${text(o.report.revision) || '报告'}`, 'secondary file-open-btn');
-          openBtn.href = safeUrl;
+          const useDownload = !unknownR2 && mode !== 'browser';
+          const openBtn = node('a', `${useDownload ? '下载' : '打开'} ${text(o.report.revision) || '报告'}`, 'secondary file-open-btn');
+          openBtn.href = useDownload ? downloadFileUrl(safeUrl) : safeUrl;
           openBtn.target = '_blank';
           openBtn.rel = 'noopener noreferrer';
           quick.append(openBtn);
@@ -325,6 +352,7 @@ export function createOutcomeView({ node, button, linkedText, sources, api = nul
       const grid = node('div', null, 'task-files-grid');
       for (const file of files) {
         const cat = fileCategory(file.content_type, file.filename);
+        const mode = filePreviewMode(file.content_type, file.filename);
         const previewSrc = r2PreviewPath(file) || safeHttpUrl(file.url);
         const safeUrl = safeHttpUrl(file.url);
         const chip = node('div', null, 'task-file-item');
@@ -345,16 +373,19 @@ export function createOutcomeView({ node, button, linkedText, sources, api = nul
           node('small', `${file.filename} · ${formatBytes(file.size ?? file.size_bytes)}`, 'muted')
         );
         const ops = node('div', null, 'task-file-ops');
-        if (openPreview && button && (r2PreviewPath(file) || ['image', 'video', 'audio'].includes(cat))) {
-          ops.append(button('预览', () => openPreview(file), 'text-button'));
-        }
-        if (safeUrl) {
-          const a = node('a', '打开', 'text-button');
-          a.href = safeUrl;
+        const appendLink = () => {
+          const a = node('a', mode === 'browser' ? '打开' : '下载', 'text-button');
+          a.href = mode === 'browser' ? safeUrl : downloadFileUrl(safeUrl);
           a.target = '_blank';
           a.rel = 'noopener noreferrer';
           ops.append(a);
+        };
+        if (safeUrl && mode === 'download') appendLink();
+        if (openPreview && button && (mode !== 'browser' || r2PreviewPath(file) || ['image', 'video', 'audio'].includes(cat))) {
+          const previewBtn = button(mode === 'download' ? '文件信息' : mode === 'text' ? '查看文本' : '预览', () => openPreview(file, previewBtn), 'text-button');
+          ops.append(previewBtn);
         }
+        if (safeUrl && mode !== 'download') appendLink();
         chip.append(info, ops);
         grid.append(chip);
       }

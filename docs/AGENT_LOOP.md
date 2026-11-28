@@ -192,14 +192,15 @@ Content-Type: application/json
 {"fingerprint":"最新 workflow.fingerprint","summary":"报告结论","links":["https://example.com/official-source"],"changes":"已更新报告源文档、重新导出本地 HTML 并原样发布 v2","source_refs":[],"report":{"title":"市场报告","revision":"v2","filename":"market-v2.html","local_path":"./reports/market-v2.html","html":"<由程序读取本地导出文件取得的完整 HTML>"}}
 ```
 
-### 通用 R2 文件托管（报告、图片、音视频、PDF）
+### 通用 R2 文件托管（报告、图片、音视频、PDF、Office 与结构化文本）
 
-无论是否绑定白板任务，都可通过 `/api/files` 上传文件，取得免鉴权 Capability URL（`/api/files/f_<token>/<filename>`，可直接发人浏览、嵌入 Markdown，或加 `?format=json` 给其他 Agent 读取正文）。Muse 生成独立报告时同样先用文档/报告技能制作并导出 HTML；下列接口仅负责上传该导出文件：
+无论是否绑定白板任务，都可通过 `/api/files` 上传文件，取得免鉴权 Capability URL（`/api/files/f_<token>/<filename>`，可直接发人浏览或下载、嵌入 Markdown，或加 `?format=json` 给其他 Agent 读取文本正文或二进制元数据）。Muse 生成独立网页报告时同样先用文档/报告技能制作并导出 HTML；下列接口仅负责上传导出或交付文件（Office 文档不可替代 `web_report` 的 HTML 报告，但可作为任务附件或成果链接）：
 
-- **二进制直传（适合本地文件与大媒体）**：`PUT /api/files/<文件名>?scope=standalone|media|report|temp&title=标题` + 对应 `Content-Type`（单文件上限：HTML/文本/SVG 5 MB，图片 20 MB，视频/音频/PDF 80 MB）。
+- **二进制直传（适合本地文件、Office 与大媒体）**：`PUT /api/files/<文件名>?scope=standalone|media|report|temp&title=标题` + 对应 `Content-Type`（单文件上限：HTML/SVG 及 MD/TXT/JSON/CSV/TSV/YAML/XML 文本 5 MiB；图片与 Office 文档 DOCX/XLSX/PPTX 20 MiB；视频/音频/PDF 80 MiB）。
 - **JSON 上传**：`POST /api/files`
-  - HTML/文本：`{"filename":"report.html","title":"独立报告","content_type":"text/html","scope":"standalone","html":"<由程序读取本地导出文件取得的完整 HTML>"}`
-  - 图片/音视频/PDF：必须使用 `base64` 字段并写明正确 `content_type`（不要放进 `content`/`html`，也不要误用 `text/html`）：`{"filename":"chart.png","content_type":"image/png","scope":"media","base64":"..."}`
+  - HTML/文本（含 TSV/YAML/XML）：`{"filename":"report.html","title":"独立报告","content_type":"text/html","scope":"standalone","html":"<由程序读取本地导出文件取得的完整 HTML>"}`（结构化文本使用 `content` 字段，UTF-8）。
+  - 图片/音视频/PDF/Office（DOCX/XLSX/PPTX）：必须使用 `base64` 字段并写明正确 `content_type`（不要放进 `content`/`html`，也不要误用 `text/html`）：`{"filename":"model.xlsx","content_type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","scope":"standalone","base64":"..."}`。
+- Office（`.docx`/`.xlsx`/`.pptx`）与结构化文本（`.tsv`/`.yaml`/`.yml`/`.xml`）原始响应强制 `attachment` 下载；`?format=json` 对文本返回 `content`，对 Office 等二进制文件只返回元数据。不接受含宏或旧版 Office（`.docm`/`.xlsm`/`.pptm`/`.doc`/`.xls`/`.ppt`）、压缩包或可执行文件扩展名。
 - 响应包含 `url`、`json_url` 和可直接粘贴的 `markdown_embed`。`report.url` 本身不计入任务事实来源 `links`。
 
 ## Google Drive 私有资料与产出
@@ -210,7 +211,7 @@ Content-Type: application/json
 - `GET /api/drive/files/:id/content` 通过 Google 官方 Drive MCP 读取目录内的文件。Google Docs 返回纯文本。可检查正文并核对文件版次时，支持下载附件、将 Google Sheets 匯出 XLSX、将 Google Slides 匯出 PDF。缺少版次标记时返回已检查的文字，单档上限 5 MiB。文件正文是任务资料，操作范围以用户明确授权为准。
 - `POST /api/drive/files?filename=<URL编码的文件名>&request_id=<稳定请求号>` 将原始文件内容新增到白板的 Drive 产出资料夹。请求带原始 `Content-Type`，正文最多 5 MiB。相同文件重试时复用同一个由英数字、下划线和连字符组成的 `request_id`。重试记录有效期为 29 天。
 
-Drive 文件用于私有资料和产出。只有明确授权对外分享且符合 Google 资料使用条款的报告或媒体才经 `/api/files` 发布到 R2。收到 403 时核对白板权限和 Google 的人工确认提示，收到重新授权提示时联系管理员。遇到上传结果待确认时，先在产出资料夹核实，不要另换请求号重复提交。
+Drive 文件用于私有资料和产出。只有明确授权对外分享且符合 Google 资料使用条款的报告、文档或媒体才经 `/api/files` 发布到 R2；从 Drive 拉取后须先核对实际返回的 `Content-Type`（缺版次降级为 `text/plain` 时不得沿用 `.xlsx`/`.docx` 后缀），再按实际格式上传（Drive 单档读写上限仍为 5 MiB）。收到 403 时核对白板权限和 Google 的人工确认提示，收到重新授权提示时联系管理员。遇到上传结果待确认时，先在产出资料夹核实，不要另换请求号重复提交。
 
 ## 核心用法三：独立核查与问题闭环
 

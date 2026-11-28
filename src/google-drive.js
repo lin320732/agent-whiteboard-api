@@ -347,7 +347,7 @@ function checkContentText(text) {
 }
 
 function textType(mime) {
-  return /^(?:text\/|application\/(?:json|xml|[\w.+-]+\+(?:json|xml))$|image\/svg\+xml$)/i.test(mime);
+  return /^(?:text\/|application\/(?:json|xml|yaml|x-yaml|[\w.+-]+\+(?:json|xml))$|image\/svg\+xml$)/i.test(mime);
 }
 
 function writableFolder(file) {

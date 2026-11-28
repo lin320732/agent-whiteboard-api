@@ -4,6 +4,297 @@ import { readFileSync } from 'node:fs';
 import worker from '../src/index.js';
 import { fixture, fullReviewContext } from './helpers.mjs';
 
+const OFFICE_TYPES = [
+  { ext: 'docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+  { ext: 'xlsx', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+  { ext: 'pptx', mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' },
+].map(type => ({ ...type, bytes: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x80, 0xff, 0x01]) }));
+const STRUCTURED_TYPES = [
+  { ext: 'tsv', mime: 'text/tab-separated-values; charset=utf-8', content: 'name\tvalue\r\n项目\t42\r\n' },
+  { ext: 'yaml', mime: 'application/yaml', content: 'title: 季度报告\nvalues:\n  - 42\n' },
+  { ext: 'yml', mime: 'application/yaml', content: 'title: 年度报告\nvalue: 84\n' },
+  { ext: 'xml', mime: 'application/xml; charset=utf-8', content: '<?xml version="1.0" encoding="UTF-8"?>\n<report>季度数据</report>\n' },
+].map(type => ({ ...type, bytes: Buffer.from(type.content) }));
+const EXTENDED_TYPES = [...OFFICE_TYPES, ...STRUCTURED_TYPES];
+const DOWNLOAD_ONLY_CSP = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
+
+async function putFile(f, filename, bytes, mime = '') {
+  return worker.fetch(new Request(`https://board.test/api/files/${encodeURIComponent(filename)}`, {
+    method: 'PUT',
+    headers: { ...f.worker.auth, ...(mime ? { 'Content-Type': mime } : {}) },
+    body: bytes,
+  }), f.env, {});
+}
+
+test('Office and structured files round-trip JSON, named PUT and multipart uploads without changing bytes', async () => {
+  const f = await fixture();
+  for (const type of EXTENDED_TYPES) {
+    const modes = ['json-base64', ...(type.content ? ['json-content'] : []), 'put', 'multipart'];
+    for (const mode of modes) {
+      const filename = `${mode}-report.${type.ext}`;
+      let uploaded;
+      if (mode.startsWith('json')) {
+        const result = await f.request('POST', '/api/files', {
+          filename,
+          ...(mode === 'json-base64' ? { content_type: type.mime, base64: type.bytes.toString('base64') } : { content: type.content }),
+        }, f.worker.auth);
+        assert.equal(result.status, 201, `${mode} ${type.ext}: ${JSON.stringify(result.data)}`);
+        uploaded = result.data;
+      } else {
+        let response;
+        if (mode === 'put') {
+          response = await putFile(f, filename, type.bytes, type.mime);
+        } else {
+          const form = new FormData();
+          form.set('file', new Blob([type.bytes], { type: type.mime }), filename);
+          response = await worker.fetch(new Request('https://board.test/api/files', {
+            method: 'POST', headers: f.worker.auth, body: form,
+          }), f.env, {});
+        }
+        uploaded = await response.json();
+        assert.equal(response.status, 201, `${mode} ${type.ext}: ${JSON.stringify(uploaded)}`);
+      }
+      assert.equal(uploaded.filename, filename);
+      assert.equal(uploaded.content_type, type.mime);
+      assert.equal(uploaded.size, type.bytes.length);
+      const stored = f.FILES.store.get(`files/${uploaded.id}/${filename}`);
+      assert.equal(stored.httpMetadata.contentType, type.mime);
+      assert.deepEqual(Buffer.from(stored.bytes), type.bytes);
+      assert.equal(f.DB.sqlite.prepare('SELECT content_type FROM stored_files WHERE id=?').get(uploaded.id).content_type, type.mime);
+      const response = await worker.fetch(new Request(uploaded.url), f.env, {});
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('Content-Type'), type.mime);
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), type.bytes);
+    }
+  }
+});
+
+test('Office allows exactly 20 MiB and structured text allows exactly 5 MiB with oversize uploads rejected before storage', async () => {
+  const f = await fixture();
+  // Raw uploads avoid large base64/JSON copies; release each accepted object before
+  // the next request so the fixture never retains several full-size documents.
+  const payload = new Uint8Array(20 * 1024 * 1024 + 1);
+  for (const type of EXTENDED_TYPES) {
+    const limit = (type.content ? 5 : 20) * 1024 * 1024;
+    const filename = `boundary.${type.ext}`;
+    const accepted = await putFile(f, filename, payload.subarray(0, limit), type.mime);
+    const uploaded = await accepted.json();
+    assert.equal(accepted.status, 201, `${filename}: ${JSON.stringify(uploaded)}`);
+    assert.equal(uploaded.size, limit);
+    assert.equal(f.FILES.store.get(`files/${uploaded.id}/${filename}`).size, limit);
+    assert.equal((await f.request('DELETE', `/api/files/${uploaded.id}`, undefined, f.worker.auth)).status, 200);
+
+    const rejected = await putFile(f, filename, payload.subarray(0, limit + 1), type.mime);
+    assert.equal(rejected.status, 413, filename);
+    assert.match((await rejected.json()).error, new RegExp(`上限为 ${limit / 1024 / 1024} MB`));
+    assert.equal(f.FILES.store.size, 0, filename);
+    assert.equal(f.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM stored_files').get().n, 0, filename);
+  }
+});
+
+test('filename MIME inference and registered browser aliases normalize only matching allowed extensions', async () => {
+  const f = await fixture();
+  const aliases = [
+    ['csv', 'application/vnd.ms-excel', 'text/csv; charset=utf-8'],
+    ['csv', 'text/plain', 'text/csv; charset=utf-8'],
+    ['tsv', 'text/plain', 'text/tab-separated-values; charset=utf-8'],
+    ...['yaml', 'yml'].flatMap(ext => ['text/yaml', 'text/x-yaml', 'application/x-yaml', 'text/plain'].map(alias => [ext, alias, 'application/yaml'])),
+    ['xml', 'text/xml', 'application/xml; charset=utf-8'],
+    ['md', 'text/x-markdown', 'text/markdown; charset=utf-8'],
+    ['md', 'text/plain', 'text/markdown; charset=utf-8'],
+    ['jpg', 'image/jpg', 'image/jpeg'],
+    ['jpeg', 'image/jpg', 'image/jpeg'],
+    ...[...EXTENDED_TYPES, { ext: 'csv', mime: 'text/csv; charset=utf-8' }].flatMap(({ ext, mime }) => ['', 'application/octet-stream'].map(alias => [ext, alias, mime])),
+  ];
+  const bytes = Buffer.from('title: 季度数据\n');
+  for (const [ext, alias, canonical] of aliases) {
+    const filename = `inferred.${ext.toUpperCase()}`;
+    const response = await putFile(f, filename, bytes, alias);
+    const uploaded = await response.json();
+    assert.equal(response.status, 201, `${filename} ${alias}: ${JSON.stringify(uploaded)}`);
+    assert.equal(uploaded.content_type, canonical);
+    const stored = f.FILES.store.get(`files/${uploaded.id}/${filename}`);
+    assert.equal(stored.httpMetadata.contentType, canonical);
+    assert.deepEqual(Buffer.from(stored.bytes), bytes);
+  }
+});
+
+test('JSON aliases normalize before default naming and Data URL comparisons, including filenames requiring cleanup', async () => {
+  const f = await fixture();
+  const yaml = STRUCTURED_TYPES.find(type => type.ext === 'yaml');
+  const xml = STRUCTURED_TYPES.find(type => type.ext === 'xml');
+  const cases = [
+    ...['text/yaml', 'text/x-yaml', 'application/x-yaml'].flatMap(alias => [
+      { body: { content_type: alias, content: yaml.content }, filename: 'file.yaml', type: yaml },
+      { body: { base64: `data:${alias};base64,${yaml.bytes.toString('base64')}` }, filename: 'file.yaml', type: yaml },
+      { body: { content_type: alias, base64: `data:application/yaml;base64,${yaml.bytes.toString('base64')}` }, filename: 'file.yaml', type: yaml },
+      { body: { content_type: 'application/yaml', base64: `data:${alias};base64,${yaml.bytes.toString('base64')}` }, filename: 'file.yaml', type: yaml },
+    ]),
+    { body: { content_type: 'text/xml', content: xml.content }, filename: 'file.xml', type: xml },
+    { body: { base64: `data:text/xml;base64,${xml.bytes.toString('base64')}` }, filename: 'file.xml', type: xml },
+    { body: { content_type: 'text/xml', base64: `data:application/xml;base64,${xml.bytes.toString('base64')}` }, filename: 'file.xml', type: xml },
+    { body: { content_type: 'application/xml', base64: `data:text/xml;base64,${xml.bytes.toString('base64')}` }, filename: 'file.xml', type: xml },
+    { body: { filename: 'folder\\quarterly.yaml', content_type: 'text/plain', base64: `data:text/yaml;base64,${yaml.bytes.toString('base64')}` }, filename: 'quarterly.yaml', type: yaml },
+    ...['image/jpg', 'image/jpeg'].map(mime => ({
+      body: { content_type: mime, base64: `data:${mime === 'image/jpg' ? 'image/jpeg' : 'image/jpg'};base64,AP+A` },
+      filename: 'file.jpg', type: { mime: 'image/jpeg', bytes: Buffer.from([0, 255, 128]) },
+    })),
+    { body: { base64: 'data:image/jpg;base64,AP+A' }, filename: 'file.jpg', type: { mime: 'image/jpeg', bytes: Buffer.from([0, 255, 128]) } },
+    { body: { filename: 'png', content_type: 'image/png', base64: 'AP+A' }, filename: 'png.png', type: { mime: 'image/png', bytes: Buffer.from([0, 255, 128]) } },
+  ];
+  for (const { body, filename, type } of cases) {
+    const result = await f.request('POST', '/api/files', body, f.worker.auth);
+    assert.equal(result.status, 201, JSON.stringify(result.data));
+    assert.equal(result.data.filename, filename);
+    assert.equal(result.data.content_type, type.mime);
+    const response = await worker.fetch(new Request(result.data.url), f.env, {});
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), type.bytes);
+  }
+});
+
+test('unsupported extensions cannot be disguised with supported MIME and conflicting types never reach R2 or D1 storage', async t => {
+  const f = await fixture();
+  const put = t.mock.method(f.FILES, 'put');
+  const forbidden = ['docm', 'xlsm', 'pptm', 'doc', 'xls', 'ppt', 'zip', 'exe', 'js', 'sh'];
+  const cases = [
+    ...forbidden.flatMap(ext => ['', 'application/octet-stream', 'application/pdf', 'image/png'].map(mime => [`blocked.${ext}`, mime])),
+    ['folder\\blocked.EXE', 'image/png'],
+    ['.docm', 'application/pdf'],
+    ['notes.yaml', 'text/html'],
+    ['notes.yml', 'text/xml'],
+    ['notes.xml', 'application/yaml'],
+    ['table.csv', 'application/pdf'],
+    ['table.tsv', 'text/csv'],
+    ['notes.txt', 'text/yaml'],
+    ['notes.txt', 'text/x-markdown'],
+    ['notes.md', 'application/x-yaml'],
+    ['picture.png', 'image/jpg'],
+    ['picture.png', 'application/unknown'],
+    ['report.docx', 'application/zip'],
+  ];
+  for (const [filename, mime] of cases) {
+    const json = await f.request('POST', '/api/files', { filename, content_type: mime, base64: 'aGVsbG8=' }, f.worker.auth);
+    assert.equal(json.status, 400, `JSON ${filename} ${mime}`);
+    const raw = await putFile(f, filename, Buffer.from('hello'), mime);
+    assert.equal(raw.status, 400, `PUT ${filename} ${mime}`);
+    await raw.arrayBuffer();
+    const form = new FormData();
+    form.set('file', new Blob(['hello'], { type: mime }), filename);
+    const multipart = await worker.fetch(new Request('https://board.test/api/files', {
+      method: 'POST', headers: f.worker.auth, body: form,
+    }), f.env, {});
+    assert.equal(multipart.status, 400, `multipart ${filename} ${mime}`);
+    assert.match((await multipart.json()).error, /类型/);
+  }
+  for (const body of [
+    ...OFFICE_TYPES.map(({ ext, mime }) => ({ filename: `binary.${ext}`, content_type: mime, content: 'binary as text' })),
+    { content_type: 'text/html', base64: 'data:image/png;base64,aGVsbG8=' },
+    { content_type: 'text/yaml', base64: 'data:text/xml;base64,aGVsbG8=' },
+    { content_type: 'image/jpg', base64: 'data:image/png;base64,aGVsbG8=' },
+  ]) {
+    assert.equal((await f.request('POST', '/api/files', body, f.worker.auth)).status, 400, JSON.stringify(body));
+  }
+  const unsupported = await f.request('POST', '/api/files', { filename: 'blocked.exe', content: 'hello' }, f.worker.auth);
+  assert.equal(unsupported.status, 400);
+  assert.match(unsupported.data.error, /DOCX\/XLSX\/PPTX/);
+  assert.match(unsupported.data.error, /TSV、YAML、XML/);
+  assert.equal(put.mock.callCount(), 0, 'validation must finish before any R2 write');
+  assert.equal(f.FILES.store.size, 0);
+  assert.equal(f.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM stored_files').get().n, 0);
+});
+
+test('Office and structured file responses force safe downloads while 304 and JSON keep independent semantics without D1', async () => {
+  const f = await fixture();
+  const readEnv = { ...f.env, DB: {
+    prepare() { assert.fail('public R2 hit must not query D1'); },
+    exec() { assert.fail('public R2 hit must not initialize D1'); },
+  } };
+  for (const type of EXTENDED_TYPES) {
+    const result = await f.request('POST', '/api/files', {
+      filename: `季度'报告(1).${type.ext}`, content_type: type.mime, base64: type.bytes.toString('base64'),
+    }, f.worker.auth);
+    assert.equal(result.status, 201);
+    const { url, filename } = result.data;
+    // The memory fixture puts the key in its etag; real R2 httpEtags are ASCII.
+    f.FILES.store.get(`files/${result.data.id}/${filename}`).httpEtag = `"etag-${result.data.id}"`;
+    let etag;
+    for (const init of [{}, { method: 'HEAD' }, { headers: { Range: 'bytes=0-3' } }]) {
+      const response = await worker.fetch(new Request(url, init), readEnv, {});
+      const ranged = !!init.headers?.Range;
+      assert.equal(response.status, ranged ? 206 : 200, type.ext);
+      assert.equal(response.headers.get('Content-Type'), type.mime);
+      assert.equal(response.headers.get('Cache-Control'), IMMUTABLE_CACHE);
+      assert.equal(response.headers.get('Content-Security-Policy'), DOWNLOAD_ONLY_CSP);
+      assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+      assert.equal(response.headers.get('Referrer-Policy'), 'no-referrer');
+      const disposition = /^attachment; filename="([A-Za-z0-9._-]+)"; filename\*=UTF-8''(.+)$/.exec(response.headers.get('Content-Disposition'));
+      assert.ok(disposition, response.headers.get('Content-Disposition'));
+      assert.ok(disposition[1].endsWith(`.${type.ext}`));
+      assert.equal(decodeURIComponent(disposition[2]), filename);
+      assert.match(disposition[2], /%27/);
+      assert.match(disposition[2], /%28/);
+      assert.match(disposition[2], /%29/);
+      assert.doesNotMatch(disposition[2], /['()*]/);
+      etag ||= response.headers.get('ETag');
+      assert.ok(etag);
+      assert.equal(response.headers.get('ETag'), etag);
+      assert.equal(response.headers.get('Content-Length'), String(ranged ? 4 : type.bytes.length));
+      if (ranged) assert.equal(response.headers.get('Content-Range'), `bytes 0-3/${type.bytes.length}`);
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), init.method === 'HEAD' ? Buffer.alloc(0) : ranged ? type.bytes.subarray(0, 4) : type.bytes);
+    }
+    for (const method of ['GET', 'HEAD']) {
+      const unchanged = await worker.fetch(new Request(url, {
+        method, headers: { 'If-None-Match': etag, Range: 'bytes=99999-' },
+      }), readEnv, {});
+      assert.equal(unchanged.status, 304);
+      assert.equal(unchanged.headers.get('Content-Disposition'), null);
+      assert.equal(unchanged.headers.get('Content-Length'), null);
+      assert.equal(unchanged.headers.get('Cache-Control'), IMMUTABLE_CACHE);
+      assert.equal(await unchanged.text(), '');
+      const metadata = await worker.fetch(new Request(`${url}?format=json&download=1`, {
+        method, headers: { 'If-None-Match': etag, Range: 'bytes=0-3' },
+      }), readEnv, {});
+      assert.equal(metadata.status, 200);
+      assert.equal(metadata.headers.get('Cache-Control'), 'no-store');
+      assert.equal(metadata.headers.get('Content-Disposition'), null);
+      assert.equal(metadata.headers.get('ETag'), null);
+      if (method === 'GET') {
+        const data = await metadata.json();
+        assert.equal(data.file.content_type, type.mime);
+        if (type.content) assert.equal(data.file.content, type.content);
+        else assert.equal(Object.hasOwn(data.file, 'content'), false);
+      } else {
+        assert.equal(await metadata.text(), '');
+      }
+    }
+  }
+});
+
+test('existing HTML/SVG CSP and PDF/image/media inline behavior remain compatible with explicit downloads', async () => {
+  const f = await fixture();
+  for (const [ext, mime, csp] of [
+    ['html', 'text/html; charset=utf-8', /sandbox allow-scripts allow-forms allow-popups/],
+    ['svg', 'image/svg+xml', /^default-src 'none'; style-src 'unsafe-inline'; img-src data:;$/],
+    ['pdf', 'application/pdf', null],
+    ['png', 'image/png', null],
+    ['mp4', 'video/mp4', null],
+    ['mp3', 'audio/mpeg', null],
+  ]) {
+    const response = await putFile(f, `existing.${ext}`, Buffer.from('unchanged bytes'), mime);
+    assert.equal(response.status, 201);
+    const { url } = await response.json();
+    for (const query of ['', '?download=1']) {
+      const served = await worker.fetch(new Request(url + query), f.env, {});
+      assert.equal(served.status, 200);
+      assert.ok(served.headers.get('Content-Disposition').startsWith(query ? 'attachment; ' : 'inline; '));
+      if (csp) assert.match(served.headers.get('Content-Security-Policy'), csp);
+      else assert.equal(served.headers.get('Content-Security-Policy'), null);
+      assert.equal(await served.text(), 'unchanged bytes');
+    }
+  }
+});
+
 test('JSON media uploads infer MIME from filename or Data URL without defaulting to HTML', async () => {
   const f = await fixture();
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNIWPDgPwAGJALgx/BMsgAAAABJRU5ErkJggg==', 'base64');
@@ -468,4 +759,90 @@ test('serveFile supports Range 206/416, HEAD without stream, If-None-Match 304 (
   assert.equal((await worker.fetch(new Request('https://board.test/api/files'), f.env, {})).status, 401);
   assert.equal((await worker.fetch(new Request('https://board.test/api/files', { method: 'HEAD' }), f.env, {})).status, 401);
   assert.equal((await worker.fetch(new Request(`https://board.test/api/files/${uploaded.id}`, { method: 'DELETE' }), f.env, {})).status, 401);
+});
+
+test('long filenames validate full extension before stem truncation and extensionless ms-excel MIME is rejected', async () => {
+  const f = await fixture();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const b64 = Buffer.from(pngBytes).toString('base64');
+
+  // Valid extension past 120 chars preserves .png and trims only the stem.
+  const longValidName = `${'a'.repeat(117)}.png`;
+  const longPut = await worker.fetch(new Request(`https://board.test/api/files/${encodeURIComponent(longValidName)}`, {
+    method: 'PUT',
+    headers: { ...f.worker.auth, 'Content-Type': 'image/png' },
+    body: pngBytes,
+  }), f.env, {});
+  assert.equal(longPut.status, 201);
+  const longPutData = await longPut.json();
+  assert.ok(longPutData.filename.endsWith('.png'));
+  assert.ok(longPutData.filename.length <= 120);
+  assert.equal(longPutData.content_type, 'image/png');
+
+  const countBefore = f.FILES.store.size;
+  const rowsBefore = f.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM stored_files').get().n;
+
+  // Forbidden extension past 120 chars (and trailing dot variant) must be rejected across PUT, JSON, and multipart.
+  for (const badName of [`${'a'.repeat(120)}.exe`, `${'a'.repeat(120)}.exe.`, `${'b'.repeat(120)}.docm`]) {
+    const putBad = await worker.fetch(new Request(`https://board.test/api/files/${encodeURIComponent(badName)}`, {
+      method: 'PUT',
+      headers: { ...f.worker.auth, 'Content-Type': 'application/pdf' },
+      body: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+    }), f.env, {});
+    assert.equal(putBad.status, 400, badName);
+
+    const jsonBad = await f.request('POST', '/api/files', {
+      filename: badName,
+      content_type: 'application/pdf',
+      base64: b64,
+    }, f.worker.auth);
+    assert.equal(jsonBad.status, 400, badName);
+
+    const form = new FormData();
+    form.append('file', new File([pngBytes], badName, { type: 'application/pdf' }));
+    const mpBad = await worker.fetch(new Request('https://board.test/api/files', {
+      method: 'POST',
+      headers: f.worker.auth,
+      body: form,
+    }), f.env, {});
+    assert.equal(mpBad.status, 400, badName);
+  }
+
+  // Extensionless application/vnd.ms-excel must NOT normalize to CSV; only .csv may use that alias.
+  for (const body of [
+    { filename: 'legacy', content_type: 'application/vnd.ms-excel', base64: b64 },
+    { base64: `data:application/vnd.ms-excel;base64,${b64}` },
+  ]) {
+    const res = await f.request('POST', '/api/files', body, f.worker.auth);
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  const putMsExcel = await worker.fetch(new Request('https://board.test/api/files/legacy', {
+    method: 'PUT',
+    headers: { ...f.worker.auth, 'Content-Type': 'application/vnd.ms-excel' },
+    body: pngBytes,
+  }), f.env, {});
+  assert.equal(putMsExcel.status, 400);
+
+  assert.equal(f.FILES.store.size, countBefore);
+  assert.equal(f.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM stored_files').get().n, rowsBefore);
+});
+
+test('frontend file helpers keep external presigned download URLs untouched and classify Office/text accurately', async t => {
+  const prevLocation = globalThis.location;
+  globalThis.location = { origin: 'https://board.test' };
+  t.after(() => { globalThis.location = prevLocation; });
+
+  const { downloadFileUrl, fileCategory, fileTypeLabel, filePreviewMode } = await import('../web/files-ui.js');
+  const r2Url = 'https://agent-whiteboard-api.penzibdc.workers.dev/api/files/f_0123456789abcdef0123/model.xlsx';
+  assert.equal(downloadFileUrl(r2Url), `${r2Url}?download=1`);
+
+  const presigned = 'https://bucket.s3.amazonaws.com/model.xlsx?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef';
+  assert.equal(downloadFileUrl(presigned), presigned);
+
+  assert.equal(fileCategory('', 'report.docx'), 'office');
+  assert.equal(fileTypeLabel('', 'report.docx'), 'DOCX');
+  assert.equal(filePreviewMode('', 'report.docx'), 'download');
+  assert.equal(fileCategory('application/yaml', 'config.yml'), 'text');
+  assert.equal(fileTypeLabel('application/yaml', 'config.yml'), 'YAML');
+  assert.equal(filePreviewMode('application/yaml', 'config.yml'), 'text');
 });

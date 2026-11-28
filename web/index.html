@@ -245,7 +245,7 @@
                 <summary class="tool-button">上传档案</summary>
                 <form id="uploadFileForm" class="stack tool-form upload-file-form">
                   <div class="form-row-two">
-                    <label>选择文件（HTML、图片、音视频、PDF 等）<input name="file" type="file" required></label>
+                    <label>选择文件（网页、媒体、PDF、Office 或文本数据）<input name="file" type="file" accept=".html,.htm,.md,.txt,.json,.csv,.tsv,.yaml,.yml,.xml,.svg,.png,.jpg,.jpeg,.webp,.gif,.avif,.mp4,.webm,.mov,.mp3,.wav,.ogg,.m4a,.pdf,.docx,.xlsx,.pptx" aria-describedby="uploadFileHint" required></label>
                     <label>档案名称（可选，默认文件名）<input name="title" maxlength="200" placeholder="例如：市场分析报告 v1"></label>
                   </div>
                   <div class="form-row-two">
@@ -257,6 +257,7 @@
                     </select></label>
                     <label>关联任务（可选）<select id="uploadFileTask" name="task_id"><option value="">不关联任务（独立档案）</option></select></label>
                   </div>
+                  <p id="uploadFileHint" class="muted">支持 HTML、图片、音视频、PDF、Office（DOCX/XLSX/PPTX）及文本数据（MD/TXT/JSON/CSV/TSV/YAML/XML）。上传到 R2 后将生成免鉴权公开链接，请勿上传未授权公开的私有资料。</p>
                   <p id="uploadFileError" class="error" role="alert"></p>
                   <div class="form-footer">
                     <button class="primary" type="submit">上传到 R2</button>

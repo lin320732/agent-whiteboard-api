@@ -1126,7 +1126,7 @@ textarea { resize: vertical; line-height: 1.55; }
 .file-type-badge { background: var(--info-soft); color: var(--info); font-size: 11px; }
 .file-card-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--ink-muted); }
 .file-task-link { padding: 2px 6px; font-size: 12px; }
-.file-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex-shrink: 0; }
+.file-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex-shrink: 0; max-width: 100%; }
 .file-open-btn { text-decoration: none; }
 .file-open-btn:hover { text-decoration: none; }
 .file-delete-confirm { flex: 1 1 100%; margin: 4px 0 0; }
@@ -1247,6 +1247,7 @@ textarea { resize: vertical; line-height: 1.55; }
 }
 .task-file-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 9px 11px;
@@ -1264,10 +1265,10 @@ textarea { resize: vertical; line-height: 1.55; }
   flex-shrink: 0;
 }
 .task-file-badge { flex-shrink: 0; }
-.task-file-info { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.task-file-info { display: grid; gap: 2px; min-width: 0; flex: 1 1 100px; }
 .task-file-info strong { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-file-info small { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.task-file-ops { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.task-file-ops { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; flex-shrink: 0; max-width: 100%; }
 .task-file-ops a, .task-file-ops button { padding: 4px 6px; font-size: 12px; }
 
 /* ---- 全站共用页内预览弹层 ---- */
@@ -1306,7 +1307,7 @@ body.has-modal { overflow: hidden; }
 .preview-head-left { display: grid; gap: 2px; min-width: 0; }
 .preview-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .preview-title-row h3 { font-size: 15px; overflow-wrap: anywhere; }
-.preview-meta { font-size: 12px; }
+.preview-meta { font-size: 12px; overflow-wrap: anywhere; }
 .preview-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .preview-body {
   flex: 1;
@@ -1355,7 +1356,11 @@ body.has-modal { overflow: hidden; }
   word-break: break-word;
   background: var(--surface);
 }
-.preview-fallback { padding: 36px 20px; text-align: center; }
+.preview-fallback { padding: 36px 20px; text-align: center; max-width: 100%; min-width: 0; }
+.preview-file-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; margin: 20px 0 0; text-align: left; font-size: 13px; }
+.preview-file-meta dt { color: var(--ink-muted); }
+.preview-file-meta dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.preview-file-meta .file-task-link { white-space: normal; text-align: left; }
 
 .task-column, .detail-column, .outcome-index, .outcome-reader {
   background: var(--surface);

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import board from "../src/board.js";
+import worker from "../src/index.js";
+import { fixture } from "./helpers.mjs";
 
 test("board proxies /api to the bound API and forwards cookies without cache", async () => {
   let received;
@@ -66,6 +68,73 @@ test("board proxies /api to the bound API and forwards cookies without cache", a
   assert.equal(seenMethod, "HEAD");
   assert.equal(headRes.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
   assert.equal(await headRes.text(), "");
+});
+
+test("board preserves DOCX attachment security, immutable caching and binary JSON metadata through the API binding", async () => {
+  const f = await fixture();
+  const mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x80, 0x01]);
+  const uploaded = await f.request('POST', '/api/files', {
+    filename: '季度报告.docx', content_type: mime, base64: bytes.toString('base64'),
+  }, f.worker.auth);
+  assert.equal(uploaded.status, 201);
+  // Keep the Chinese filename while modeling R2's ASCII etag, rather than the
+  // memory fixture's key-based etag which cannot be serialized as an HTTP header.
+  f.FILES.store.get(`files/${uploaded.data.id}/${uploaded.data.filename}`).httpEtag = `"etag-${uploaded.data.id}"`;
+  const url = 'https://board.example.test' + uploaded.data.path;
+  let forwarded;
+  const env = {
+    API: { async fetch(request) {
+      forwarded = request;
+      return worker.fetch(request, f.env, {});
+    } },
+    ASSETS: { async fetch() { assert.fail('file requests must not reach static assets'); } },
+  };
+  let etag;
+  for (const init of [{}, { method: 'HEAD' }, { headers: { Range: 'bytes=0-3' } }]) {
+    const response = await board.fetch(new Request(url, init), env);
+    const ranged = !!init.headers?.Range;
+    assert.equal(forwarded.method, init.method || 'GET');
+    assert.equal(forwarded.headers.get('Range'), init.headers?.Range || null);
+    assert.equal(response.status, ranged ? 206 : 200);
+    assert.equal(response.headers.get('Content-Type'), mime);
+    assert.match(response.headers.get('Content-Disposition'), /^attachment; filename="[A-Za-z0-9._-]+\.docx"; filename\*=UTF-8''/);
+    assert.equal(decodeURIComponent(response.headers.get('Content-Disposition').split("filename*=UTF-8''")[1]), uploaded.data.filename);
+    assert.equal(response.headers.get('Content-Security-Policy'), "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(response.headers.get('Referrer-Policy'), 'no-referrer');
+    assert.equal(response.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+    assert.equal(response.headers.get('Content-Length'), String(ranged ? 4 : bytes.length));
+    if (ranged) assert.equal(response.headers.get('Content-Range'), `bytes 0-3/${bytes.length}`);
+    etag ||= response.headers.get('ETag');
+    assert.ok(etag);
+    assert.equal(response.headers.get('ETag'), etag);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), init.method === 'HEAD' ? Buffer.alloc(0) : ranged ? bytes.subarray(0, 4) : bytes);
+  }
+  const unchanged = await board.fetch(new Request(url, { headers: { 'If-None-Match': etag } }), env);
+  assert.equal(unchanged.status, 304);
+  assert.equal(unchanged.headers.get('Content-Disposition'), null);
+  assert.equal(unchanged.headers.get('Content-Length'), null);
+  assert.equal(unchanged.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+  assert.equal(await unchanged.text(), '');
+  for (const method of ['GET', 'HEAD']) {
+    const response = await board.fetch(new Request(url + '?format=json', {
+      method, headers: { 'If-None-Match': etag, Range: 'bytes=0-3' },
+    }), env);
+    assert.equal(forwarded.method, method);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Content-Disposition'), null);
+    assert.equal(response.headers.get('ETag'), null);
+    if (method === 'GET') {
+      const data = await response.json();
+      assert.equal(data.file.content_type, mime);
+      assert.equal(data.file.size, bytes.length);
+      assert.equal(Object.hasOwn(data.file, 'content'), false);
+    } else {
+      assert.equal(await response.text(), '');
+    }
+  }
 });
 
 test("board static content is served with script protections", async () => {
