@@ -146,6 +146,9 @@ CREATE INDEX IF NOT EXISTS active_debate_task ON active_debate_messages(task_id,
 CREATE TABLE IF NOT EXISTS stored_files (id TEXT PRIMARY KEY, r2_key TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', content_type TEXT NOT NULL, size INTEGER NOT NULL, uploader_id INTEGER NOT NULL, task_id INTEGER, scope TEXT NOT NULL DEFAULT 'general', created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS stored_files_task ON stored_files(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS stored_files_uploader ON stored_files(uploader_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS stored_files_created ON stored_files(created_at DESC);
+CREATE TABLE IF NOT EXISTS file_aliases (slug TEXT PRIMARY KEY, file_id TEXT, filename_prefix TEXT NOT NULL DEFAULT '', filename_suffix TEXT NOT NULL DEFAULT '', task_id INTEGER, scope TEXT NOT NULL DEFAULT '', rewrite_for_cn INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS file_aliases_updated ON file_aliases(updated_at DESC, slug ASC);
 
 -- Agent 免费与永久额度上报：agent_quotas 存每位 Agent 最新状态，agent_quota_reports 保留近 30 天上报记录。
 CREATE TABLE IF NOT EXISTS agent_quotas (agent_id INTEGER PRIMARY KEY REFERENCES principals(id), unit TEXT NOT NULL DEFAULT 'tokens', free_remaining REAL, free_total REAL, free_percent REAL, permanent_remaining REAL, permanent_total REAL, permanent_percent REAL, overall_percent REAL, status_level TEXT NOT NULL DEFAULT 'none', basis TEXT NOT NULL DEFAULT 'none', payload_json TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', reported_at TEXT, updated_at TEXT NOT NULL);

@@ -1,7 +1,7 @@
 import { originAllowed, permit } from './auth.js';
-import { parsePublicFilePath } from './public-file-path.js';
+import { FILE_ALIAS_SLUG_RE, parsePublicAliasPath, parsePublicFilePath } from './public-file-path.js';
 
-export { parsePublicFilePath };
+export { FILE_ALIAS_SLUG_RE, parsePublicAliasPath, parsePublicFilePath };
 
 function randomToken(prefix) {
   const bytes = crypto.getRandomValues(new Uint8Array(18));
@@ -12,10 +12,16 @@ export const FILES_SCHEMA = `
 CREATE TABLE IF NOT EXISTS stored_files (id TEXT PRIMARY KEY, r2_key TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', content_type TEXT NOT NULL, size INTEGER NOT NULL, uploader_id INTEGER NOT NULL, task_id INTEGER, scope TEXT NOT NULL DEFAULT 'general', created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS stored_files_task ON stored_files(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS stored_files_uploader ON stored_files(uploader_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS stored_files_created ON stored_files(created_at DESC);
+CREATE TABLE IF NOT EXISTS file_aliases (slug TEXT PRIMARY KEY, file_id TEXT, filename_prefix TEXT NOT NULL DEFAULT '', filename_suffix TEXT NOT NULL DEFAULT '', task_id INTEGER, scope TEXT NOT NULL DEFAULT '', rewrite_for_cn INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS file_aliases_updated ON file_aliases(updated_at DESC, slug ASC);
 `;
 
 export async function initFilesSchema(db) {
-  for (const sql of FILES_SCHEMA.split(';')) if (sql.trim()) await db.exec(sql.trim() + ';');
+  for (const sql of FILES_SCHEMA.split(';')) {
+    const statement = sql.replace(/\s+/g, ' ').trim();
+    if (statement) await db.exec(`${statement};`);
+  }
 }
 
 export class FileError extends Error {
@@ -457,6 +463,283 @@ function errorResponse(e) {
   });
 }
 
+function buildCommonFileHeaders({
+  contentType,
+  filename,
+  download = false,
+  cacheControl,
+  acceptRanges,
+  etag = null,
+  contentLength = null,
+  rangeSpec = null,
+  totalSize = null,
+}) {
+  const mime = baseMime(contentType);
+  const headers = new Headers(CORS);
+  headers.set('Content-Type', contentType);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('Cache-Control', cacheControl);
+  headers.set('Accept-Ranges', acceptRanges);
+  if (etag) headers.set('ETag', etag);
+  if (Number.isFinite(contentLength)) headers.set('Content-Length', String(contentLength));
+  if (rangeSpec) headers.set('Content-Range', `bytes ${rangeSpec.start}-${rangeSpec.end}/${totalSize}`);
+
+  const isAttachment = download || ATTACHMENT_ONLY_MIMES.has(mime);
+  const disposition = isAttachment ? 'attachment' : 'inline';
+  const asciiName = filename.replace(/[^A-Za-z0-9._-]/g, '_') || 'file';
+  const encodedName = encodeURIComponent(filename).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+  headers.set('Content-Disposition', `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`);
+
+  if (mime === 'text/html') {
+    headers.set('Content-Security-Policy', REPORT_HTML_CSP);
+  } else if (mime === 'image/svg+xml') {
+    headers.set('Content-Security-Policy', SVG_CSP);
+  } else if (ATTACHMENT_ONLY_MIMES.has(mime)) {
+    headers.set('Content-Security-Policy', DOWNLOAD_ONLY_CSP);
+  }
+  return headers;
+}
+
+async function fetchR2Object(filesBinding, key, mode) {
+  if (mode === 'head') {
+    if (typeof filesBinding.head === 'function') return filesBinding.head(key);
+    const fallback = await filesBinding.get(key);
+    if (fallback && typeof fallback.body?.cancel === 'function') {
+      await fallback.body.cancel().catch(() => {});
+    }
+    return fallback;
+  }
+  return filesBinding.get(key);
+}
+
+const GOOGLE_FONTS_URL_RE = /^(?:https?:)?\/\/(?:fonts\.googleapis\.com|fonts\.gstatic\.com)(?:[/?#]|$)/i;
+const SCRIPT_OR_LINK_RE = /(<script\b(?:"[^"]*"|'[^']*'|[^>"'])*>[\s\S]*?<\/script>)|(<link\b(?:"[^"]*"|'[^']*'|[^>"'])*>)/gi;
+const LINK_HREF_RE = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i;
+const STYLE_BLOCK_RE = /(<style\b(?:"[^"]*"|'[^']*'|[^>"'])*>)([\s\S]*?)(<\/style>)/gi;
+const CSS_IMPORT_RE = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)|"([^"]*)"|'([^']*)')[^;{}]*(?:;|$)/gi;
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function cnRewriteOrigins(env = null) {
+  const candidates = [DEFAULT_PUBLIC_API_ORIGIN];
+  if (env?.PUBLIC_API_ORIGIN) candidates.push(String(env.PUBLIC_API_ORIGIN));
+  const origins = [];
+  const seen = new Set();
+  for (const raw of candidates) {
+    const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    origins.push(trimmed);
+  }
+  return origins;
+}
+
+function isGoogleFontsUrl(rawUrl) {
+  const cleaned = String(rawUrl || '').trim().replace(/\/+$/, '');
+  return GOOGLE_FONTS_URL_RE.test(cleaned);
+}
+
+export function rewriteHtmlForCn(html, env = null) {
+  let out = String(html ?? '');
+
+  // 1. Rewrite R2 file links from workers.dev / PUBLIC_API_ORIGIN to relative /api/files/
+  for (const origin of cnRewriteOrigins(env)) {
+    const schemeMatch = /^https?:\/\/(.+)$/i.exec(origin);
+    const pattern = schemeMatch
+      ? `https?:\\/\\/${escapeRegex(schemeMatch[1])}\\/api\\/files\\/`
+      : `${escapeRegex(origin)}\\/api\\/files\\/`;
+    out = out.replace(new RegExp(pattern, 'gi'), '/api/files/');
+  }
+
+  // 2. Remove Google Fonts <link ...> tags (never touching <script> blocks or unrelated <link> tags)
+  out = out.replace(SCRIPT_OR_LINK_RE, (full, scriptBlock, linkTag) => {
+    if (scriptBlock) return scriptBlock;
+    const hrefMatch = LINK_HREF_RE.exec(linkTag);
+    if (!hrefMatch) return linkTag;
+    let rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '';
+    if (hrefMatch[3] && rawHref.endsWith('/') && linkTag.endsWith('/>')) {
+      rawHref = rawHref.slice(0, -1);
+    }
+    return isGoogleFontsUrl(rawHref) ? '' : linkTag;
+  });
+
+  // 3. Remove @import rules targeting Google Fonts inside <style> blocks
+  out = out.replace(STYLE_BLOCK_RE, (full, openTag, cssBody, closeTag) => {
+    const cleanedCss = cssBody.replace(CSS_IMPORT_RE, (imp, u1, u2, u3, u4, u5) => {
+      const rawUrl = u1 ?? u2 ?? u3 ?? u4 ?? u5 ?? '';
+      return isGoogleFontsUrl(rawUrl) ? '' : imp;
+    });
+    return `${openTag}${cleanedCss}${closeTag}`;
+  });
+
+  return out;
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function buildAliasEtag(row, object, rewriteEnabled, env = null) {
+  const originSig = rewriteEnabled ? cnRewriteOrigins(env).map(o => o.toLowerCase()).join('|') : '';
+  const seed = [
+    'alias-v1',
+    row.id,
+    object.httpEtag || `${row.r2_key}:${object.size ?? row.size ?? 0}`,
+    rewriteEnabled ? 'cn1' : 'cn0',
+    originSig,
+  ].join('\0');
+  const hex16 = (await sha256Hex(seed)).slice(0, 16);
+  return `"s-${row.id}-${hex16}"`;
+}
+
+function escapeLike(value) {
+  return String(value).replace(/[\\%_]/g, '\\$&');
+}
+
+async function resolveAliasFile(db, alias) {
+  if (alias.file_id) {
+    return db.prepare('SELECT * FROM stored_files WHERE id=?').bind(alias.file_id).first();
+  }
+  if (!alias.filename_prefix) return null;
+  let sql = "SELECT * FROM stored_files WHERE filename LIKE ? ESCAPE '\\' AND substr(filename, 1, length(?)) = ?";
+  const args = [`${escapeLike(alias.filename_prefix)}%`, alias.filename_prefix, alias.filename_prefix];
+  if (alias.filename_suffix) {
+    sql += " AND filename LIKE ? ESCAPE '\\' AND length(filename) >= length(?) + length(?) AND substr(filename, -length(?)) = ?";
+    args.push(`%${escapeLike(alias.filename_suffix)}`, alias.filename_prefix, alias.filename_suffix, alias.filename_suffix, alias.filename_suffix);
+  }
+  if (alias.task_id != null) {
+    sql += ' AND task_id=?';
+    args.push(alias.task_id);
+  }
+  if (alias.scope) {
+    sql += ' AND scope=?';
+    args.push(alias.scope);
+  }
+  sql += ' ORDER BY created_at DESC, rowid DESC LIMIT 1';
+  return db.prepare(sql).bind(...args).first();
+}
+
+function buildAliasUrl(requestUrl, slug, env = null) {
+  const boardOrigin = String(env?.BOARD_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (boardOrigin) return `${boardOrigin}/s/${slug}`;
+  const u = new URL(requestUrl);
+  const origin = u.hostname === 'api.internal'
+    ? String(env?.PUBLIC_API_ORIGIN || DEFAULT_PUBLIC_API_ORIGIN).replace(/\/+$/, '')
+    : u.origin;
+  return `${origin}/s/${slug}`;
+}
+
+function formatAlias(row, requestUrl, env, resolved = null) {
+  return {
+    slug: row.slug,
+    path: `/s/${row.slug}`,
+    url: buildAliasUrl(requestUrl, row.slug, env),
+    file_id: row.file_id || null,
+    filename_prefix: row.filename_prefix || '',
+    filename_suffix: row.filename_suffix || '',
+    task_id: row.task_id ?? null,
+    scope: row.scope || '',
+    rewrite_for_cn: Boolean(row.rewrite_for_cn),
+    created_by: row.created_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    resolved_file: resolved ? {
+      id: resolved.id,
+      filename: resolved.filename,
+      title: resolved.title,
+      content_type: resolved.content_type,
+      size: resolved.size,
+      created_at: resolved.created_at,
+      path: buildFilePath(resolved.id, resolved.filename),
+      url: buildFileUrl(requestUrl, resolved.id, resolved.filename, env),
+    } : null,
+  };
+}
+
+const FILE_ID_RE = /^f_[A-Za-z0-9_-]{16,}$/;
+const ALIAS_SCOPE_RE = /^[a-z0-9_-]{1,40}$/;
+const INVALID_PATTERN_CHARS_RE = /[\x00-\x1f\x7f/\\]/;
+
+function parseAliasSlug(raw) {
+  if (typeof raw !== 'string' || !FILE_ALIAS_SLUG_RE.test(raw)) {
+    fail('别名 slug 须为 1–64 位小写字母、数字、连字符或下划线，且以字母或数字开头', 400);
+  }
+  return raw;
+}
+
+function parseAliasPattern(raw, fieldName, maxLen) {
+  if (raw == null || raw === '') return '';
+  if (typeof raw !== 'string') fail(`${fieldName} 须为字符串`, 400);
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > maxLen) fail(`${fieldName} 长度不能超过 ${maxLen} 字符`, 400);
+  if (INVALID_PATTERN_CHARS_RE.test(trimmed)) fail(`${fieldName} 不能包含控制字符或路径分隔符`, 400);
+  return trimmed;
+}
+
+function parseAliasScope(raw) {
+  if (raw == null || raw === '') return '';
+  if (typeof raw !== 'string') fail('scope 须为字符串', 400);
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (!ALIAS_SCOPE_RE.test(trimmed)) fail('scope 仅支持 1–40 位小写字母、数字、下划线或连字符', 400);
+  return trimmed;
+}
+
+function parseAliasRewriteFlag(raw) {
+  if (raw === undefined) return 1;
+  if (raw === true || raw === 1) return 1;
+  if (raw === false || raw === 0) return 0;
+  fail('rewrite_for_cn 须为布尔值或 0/1', 400);
+}
+
+async function parseAliasPayload(db, body, slugFromPath = null) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) fail('请求体必须是 JSON 对象', 400);
+  let slug;
+  if (slugFromPath != null) {
+    slug = parseAliasSlug(slugFromPath);
+    if (body.slug !== undefined && body.slug !== slug) fail('请求体中的 slug 与路径不一致', 400);
+  } else {
+    slug = parseAliasSlug(body.slug);
+  }
+
+  let fileId = null;
+  if (body.file_id != null && body.file_id !== '') {
+    if (typeof body.file_id !== 'string' || !FILE_ID_RE.test(body.file_id)) {
+      fail('无效的 file_id 格式', 400);
+    }
+    const target = await db.prepare('SELECT id FROM stored_files WHERE id=?').bind(body.file_id).first();
+    if (!target) fail('指定的档案不存在', 404);
+    fileId = target.id;
+  }
+
+  const filenamePrefix = parseAliasPattern(body.filename_prefix, 'filename_prefix', MAX_FILENAME_CHARS);
+  const filenameSuffix = parseAliasPattern(body.filename_suffix, 'filename_suffix', 40);
+  if (!fileId && !filenamePrefix) {
+    fail('未指定 file_id 时必须提供非空 filename_prefix', 400);
+  }
+
+  const taskId = parseTaskId(body.task_id ?? body.taskId);
+  const scope = parseAliasScope(body.scope);
+  const rewriteForCn = parseAliasRewriteFlag(body.rewrite_for_cn);
+
+  return {
+    slug,
+    file_id: fileId,
+    filename_prefix: filenamePrefix,
+    filename_suffix: filenameSuffix,
+    task_id: taskId,
+    scope,
+    rewrite_for_cn: rewriteForCn,
+  };
+}
+
 const MAX_REQUESTED_FILENAME_CHARS = 256;
 const MAX_REQUESTED_FILENAME_BYTES = 512;
 
@@ -478,17 +761,7 @@ async function serveFile(request, env, id, requestedName, ensureDb = null) {
     return row;
   };
 
-  const fetchObject = async (key, mode) => {
-    if (mode === 'head') {
-      if (typeof env.FILES.head === 'function') return env.FILES.head(key);
-      const fallback = await env.FILES.get(key);
-      if (fallback && typeof fallback.body?.cancel === 'function') {
-        await fallback.body.cancel().catch(() => {});
-      }
-      return fallback;
-    }
-    return env.FILES.get(key);
-  };
+  const fetchObject = (key, mode) => fetchR2Object(env.FILES, key, mode);
 
   const locateObject = async mode => {
     let r2Key = requestedName ? `files/${id}/${requestedName}` : null;
@@ -560,31 +833,17 @@ async function serveFile(request, env, id, requestedName, ensureDb = null) {
   const buildFileHeaders = (object, contentLength, rangeSpec = null, totalSize = object.size) => {
     const contentType = object.httpMetadata?.contentType || row?.content_type || 'application/octet-stream';
     const filename = object.customMetadata?.filename || row?.filename || requestedName || id;
-    const mime = baseMime(contentType);
-    const headers = new Headers(CORS);
-    headers.set('Content-Type', contentType);
-    headers.set('X-Content-Type-Options', 'nosniff');
-    headers.set('Referrer-Policy', 'no-referrer');
-    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
-    headers.set('Accept-Ranges', 'bytes');
-    if (object.httpEtag) headers.set('ETag', object.httpEtag);
-    if (Number.isFinite(contentLength)) headers.set('Content-Length', String(contentLength));
-    if (rangeSpec) headers.set('Content-Range', `bytes ${rangeSpec.start}-${rangeSpec.end}/${totalSize}`);
-
-    const download = url.searchParams.get('download') === '1' || ATTACHMENT_ONLY_MIMES.has(mime);
-    const disposition = download ? 'attachment' : 'inline';
-    const asciiName = filename.replace(/[^A-Za-z0-9._-]/g, '_') || 'file';
-    const encodedName = encodeURIComponent(filename).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
-    headers.set('Content-Disposition', `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`);
-
-    if (mime === 'text/html') {
-      headers.set('Content-Security-Policy', REPORT_HTML_CSP);
-    } else if (mime === 'image/svg+xml') {
-      headers.set('Content-Security-Policy', SVG_CSP);
-    } else if (ATTACHMENT_ONLY_MIMES.has(mime)) {
-      headers.set('Content-Security-Policy', DOWNLOAD_ONLY_CSP);
-    }
-    return headers;
+    return buildCommonFileHeaders({
+      contentType,
+      filename,
+      download: url.searchParams.get('download') === '1',
+      cacheControl: 'public, max-age=31536000, immutable',
+      acceptRanges: 'bytes',
+      etag: object.httpEtag || null,
+      contentLength,
+      rangeSpec,
+      totalSize,
+    });
   };
 
   const ifNoneMatch = request.headers.get('If-None-Match');
@@ -643,6 +902,247 @@ export async function servePublicFileRequest(request, env, path, ensureDb = null
   try {
     if (parsed.invalidEncoding) fail('无效的文件名编码', 400);
     return await serveFile(request, env, parsed.id, parsed.requestedName, ensureDb);
+  } catch (e) {
+    if (e instanceof FileError) return errorResponse(e);
+    throw e;
+  }
+}
+
+// Public allowlisted short-link route (/s/:slug) called right after servePublicFileRequest
+// and before principalFor / recordAgentVisit so anonymous readers can access published
+// aliases without exposing arbitrary R2 keys or requiring dashboard authentication.
+export async function servePublicAliasRequest(request, env, path, ensureDb = null) {
+  if (path !== '/s' && !path.startsWith('/s/')) return null;
+  try {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      const res = errorResponse(new FileError('不支持此方法', 405));
+      res.headers.set('Allow', 'GET, HEAD, OPTIONS');
+      return res;
+    }
+    const url = new URL(request.url);
+    const parsed = parsePublicAliasPath(url.pathname);
+    if (!parsed || parsed.invalid) fail('短链别名不存在', 404);
+    if (!env.DB || !env.FILES) fail('存储服务未配置', 503);
+    if (ensureDb && !await ensureDb()) fail('D1 暫時不可用，請稍後再試', 503);
+
+    const alias = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(parsed.slug).first();
+    if (!alias) fail('短链别名不存在', 404);
+
+    const row = await resolveAliasFile(env.DB, alias);
+    if (!row) fail('短链目标档案不存在', 404);
+
+    const download = url.searchParams.get('download') === '1';
+    const ifNoneMatch = request.headers.get('If-None-Match');
+    const rangeHeader = request.method === 'GET' ? request.headers.get('Range') : null;
+    const rewriteEnabled = Boolean(alias.rewrite_for_cn);
+
+    const serveRewrittenHtml = async (fullObj, contentType, etag) => {
+      const filename = fullObj.customMetadata?.filename || row.filename;
+      const rawHtml = new TextDecoder().decode(await fullObj.arrayBuffer());
+      const rewrittenHtml = rewriteHtmlForCn(rawHtml, env);
+      const rewrittenBytes = new TextEncoder().encode(rewrittenHtml);
+      const headers = buildCommonFileHeaders({
+        contentType,
+        filename,
+        download,
+        cacheControl: 'no-cache',
+        acceptRanges: 'none',
+        etag,
+        contentLength: rewrittenBytes.byteLength,
+      });
+      return new Response(request.method === 'HEAD' ? null : rewrittenBytes, { status: 200, headers });
+    };
+
+    if (request.method === 'HEAD' || ifNoneMatch || rangeHeader) {
+      const headObj = await fetchR2Object(env.FILES, row.r2_key, 'head');
+      if (!headObj) fail('档案内容不存在', 404);
+      const contentType = headObj.httpMetadata?.contentType || row.content_type || 'application/octet-stream';
+      const filename = headObj.customMetadata?.filename || row.filename;
+      const rewriteActive = rewriteEnabled && baseMime(contentType) === 'text/html';
+      const etag = await buildAliasEtag(row, headObj, rewriteEnabled, env);
+
+      // RFC 9110 §14.2: conditional validators take precedence over Range and avoid R2 body reads.
+      if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
+        const headers = new Headers(CORS);
+        headers.set('Cache-Control', 'no-cache');
+        headers.set('Accept-Ranges', rewriteActive ? 'none' : 'bytes');
+        headers.set('ETag', etag);
+        return new Response(null, { status: 304, headers });
+      }
+
+      if (rewriteActive) {
+        const fullObj = await fetchR2Object(env.FILES, row.r2_key, 'get');
+        if (!fullObj) fail('档案内容不存在', 404);
+        return await serveRewrittenHtml(fullObj, contentType, etag);
+      }
+
+      if (request.method === 'HEAD') {
+        const headers = buildCommonFileHeaders({
+          contentType,
+          filename,
+          download,
+          cacheControl: 'no-cache',
+          acceptRanges: 'bytes',
+          etag,
+          contentLength: headObj.size,
+        });
+        return new Response(null, { status: 200, headers });
+      }
+
+      if (rangeHeader) {
+        const parsedRange = parseSingleRange(rangeHeader, headObj.size);
+        if (parsedRange.kind === 'unsatisfiable') {
+          const headers = new Headers(CORS);
+          headers.set('Cache-Control', 'no-store');
+          headers.set('Accept-Ranges', 'bytes');
+          headers.set('Content-Range', `bytes */${headObj.size}`);
+          headers.set('ETag', etag);
+          return new Response(null, { status: 416, headers });
+        }
+        if (parsedRange.kind === 'range') {
+          const rangedObj = await env.FILES.get(row.r2_key, { range: { offset: parsedRange.start, length: parsedRange.length } });
+          if (!rangedObj) fail('档案内容不存在', 404);
+          const headers = buildCommonFileHeaders({
+            contentType: rangedObj.httpMetadata?.contentType || contentType,
+            filename: rangedObj.customMetadata?.filename || filename,
+            download,
+            cacheControl: 'no-cache',
+            acceptRanges: 'bytes',
+            etag,
+            contentLength: parsedRange.length,
+            rangeSpec: parsedRange,
+            totalSize: headObj.size,
+          });
+          return new Response(rangedObj.body, { status: 206, headers });
+        }
+      }
+
+      const fullObj = await fetchR2Object(env.FILES, row.r2_key, 'get');
+      if (!fullObj) fail('档案内容不存在', 404);
+      const headers = buildCommonFileHeaders({
+        contentType: fullObj.httpMetadata?.contentType || contentType,
+        filename: fullObj.customMetadata?.filename || filename,
+        download,
+        cacheControl: 'no-cache',
+        acceptRanges: 'bytes',
+        etag,
+        contentLength: fullObj.size,
+      });
+      return new Response(fullObj.body, { status: 200, headers });
+    }
+
+    const fullObj = await fetchR2Object(env.FILES, row.r2_key, 'get');
+    if (!fullObj) fail('档案内容不存在', 404);
+    const contentType = fullObj.httpMetadata?.contentType || row.content_type || 'application/octet-stream';
+    const filename = fullObj.customMetadata?.filename || row.filename;
+    const rewriteActive = rewriteEnabled && baseMime(contentType) === 'text/html';
+    const etag = await buildAliasEtag(row, fullObj, rewriteEnabled, env);
+    if (rewriteActive) {
+      return await serveRewrittenHtml(fullObj, contentType, etag);
+    }
+    const headers = buildCommonFileHeaders({
+      contentType,
+      filename,
+      download,
+      cacheControl: 'no-cache',
+      acceptRanges: 'bytes',
+      etag,
+      contentLength: fullObj.size,
+    });
+    return new Response(fullObj.body, { status: 200, headers });
+  } catch (e) {
+    if (e instanceof FileError) return errorResponse(e);
+    throw e;
+  }
+}
+
+export async function fileAliasesRoute(request, env, principal, path) {
+  const isRoot = path === '/api/file-aliases';
+  const slugMatch = !isRoot ? path.match(/^\/api\/file-aliases\/([^/]+)$/) : null;
+  if (!isRoot && !slugMatch) return null;
+
+  try {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+    if (!principal) fail('需要白板管理员登录', 401);
+    if (!permit(principal, 'admin') || !principal.id) fail('仅管理员可管理文件短链别名', 403);
+    if (!originAllowed(request, env, principal)) fail('来源不符', 403);
+
+    if (isRoot && request.method === 'GET') {
+      const { results } = await env.DB.prepare(
+        'SELECT * FROM file_aliases ORDER BY updated_at DESC, slug ASC'
+      ).all();
+      const aliases = [];
+      for (const row of results) {
+        const resolved = await resolveAliasFile(env.DB, row);
+        aliases.push(formatAlias(row, request.url, env, resolved));
+      }
+      return json({ aliases });
+    }
+
+    if (isRoot && request.method === 'POST') {
+      const body = await request.json().catch(() => null);
+      const spec = await parseAliasPayload(env.DB, body);
+      const now = new Date().toISOString();
+      const existing = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(spec.slug).first();
+      if (existing) {
+        await env.DB.prepare(
+          'UPDATE file_aliases SET file_id=?, filename_prefix=?, filename_suffix=?, task_id=?, scope=?, rewrite_for_cn=?, updated_at=? WHERE slug=?'
+        ).bind(spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn, now, spec.slug).run();
+      } else {
+        await env.DB.prepare(
+          'INSERT INTO file_aliases (slug, file_id, filename_prefix, filename_suffix, task_id, scope, rewrite_for_cn, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).bind(spec.slug, spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn, principal.id, now, now).run();
+      }
+      const saved = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(spec.slug).first();
+      const resolved = await resolveAliasFile(env.DB, saved);
+      return json({ alias: formatAlias(saved, request.url, env, resolved) }, existing ? 200 : 201);
+    }
+
+    if (slugMatch) {
+      let decodedSlug;
+      try {
+        decodedSlug = decodeURIComponent(slugMatch[1]);
+      } catch {
+        fail('无效的别名编码', 400);
+      }
+      const slug = parseAliasSlug(decodedSlug);
+
+      if (request.method === 'GET') {
+        const row = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
+        if (!row) fail('短链别名不存在', 404);
+        const resolved = await resolveAliasFile(env.DB, row);
+        return json({ alias: formatAlias(row, request.url, env, resolved) });
+      }
+
+      if (request.method === 'PUT') {
+        const body = await request.json().catch(() => null);
+        const spec = await parseAliasPayload(env.DB, body, slug);
+        const now = new Date().toISOString();
+        const existing = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
+        if (existing) {
+          await env.DB.prepare(
+            'UPDATE file_aliases SET file_id=?, filename_prefix=?, filename_suffix=?, task_id=?, scope=?, rewrite_for_cn=?, updated_at=? WHERE slug=?'
+          ).bind(spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn, now, slug).run();
+        } else {
+          await env.DB.prepare(
+            'INSERT INTO file_aliases (slug, file_id, filename_prefix, filename_suffix, task_id, scope, rewrite_for_cn, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          ).bind(slug, spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn, principal.id, now, now).run();
+        }
+        const saved = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
+        const resolved = await resolveAliasFile(env.DB, saved);
+        return json({ alias: formatAlias(saved, request.url, env, resolved) }, existing ? 200 : 201);
+      }
+
+      if (request.method === 'DELETE') {
+        const existing = await env.DB.prepare('SELECT slug FROM file_aliases WHERE slug=?').bind(slug).first();
+        if (!existing) fail('短链别名不存在', 404);
+        await env.DB.prepare('DELETE FROM file_aliases WHERE slug=?').bind(slug).run();
+        return json({ deleted: slug });
+      }
+    }
+
+    fail('不支持此方法', 405);
   } catch (e) {
     if (e instanceof FileError) return errorResponse(e);
     throw e;

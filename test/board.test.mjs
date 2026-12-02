@@ -193,3 +193,160 @@ test("Bilibili metadata page isolates provider scripts from the board", async ()
   const canonical = await board.fetch(new Request("https://board.example.test/bilibili-metadata?bvid=BV1B7411m7LV"), env);
   assert.equal(canonical.headers.get("Content-Security-Policy"), policy, "Cloudflare Assets redirects HTML files to an extensionless URL");
 });
+
+test("board proxies /s/* to API, strips Cookie and Authorization, and keeps no-cache on valid aliases", async () => {
+  for (const [pathname, method, status, expectedCache] of [
+    ["/s/hengdian", "GET", 200, "no-cache"],
+    ["/s/hengdian/", "HEAD", 200, "no-cache"],
+    ["/s/hengdian", "GET", 206, "no-cache"],
+    ["/s/hengdian", "GET", 304, "no-cache"],
+    ["/s/hengdian", "GET", 404, "no-store"],
+    ["/s/hengdian", "POST", 405, "no-store"],
+    ["/s", "GET", 404, "no-store"],
+    ["/s/", "GET", 404, "no-store"],
+    ["/s/UPPER", "GET", 404, "no-store"],
+    ["/s/hengdian/extra", "GET", 404, "no-store"],
+  ]) {
+    let forwarded;
+    const env = {
+      API: {
+        async fetch(req) {
+          forwarded = req;
+          return new Response(status === 304 || method === "HEAD" ? null : "body", {
+            status,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "public, max-age=31536000, immutable",
+              "Content-Security-Policy": "default-src 'none'; sandbox allow-scripts;",
+              "ETag": '"s-f_1234-abcdef"',
+            },
+          });
+        },
+      },
+      ASSETS: { async fetch() { throw Error("/s/* must never fall back to static assets"); } },
+    };
+    const res = await board.fetch(new Request(`https://board.a4a4.ccwu.cc${pathname}`, {
+      method,
+      headers: {
+        Cookie: "wb_session=secret-session",
+        Authorization: "Bearer secret-token",
+      },
+    }), env);
+    assert.equal(new URL(forwarded.url).hostname, "api.internal");
+    assert.equal(new URL(forwarded.url).pathname, pathname);
+    assert.equal(forwarded.headers.get("Cookie"), null, `${method} ${pathname} must strip Cookie`);
+    assert.equal(forwarded.headers.get("Authorization"), null, `${method} ${pathname} must strip Authorization`);
+    assert.equal(forwarded.headers.get("X-Whiteboard-Require-Auth"), "1");
+    assert.equal(res.status, status);
+    assert.equal(res.headers.get("Cache-Control"), expectedCache, `${method} ${pathname} (${status})`);
+    assert.equal(res.headers.get("Content-Security-Policy"), "default-src 'none'; sandbox allow-scripts;");
+  }
+});
+
+test("board end-to-end /s/hengdian serves CN-rewritten HTML, follows rewritten PDF links, and switches to v19 immediately", async () => {
+  const f = await fixture();
+  f.env.ALLOW_PUBLIC_READ = "false";
+  f.env.BOARD_ORIGIN = "https://board.a4a4.ccwu.cc";
+  f.env.PUBLIC_API_ORIGIN = "https://agent-whiteboard-api.penzibdc.workers.dev";
+
+  const pdfFixtures = [
+    ["hengdian-handbook.pdf", Buffer.from("%PDF-1.4\n%handbook-bytes\n%%EOF\n")],
+    ["hengdian-map.pdf", Buffer.from("%PDF-1.4\n%map-bytes\n%%EOF\n")],
+    ["hengdian-schedule.pdf", Buffer.from("%PDF-1.4\n%schedule-bytes\n%%EOF\n")],
+  ];
+  const uploadedPdfs = [];
+  for (const [filename, bytes] of pdfFixtures) {
+    const up = await f.request("POST", "/api/files", {
+      filename,
+      content_type: "application/pdf",
+      base64: bytes.toString("base64"),
+    }, f.worker.auth);
+    assert.equal(up.status, 201);
+    uploadedPdfs.push({ ...up.data, bytes });
+  }
+
+  const v18Html = `<!DOCTYPE html>
+<html>
+<head>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;700&display=swap">
+  <style>@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;700"); body { margin: 0; }</style>
+</head>
+<body>
+  <h1>横店攻略 V18</h1>
+  ${uploadedPdfs.map((pdf, i) => `<a class="dl" href="https://agent-whiteboard-api.penzibdc.workers.dev${pdf.path}">PDF ${i + 1}</a>`).join("\n  ")}
+</body>
+</html>`;
+
+  const v18 = await f.request("POST", "/api/files", {
+    filename: "enjoy-ai-2026-hengdian-trip-final-guide-v18.html",
+    html: v18Html,
+  }, f.worker.auth);
+  assert.equal(v18.status, 201);
+
+  const adminAuth = { Cookie: f.admin.Cookie, Origin: "https://board.a4a4.ccwu.cc" };
+  const aliasRes = await f.request("POST", "/api/file-aliases", {
+    slug: "hengdian",
+    filename_prefix: "enjoy-ai-2026-hengdian-trip-final-guide-",
+    filename_suffix: ".html",
+    rewrite_for_cn: true,
+  }, adminAuth);
+  assert.equal(aliasRes.status, 201);
+  assert.equal(aliasRes.data.alias.url, "https://board.a4a4.ccwu.cc/s/hengdian");
+
+  let lastForwarded;
+  const boardEnv = {
+    API: {
+      async fetch(req) {
+        lastForwarded = req;
+        return worker.fetch(req, f.env, {});
+      },
+    },
+    ASSETS: { async fetch() { throw Error("alias and file requests must not reach ASSETS"); } },
+  };
+
+  // 1. Request /s/hengdian with session Cookie & Authorization -> stripped, returns rewritten HTML
+  const res18 = await board.fetch(new Request("https://board.a4a4.ccwu.cc/s/hengdian", {
+    headers: { Cookie: f.admin.Cookie, Authorization: "Bearer should-be-stripped" },
+  }), boardEnv);
+  assert.equal(lastForwarded.headers.get("Cookie"), null);
+  assert.equal(lastForwarded.headers.get("Authorization"), null);
+  assert.equal(res18.status, 200);
+  assert.equal(res18.headers.get("Cache-Control"), "no-cache");
+  assert.match(res18.headers.get("Content-Security-Policy"), /sandbox allow-scripts/);
+  const etag18 = res18.headers.get("ETag");
+  assert.ok(etag18 && etag18.includes(v18.data.id));
+  const body18 = await res18.text();
+  assert.match(body18, /横店攻略 V18/);
+  assert.doesNotMatch(body18, /fonts\.googleapis\.com|fonts\.gstatic\.com/);
+  assert.doesNotMatch(body18, /workers\.dev\/api\/files\//);
+
+  // 2. Extract and follow all 3 rewritten relative PDF links through board.a4a4.ccwu.cc
+  const links = [...body18.matchAll(/<a class="dl" href="([^"]+)">/g)].map(m => m[1]);
+  assert.equal(links.length, 3);
+  for (let i = 0; i < 3; i++) {
+    assert.ok(links[i].startsWith("/api/files/"), links[i]);
+    const pdfRes = await board.fetch(new Request(`https://board.a4a4.ccwu.cc${links[i]}`), boardEnv);
+    assert.equal(pdfRes.status, 200);
+    assert.equal(pdfRes.headers.get("Content-Type"), "application/pdf");
+    assert.equal(pdfRes.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+    assert.deepEqual(Buffer.from(await pdfRes.arrayBuffer()), uploadedPdfs[i].bytes);
+  }
+
+  // 3. Upload v19 -> /s/hengdian with old v18 ETag immediately returns 200 with v19 HTML
+  const v19 = await f.request("POST", "/api/files", {
+    filename: "enjoy-ai-2026-hengdian-trip-final-guide-v19.html",
+    html: "<!DOCTYPE html><html><body><h1>横店攻略 V19</h1></body></html>",
+  }, f.worker.auth);
+  assert.equal(v19.status, 201);
+
+  const res19 = await board.fetch(new Request("https://board.a4a4.ccwu.cc/s/hengdian", {
+    headers: { "If-None-Match": etag18 },
+  }), boardEnv);
+  assert.equal(res19.status, 200);
+  assert.equal(res19.headers.get("Cache-Control"), "no-cache");
+  assert.notEqual(res19.headers.get("ETag"), etag18);
+  assert.ok(res19.headers.get("ETag").includes(v19.data.id));
+  assert.match(await res19.text(), /横店攻略 V19/);
+});

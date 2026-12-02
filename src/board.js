@@ -1,5 +1,5 @@
 // The dashboard uses a same-origin API proxy; the API Worker enforces every role.
-import { parsePublicFilePath } from "./public-file-path.js";
+import { parsePublicAliasPath, parsePublicFilePath } from "./public-file-path.js";
 
 const SECURITY = {
   "Content-Security-Policy": "default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: https:; media-src 'self' https:; frame-src 'self' https://www.youtube-nocookie.com https://player.bilibili.com https://www.bilibili.com",
@@ -25,6 +25,23 @@ export default {
         && (res.status === 200 || res.status === 206 || res.status === 304)
         && url.searchParams.get("format") !== "json";
       if (!isImmutableFile) headers.set("Cache-Control", "no-store");
+      return new Response(res.status === 204 || res.status === 304 ? null : res.body, { status: res.status, headers });
+    }
+    if (url.pathname === "/s" || url.pathname.startsWith("/s/")) {
+      const target = new URL(request.url);
+      target.hostname = "api.internal";
+      target.protocol = "https:";
+      const forwarded = new Request(target, request);
+      forwarded.headers.delete("Cookie");
+      forwarded.headers.delete("Authorization");
+      forwarded.headers.set("X-Whiteboard-Require-Auth", "1");
+      const res = await env.API.fetch(forwarded);
+      const headers = new Headers(res.headers);
+      const publicAlias = parsePublicAliasPath(url.pathname);
+      const isPublicAlias = (request.method === "GET" || request.method === "HEAD")
+        && !!publicAlias && !publicAlias.invalid
+        && (res.status === 200 || res.status === 206 || res.status === 304);
+      headers.set("Cache-Control", isPublicAlias ? "no-cache" : "no-store");
       return new Response(res.status === 204 || res.status === 304 ? null : res.body, { status: res.status, headers });
     }
     const res = await env.ASSETS.fetch(request);
