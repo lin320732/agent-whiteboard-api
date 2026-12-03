@@ -293,3 +293,432 @@ test('gallery markup and wiring keep the counter, focus, scroll lock and swipe g
   // 九宫格本身不变：仍然是同一套列数。
   assert.match(css, /\.wall-grid-3 \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); \}/);
 });
+
+// ---- 画廊的 DOM 层回归：用最小假 DOM 跑真实的 wall.js ----
+// node 里没有 DOM：这里只实现 wall.js 真正用到的那部分能力（属性与类名、事件冒泡、
+// closest/querySelectorAll、focus、body 内联样式与滚动）。innerHTML 只记录字符串
+// （渲染结果另有单测覆盖），缩略图树由测试自己搭，和 renderPost 产出的结构一致。
+
+const ATTRIBUTE_SELECTOR = /^\[([\w-]+)(?:="([^"]*)")?\]$/;
+
+const camelName = name => name.replace(/-([a-z])/g, (_, char) => char.toUpperCase());
+
+function matchesSimple(node, selector) {
+  if (!node || !selector) return false;
+  if (selector.startsWith('[')) {
+    const match = ATTRIBUTE_SELECTOR.exec(selector);
+    if (!match) return false;
+    const [, rawName, expected] = match;
+    if (!rawName.startsWith('data-')) return false;
+    const value = node.dataset?.[camelName(rawName.slice(5))];
+    if (value === undefined) return false;
+    return expected === undefined || String(value) === expected;
+  }
+  if (selector.startsWith('.')) return Boolean(node.classList?.contains(selector.slice(1)));
+  return node.tagName === selector.toUpperCase();
+}
+
+const matchesSelector = (node, selector) => String(selector)
+  .split(',')
+  .some(part => matchesSimple(node, part.trim()));
+
+class FakeNode {
+  constructor(tag = 'div') {
+    this.tagName = String(tag).toUpperCase();
+    this.id = '';
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    // wall.js 只碰这三个内联样式，默认值与浏览器一致（未设置为空串）。
+    this.style = { overflow: '', transform: '', opacity: '' };
+    this.attributes = new Map();
+    this.classes = new Set();
+    this.listeners = new Map();
+    this.hidden = false;
+    this.textContent = '';
+    this.value = '';
+    this.disabled = false;
+    this.title = '';
+    this.files = [];
+    this.complete = true;
+    this.naturalWidth = 1200;
+    this.offsetWidth = 0;
+    this.innerHTML = '';
+    this.classList = {
+      add: (...names) => names.forEach(name => this.classes.add(name)),
+      remove: (...names) => names.forEach(name => this.classes.delete(name)),
+      contains: name => this.classes.has(name),
+      toggle: (name, force) => {
+        const on = force === undefined ? !this.classes.has(name) : Boolean(force);
+        if (on) this.classes.add(name);
+        else this.classes.delete(name);
+        return on;
+      },
+    };
+  }
+
+  get className() {
+    return [...this.classes].join(' ');
+  }
+
+  set className(value) {
+    this.classes = new Set(String(value).split(/\s+/).filter(Boolean));
+  }
+
+  // <img> 的 src 属性与属性值互相反射，关闭时要能被 removeAttribute 清掉。
+  get src() {
+    return this.getAttribute('src') ?? '';
+  }
+
+  set src(value) {
+    this.setAttribute('src', value);
+  }
+
+  get isConnected() {
+    let node = this;
+    while (node.parentNode) node = node.parentNode;
+    return node === document.body || node === document.documentElement;
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+
+  append(...nodes) {
+    for (const node of nodes) {
+      node.parentNode = this;
+      this.children.push(node);
+    }
+    return this;
+  }
+
+  contains(node) {
+    for (let current = node; current; current = current.parentNode) {
+      if (current === this) return true;
+    }
+    return false;
+  }
+
+  focus() {
+    if (this.isConnected) document.activeElement = this;
+  }
+
+  select() {}
+
+  getClientRects() {
+    return this.hidden || !this.isConnected ? [] : [{ width: 1, height: 1 }];
+  }
+
+  getBoundingClientRect() {
+    return { width: 320, height: 480, top: 0, left: 0, right: 320, bottom: 480 };
+  }
+
+  matches(selector) {
+    return matchesSelector(this, selector);
+  }
+
+  closest(selector) {
+    for (let node = this; node; node = node.parentNode) {
+      if (matchesSelector(node, selector)) return node;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const found = [];
+    const walk = node => {
+      for (const child of node.children) {
+        if (matchesSelector(child, selector)) found.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return found;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  addEventListener(type, handler) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(handler);
+  }
+
+  removeEventListener(type, handler) {
+    this.listeners.get(type)?.delete(handler);
+  }
+
+  // 冒泡：从目标一路到根，逐个调用同类型监听器；event.target 始终是起点。
+  dispatchEvent(event) {
+    if (!event.target) event.target = this;
+    for (let node = this; node; node = node.parentNode) {
+      for (const handler of [...(node.listeners?.get(event.type) || [])]) handler(event);
+    }
+    return true;
+  }
+}
+
+const fakeEvent = (type, props = {}) => ({
+  type,
+  target: null,
+  bubbles: true,
+  cancelable: true,
+  defaultPrevented: false,
+  preventDefault() {
+    this.defaultPrevented = true;
+  },
+  ...props,
+});
+
+// 搭出与 wall.html 一致的 id 骨架，并把 window/document/fetch 换成假实现。
+function createWallDom() {
+  const byId = new Map();
+  const document = {
+    readyState: 'complete',
+    title: '',
+    activeElement: null,
+    listeners: new Map(),
+    body: new FakeNode('body'),
+    documentElement: new FakeNode('html'),
+    createElement(tag) {
+      return new FakeNode(tag);
+    },
+    getElementById(id) {
+      return byId.get(id) || null;
+    },
+    addEventListener(type, handler) {
+      if (!document.listeners.has(type)) document.listeners.set(type, new Set());
+      document.listeners.get(type).add(handler);
+    },
+    removeEventListener(type, handler) {
+      document.listeners.get(type)?.delete(handler);
+    },
+    dispatchEvent(event) {
+      if (!event.target) event.target = document;
+      for (const handler of [...(document.listeners.get(event.type) || [])]) handler(event);
+      return true;
+    },
+  };
+  document.documentElement.append(document.body);
+
+  const make = (id, tag = 'div') => {
+    const node = new FakeNode(tag);
+    node.id = id;
+    byId.set(id, node);
+    return node;
+  };
+
+  // 已经存过昵称，页面不再弹「留个昵称」。
+  const storage = new Map([['wbWallName:demo', JSON.stringify({ name: '测试' })]]);
+  const window = {
+    location: { pathname: '/s/demo/wall' },
+    scrollX: 0,
+    scrollY: 0,
+    innerWidth: 390,
+    innerHeight: 844,
+    localStorage: {
+      getItem: key => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: key => storage.delete(key),
+    },
+    confirm: () => true,
+    scrollTo(x, y) {
+      window.scrollX = Number(x) || 0;
+      window.scrollY = Number(y) || 0;
+    },
+    requestAnimationFrame: handler => setTimeout(handler, 0),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const posts = [{
+    id: 1,
+    name: '小满',
+    text: '四张图',
+    created_at: '2026-12-03T08:00:00.000Z',
+    can_delete: false,
+    reply_count: 0,
+    images: [],
+    replies: [],
+  }];
+  const json = (body, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    json: async () => body,
+  });
+  const fetch = async url => {
+    const path = String(url);
+    if (path.endsWith('/session')) return json({ ok: true, title: '测试图墙' });
+    if (path === '/api/me') return json({ ok: false });
+    if (path.endsWith('/posts')) return json({ ok: true, posts, next_before: null });
+    return json({ ok: false, error: '未命中' }, 404);
+  };
+
+  class FakeImage {
+    constructor() {
+      this.src = '';
+      this.decoding = '';
+    }
+  }
+
+  const title = make('wallTitle', 'h1');
+  const nameButton = make('wallNameButton', 'button');
+  const nameLabel = make('wallNameLabel', 'span');
+  nameButton.append(nameLabel);
+
+  const gate = make('wallGate', 'section');
+  gate.hidden = true;
+  const gateLink = make('wallGateLink', 'a');
+  gate.append(gateLink);
+
+  const composer = make('wallComposer', 'section');
+  composer.hidden = true;
+  const text = make('wallText', 'textarea');
+  const thumbs = make('wallThumbs');
+  thumbs.dataset.wallGroup = '';
+  thumbs.hidden = true;
+  const attach = make('wallAttach', 'label');
+  const attachLabel = make('wallAttachLabel', 'span');
+  attach.append(attachLabel);
+  const imageInput = make('wallImageInput', 'input');
+  const textCount = make('wallTextCount', 'span');
+  const publish = make('wallPublish', 'button');
+  const composerError = make('wallComposerError', 'p');
+  composer.append(text, thumbs, attach, imageInput, textCount, publish, composerError);
+
+  const status = make('wallStatus', 'p');
+  const list = make('wallList');
+  const empty = make('wallEmpty', 'p');
+  empty.hidden = true;
+  const footer = make('wallFeedFooter');
+
+  const nameDialog = make('wallNameDialog');
+  nameDialog.hidden = true;
+  const nameForm = make('wallNameForm', 'form');
+  const nameInput = make('wallNameInput', 'input');
+  const nameAnon = make('wallNameAnon', 'button');
+  const nameCancel = make('wallNameCancel', 'button');
+  nameForm.append(nameInput, nameAnon, nameCancel);
+  nameDialog.append(nameForm);
+
+  const lightbox = make('wallLightbox');
+  lightbox.hidden = true;
+  const bar = document.createElement('div');
+  const counter = make('wallLightboxCounter', 'p');
+  const close = make('wallLightboxClose', 'button');
+  bar.append(counter, close);
+  const stage = make('wallLightboxStage');
+  const image = make('wallLightboxImage', 'img');
+  const note = make('wallLightboxNote', 'p');
+  note.hidden = true;
+  stage.append(image, note);
+  const prev = make('wallLightboxPrev', 'button');
+  const next = make('wallLightboxNext', 'button');
+  prev.hidden = true;
+  next.hidden = true;
+  lightbox.append(bar, stage, prev, next);
+
+  document.body.append(title, nameButton, gate, composer, status, list, empty, footer, nameDialog, lightbox);
+
+  return {
+    document, window, fetch, Image: FakeImage,
+    list, lightbox, stage, image, counter, note, prev, next, close,
+  };
+}
+
+let fakeDomRuns = 0;
+
+async function waitUntil(check, timeout = 2000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    if (check()) return true;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  return false;
+}
+
+// 每个用例一份新的假 DOM + 新导入一次 wall.js（查询串避开模块缓存）。
+async function startWallPageWithFakeDom(t) {
+  const dom = createWallDom();
+  globalThis.document = dom.document;
+  globalThis.window = dom.window;
+  globalThis.Image = dom.Image;
+  globalThis.fetch = dom.fetch;
+  t.after(() => {
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.Image;
+    delete globalThis.fetch;
+  });
+  fakeDomRuns += 1;
+  await import(`../web/wall.js?fake-dom=${fakeDomRuns}`);
+  assert.equal(await waitUntil(() => dom.list.innerHTML.includes('wall-post')), true, '假后端的第一页已渲染');
+  return dom;
+}
+
+// 与 renderImages 产出等价的一组缩略图：外层 [data-wall-group]，每格 [data-wall-image]。
+function addThumbGroup(dom, urls) {
+  const group = dom.document.createElement('div');
+  group.className = 'wall-grid wall-grid-3';
+  group.dataset.wallGroup = '';
+  const thumbs = urls.map((url, index) => {
+    const thumb = dom.document.createElement('button');
+    thumb.className = 'wall-thumb';
+    thumb.dataset.wallImage = url;
+    thumb.dataset.wallImageName = `photo-${index + 1}.png`;
+    group.append(thumb);
+    return thumb;
+  });
+  dom.list.append(group);
+  return { group, thumbs };
+}
+
+test('Esc closes the gallery, clears the image and puts scrolling back where it was', async t => {
+  const dom = await startWallPageWithFakeDom(t);
+  const urls = [1, 2, 3].map(index => `/api/files/f_${String(index).padStart(16, '0')}/photo.png`);
+  const { thumbs } = addThumbGroup(dom, urls);
+
+  dom.window.scrollY = 420;
+  thumbs[1].dispatchEvent(fakeEvent('click'));
+  assert.equal(dom.lightbox.hidden, false, '点缩略图打开画廊');
+  assert.equal(dom.image.getAttribute('src'), urls[1], '从被点的那张开始');
+  assert.equal(dom.document.body.style.overflow, 'hidden', '打开时锁住页面滚动');
+  assert.equal(dom.document.activeElement, dom.lightbox, '焦点进入画廊');
+
+  // 锁滚动期间浏览器把页面夹回顶部：关闭后要回到打开前的位置。
+  dom.window.scrollY = 0;
+  dom.document.dispatchEvent(fakeEvent('keydown', { key: 'Escape' }));
+
+  assert.equal(dom.lightbox.hidden, true, 'Esc 关闭画廊');
+  assert.equal(dom.image.getAttribute('src'), null, '关闭时清掉大图地址');
+  assert.equal(dom.document.body.style.overflow, '', '关闭时解除滚动锁定');
+  assert.equal(dom.window.scrollY, 420, '回到打开前的滚动位置');
+  assert.equal(dom.document.activeElement, thumbs[1], '焦点回到原来的缩略图');
+});
+
+test('clicking the gallery backdrop closes it and returns focus to the thumbnail', async t => {
+  const dom = await startWallPageWithFakeDom(t);
+  const urls = [1, 2].map(index => `/api/files/f_${String(index).padStart(16, '0')}/photo.png`);
+  const { thumbs } = addThumbGroup(dom, urls);
+
+  thumbs[0].dispatchEvent(fakeEvent('click'));
+  assert.equal(dom.lightbox.hidden, false);
+  assert.equal(dom.document.activeElement, dom.lightbox, '焦点在画廊里');
+
+  // 背景是舞台本身：不是图片、也不是任何按钮。
+  dom.stage.dispatchEvent(fakeEvent('click'));
+
+  assert.equal(dom.lightbox.hidden, true, '点背景关闭画廊');
+  assert.equal(dom.document.body.style.overflow, '', '点背景关闭同样解除滚动锁定');
+  assert.equal(dom.document.activeElement, thumbs[0], '焦点回到刚才那张缩略图');
+});
