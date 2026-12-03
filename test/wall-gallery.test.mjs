@@ -591,10 +591,21 @@ function createWallDom() {
   const attachLabel = make('wallAttachLabel', 'span');
   attach.append(attachLabel);
   const imageInput = make('wallImageInput', 'input');
+  // 0028：附件与链接卡片入口（与 wall.html 的 id 一致）
+  const files = make('wallFiles');
+  files.hidden = true;
+  const attachFile = make('wallAttachFile', 'label');
+  const attachFileLabel = make('wallAttachFileLabel', 'span');
+  attachFile.append(attachFileLabel);
+  const fileInput = make('wallFileInput', 'input');
+  const linkAdd = make('wallLinkAdd', 'button');
+  const linkForm = make('wallLinkForm');
+  linkForm.dataset.linkForm = 'post';
+  linkForm.hidden = true;
   const textCount = make('wallTextCount', 'span');
   const publish = make('wallPublish', 'button');
   const composerError = make('wallComposerError', 'p');
-  composer.append(text, thumbs, attach, imageInput, textCount, publish, composerError);
+  composer.append(text, thumbs, files, linkForm, attach, imageInput, attachFile, fileInput, linkAdd, textCount, publish, composerError);
 
   const status = make('wallStatus', 'p');
   const list = make('wallList');

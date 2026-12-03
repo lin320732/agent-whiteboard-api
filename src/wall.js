@@ -19,7 +19,7 @@ const WALL_PATH_RE = /^\/s\/([^/]+)\/wall(?:\/(.*))?$/;
 const WALL_CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-Wall-Token',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Wall-Token, Authorization, X-Wall-Agent-Key',
   'Access-Control-Expose-Headers': 'Retry-After',
 };
 
@@ -32,12 +32,25 @@ export const WALL_LIMITS = Object.freeze({
   maxPageSize: 50,
   postsPerWindow: 5,
   // 回复与发帖分开计额度：同一 IP 每 slug 每 10 分钟最多 5 条主帖、10 条回复；
-  // 图片上传仍共用每 10 分钟 20 张的那一档。两类帖子各自在 D1 里按 parent_id 计数兜底。
+  // 图片与附件上传共用每 10 分钟 20 个的那一档。两类帖子各自在 D1 里按 parent_id 计数兜底。
   repliesPerWindow: 10,
   imagesPerWindow: 20,
   windowMs: 10 * 60 * 1000,
   recentReplies: 3,
   replyPageSize: 20,
+  // 附件：每条最多 6 项，其中链接卡片最多 1 张。
+  maxAttachments: 6,
+  maxLinkCards: 1,
+  maxLinkTitle: 120,
+  maxLinkUrl: 2048,
+  attachmentVideoBytes: 80 * 1024 * 1024,
+  attachmentDocBytes: 25 * 1024 * 1024,
+  attachmentTextBytes: 5 * 1024 * 1024,
+  // Agent 钥匙：每把钥匙每小时最多 30 条内容；last_used_at 最多每 5 分钟写一次。
+  agentWritesPerHour: 30,
+  agentWriteWindowMs: 60 * 60 * 1000,
+  agentTouchMs: 5 * 60 * 1000,
+  agentKeyNameMax: 20,
 });
 
 const WALL_IMAGE_TYPES = {
@@ -56,6 +69,42 @@ const WALL_IMAGE_EXT_TYPES = {
   heif: 'image/heif',
 };
 const WALL_IMAGE_HINT = '只支持 JPEG、PNG、WebP、HEIC 图片';
+
+// 附件白名单：只收「能内联播放的视频」「文档」「纯文本」三类，其余一律拒绝。
+// HTML、SVG 与脚本/可执行文件即使改扩展名也进不来：类型和扩展名必须对上，内容还要过魔数检查。
+const WALL_ATTACHMENT_TYPES = {
+  'video/mp4': { ext: 'mp4', limit: 'video' },
+  'video/quicktime': { ext: 'mov', limit: 'video' },
+  'application/pdf': { ext: 'pdf', limit: 'doc' },
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': { ext: 'docx', limit: 'doc' },
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': { ext: 'xlsx', limit: 'doc' },
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': { ext: 'pptx', limit: 'doc' },
+  'application/zip': { ext: 'zip', limit: 'doc' },
+  'text/plain': { ext: 'txt', limit: 'text' },
+  'text/markdown': { ext: 'md', limit: 'text' },
+  'text/csv': { ext: 'csv', limit: 'text' },
+};
+const WALL_ATTACHMENT_EXT_TYPES = {
+  ...Object.fromEntries(Object.entries(WALL_ATTACHMENT_TYPES).map(([mime, spec]) => [spec.ext, mime])),
+  // Markdown 的另一种常见写法：与 .md 完全同权，按 5 MB 的文本类处理。
+  markdown: 'text/markdown',
+};
+// 浏览器/系统常见的同义类型：只在扩展名对得上时接受，避免「声明 text/plain 传 .html」。
+const WALL_ATTACHMENT_ALIASES = {
+  txt: ['text/x-plain', 'application/text'],
+  md: ['text/x-markdown', 'text/plain'],
+  markdown: ['text/x-markdown', 'text/plain'],
+  csv: ['application/vnd.ms-excel', 'text/plain'],
+  zip: ['application/x-zip-compressed'],
+};
+const WALL_ATTACHMENT_HINT = '支持 MP4/MOV 视频（≤80 MB）、PDF、DOCX/XLSX/PPTX、ZIP（≤25 MB）与 TXT/Markdown/CSV（≤5 MB）';
+const WALL_ATTACHMENT_BLOCKED = new Set([
+  'text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/xml', 'text/xml',
+  'application/javascript', 'text/javascript', 'application/x-javascript', 'module',
+  'application/x-msdownload', 'application/x-msdos-program', 'application/x-executable',
+  'application/x-sh', 'application/x-shellscript', 'text/x-shellscript', 'application/x-bat',
+  'application/x-httpd-php', 'application/x-php',
+]);
 
 function wallJson(data, status = 200) {
   return new Response(JSON.stringify({ ok: true, ...data }), {
@@ -102,11 +151,82 @@ function constantTimeEqualHex(left, right) {
   return diff === 0;
 }
 
+// ---- Agent 钥匙：wak_<48 hex>，库里只存 SHA-256；可放在 Authorization: Bearer 或 X-Wall-Agent-Key ----
+const WALL_AGENT_KEY_RE = /^wak_[a-f0-9]{48}$/;
+const WALL_AGENT_SCOPES = ['read', 'reply', 'post'];
+const WALL_KEY_HINT = 'Agent 钥匙无效或已撤销';
+
+// 返回请求里带来的钥匙明文：'' 表示没带；带了 wak_ 形状但不是 48 位十六进制则返回 'invalid'。
+// 其它 Bearer（例如管理台 Agent Token）不参与图墙钥匙判断，原样交回密码门禁处理。
+function wallAgentKeyHeader(request) {
+  const header = String(request.headers.get('Authorization') || '').trim();
+  const bearer = /^Bearer\s+(\S+)$/i.exec(header)?.[1] || '';
+  const candidates = [bearer, /^wak_/i.test(header) ? header : '', String(request.headers.get('X-Wall-Agent-Key') || '').trim()];
+  const raw = candidates.find(value => value.startsWith('wak_')) || '';
+  if (!raw) return '';
+  return WALL_AGENT_KEY_RE.test(raw) ? raw : 'invalid';
+}
+
+function parseAgentScopes(raw) {
+  let list;
+  try {
+    list = JSON.parse(raw || '[]');
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(list)) return [];
+  return list.filter(scope => WALL_AGENT_SCOPES.includes(scope));
+}
+
+// 有效钥匙可替代短链密码；撤销的、跨 slug 的、格式不对的一律 401（即使同时带着有效密码 Cookie）。
+async function resolveWallAgentKey(request, env, slug) {
+  const token = wallAgentKeyHeader(request);
+  if (!token) return null;
+  if (token === 'invalid') fail('Agent 钥匙格式无效', 401);
+  const row = await env.DB.prepare(
+    "SELECT id, slug, name, scopes, created_at, revoked_at, last_used_at FROM wall_agent_keys WHERE key_hash=? AND slug=?"
+  ).bind(await hashSecret(token), slug).first();
+  if (!row || String(row.revoked_at || '')) fail(WALL_KEY_HINT, 401);
+  const scopes = parseAgentScopes(row.scopes);
+  if (!scopes.length) fail(WALL_KEY_HINT, 401);
+  const now = Date.now();
+  // last_used_at 最多每 5 分钟写一次：每个请求都写会放大 D1 写入。
+  const lastUsed = Date.parse(row.last_used_at || '');
+  if (!Number.isFinite(lastUsed) || now - lastUsed >= WALL_LIMITS.agentTouchMs) {
+    await env.DB.prepare('UPDATE wall_agent_keys SET last_used_at=? WHERE id=?')
+      .bind(new Date(now).toISOString(), row.id).run();
+  }
+  return { id: Number(row.id), name: row.name || '', scopes, slug: row.slug };
+}
+
+function agentCan(agent, action) {
+  if (!agent) return false;
+  if (action === 'read') return agent.scopes.includes('read');
+  if (action === 'upload') return agent.scopes.includes('reply') || agent.scopes.includes('post');
+  if (action === 'reply') return agent.scopes.includes('reply') || agent.scopes.includes('post');
+  if (action === 'post') return agent.scopes.includes('post');
+  return false;
+}
+
+function requireAgentScope(agent, action, message) {
+  if (!agent) return;
+  if (!agentCan(agent, action)) fail(message, 403);
+}
+
+function wallAgentRateLimited(retryAfter) {
+  const res = wallError(new FileError('这把钥匙发得太频繁了，请过一会儿再试', 429));
+  res.headers.set('Retry-After', String(retryAfter));
+  return res;
+}
+
 // ---- 限速：isolate 内存滑动窗口 + 帖子的 D1 计数兜底（ip_hash 存在库里，重启也不会归零）----
 const wallHits = new Map();
+// Agent 钥匙的写额度按钥匙 id 单列：每把钥匙每小时 30 条，与 IP 额度互不占用。
+const wallAgentHits = new Map();
 
 export function resetWallRateLimits() {
   wallHits.clear();
+  wallAgentHits.clear();
 }
 
 function takeWallHit(key, limit, now = Date.now()) {
@@ -119,6 +239,19 @@ function takeWallHit(key, limit, now = Date.now()) {
   hits.push(now);
   if (wallHits.size > 5000) wallHits.clear();
   wallHits.set(key, hits);
+  return { allowed: true, retryAfter: 0 };
+}
+
+function takeAgentWriteHit(keyId, now = Date.now()) {
+  const windowStart = now - WALL_LIMITS.agentWriteWindowMs;
+  const hits = (wallAgentHits.get(keyId) || []).filter(at => at > windowStart);
+  if (hits.length >= WALL_LIMITS.agentWritesPerHour) {
+    wallAgentHits.set(keyId, hits);
+    return { allowed: false, retryAfter: Math.max(1, Math.ceil((hits[0] + WALL_LIMITS.agentWriteWindowMs - now) / 1000)) };
+  }
+  hits.push(now);
+  if (wallAgentHits.size > 5000) wallAgentHits.clear();
+  wallAgentHits.set(keyId, hits);
   return { allowed: true, retryAfter: 0 };
 }
 
@@ -219,16 +352,148 @@ function parseWallImages(raw) {
     }));
 }
 
-function formatWallPost(row, { canDelete = false } = {}) {
+// ---- 附件：文件（存 R2 + stored_files，scope='wall'）与链接卡片，合计最多 6 项 ----
+const WALL_FILE_ID_RE = /^f_[A-Za-z0-9_-]{16,}$/;
+
+function safeWallLinkUrl(raw) {
+  const value = String(raw ?? '').trim();
+  if (!value || value.length > WALL_LIMITS.maxLinkUrl) return '';
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function wallLinkDomain(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, '');
+  } catch {
+    return '';
+  }
+}
+
+function normalizeWallLinkTitle(raw) {
+  if (raw == null) return '';
+  if (typeof raw !== 'string') fail('链接标题须为字符串', 400);
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (Array.from(cleaned).length > WALL_LIMITS.maxLinkTitle) fail(`链接标题最多 ${WALL_LIMITS.maxLinkTitle} 字`, 400);
+  return cleaned;
+}
+
+// 入参只认 {kind:'file', id} 与 {kind:'link', url, title}：链接必须是 http/https，卡片最多 1 张。
+function parseWallAttachmentInput(raw) {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) fail('attachments 须为数组', 400);
+  if (raw.length > WALL_LIMITS.maxAttachments) fail(`每条最多 ${WALL_LIMITS.maxAttachments} 个附件`, 400);
+  const items = [];
+  const seenFiles = new Set();
+  let links = 0;
+  for (const value of raw) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) fail('附件格式无效', 400);
+    const kind = String(value.kind || '').toLowerCase();
+    if (kind === 'file') {
+      const id = String(value.id || '').trim();
+      if (!WALL_FILE_ID_RE.test(id)) fail('附件 id 无效', 400);
+      if (seenFiles.has(id)) continue;
+      seenFiles.add(id);
+      items.push({ kind: 'file', id });
+      continue;
+    }
+    if (kind === 'link') {
+      links += 1;
+      if (links > WALL_LIMITS.maxLinkCards) fail(`每条最多 ${WALL_LIMITS.maxLinkCards} 张链接卡片`, 400);
+      const url = safeWallLinkUrl(value.url);
+      if (!url) fail('链接只支持 http/https 地址', 400);
+      items.push({ kind: 'link', url, title: normalizeWallLinkTitle(value.title) });
+      continue;
+    }
+    fail('附件只支持 file（已上传文件）或 link（链接卡片）', 400);
+  }
+  return items;
+}
+
+// 写库前把文件解析成落库元数据：文件必须存在、scope='wall'、且属于本 slug。
+// 与图片一致，一个文件只能挂在一条帖子上——删帖会连带清文件，复用会变成死链。
+async function resolveWallAttachments(db, slug, items) {
+  const resolved = [];
+  for (const item of items) {
+    if (item.kind === 'link') {
+      resolved.push(item);
+      continue;
+    }
+    const row = await db.prepare(
+      "SELECT id, filename, content_type, size, r2_key FROM stored_files WHERE id=? AND scope='wall'"
+    ).bind(item.id).first();
+    if (!row || !String(row.r2_key || '').startsWith(`walls/${slug}/`)) fail('附件不存在或不属于这个图墙', 400);
+    const reused = await db.prepare(
+      "SELECT id FROM wall_posts WHERE slug=? AND status='visible' AND (images LIKE ? OR attachments LIKE ?) LIMIT 1"
+    ).bind(slug, `%"${item.id}"%`, `%"${item.id}"%`).first();
+    if (reused) fail('这个附件已经用过了，请重新上传', 400);
+    resolved.push({
+      kind: 'file',
+      id: String(row.id),
+      filename: String(row.filename || 'file'),
+      content_type: String(row.content_type || ''),
+      size: Number(row.size) || 0,
+    });
+  }
+  return resolved;
+}
+
+// 读出来的每一页都要带附件的完整信息：文件名、大小、类型与可下载地址。
+// 文件元数据在发帖时已落库（stored_files 只在这里做一次写入校验），列表不再逐条查库。
+function parseWallAttachments(raw) {
+  let list;
+  try {
+    list = JSON.parse(raw || '[]');
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(list)) return [];
+  const items = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'link') {
+      const url = safeWallLinkUrl(item.url);
+      if (!url) continue;
+      items.push({ kind: 'link', url, title: String(item.title || ''), domain: wallLinkDomain(url) });
+      continue;
+    }
+    if (item.kind === 'file' && WALL_FILE_ID_RE.test(String(item.id || ''))) {
+      const filename = String(item.filename || 'file');
+      const path = buildFilePath(item.id, filename);
+      items.push({
+        kind: 'file',
+        id: item.id,
+        filename,
+        content_type: String(item.content_type || ''),
+        size: Number(item.size) || 0,
+        url: path,
+        download_url: `${path}?download=1`,
+      });
+    }
+  }
+  return items;
+}
+
+function formatWallPost(row, { canDelete = false, agent = null } = {}) {
+  const mine = agent ? false : canDelete;
   return {
     id: Number(row.id),
     parent_id: Number(row.parent_id) || 0,
     name: row.name || '',
     text: row.text || '',
     images: parseWallImages(row.images),
+    attachments: parseWallAttachments(row.attachments),
+    author_kind: row.author_kind === 'agent' ? 'agent' : 'human',
     created_at: row.created_at,
     status: row.status || 'visible',
-    can_delete: Boolean(canDelete),
+    can_delete: mine,
   };
 }
 
@@ -266,6 +531,14 @@ function canDeletePost(post, { admin, tokenHash }) {
   return Boolean(tokenHash) && constantTimeEqualHex(tokenHash, post.author_token_hash || '');
 }
 
+// 一把 Agent 钥匙永远删不了内容，也就不必再查管理台会话与作者令牌。
+async function wallRequestContext(request, env, agent) {
+  if (agent) return { admin: false, tokenHash: '', agent };
+  const principal = await wallPrincipal(request, env);
+  const token = wallToken(request);
+  return { admin: permit(principal, 'admin'), tokenHash: token ? await hashSecret(token) : '', agent: null };
+}
+
 function wallPageLocation(request, env, slug) {
   const boardOrigin = String(env.BOARD_ORIGIN || '').trim().replace(/\/+$/, '');
   // 页面本体是 Board 的静态资源；没有配置白板域名时（例如只跑 API 的本地环境）回到报告页，
@@ -296,7 +569,7 @@ async function serveWallPage(request, env, slug, locked) {
   });
 }
 
-async function serveWallSession(request, env, alias) {
+async function serveWallSession(request, env, alias, agent) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     const res = wallError(new FileError('不支持此方法', 405));
     res.headers.set('Allow', 'GET, HEAD, OPTIONS');
@@ -309,11 +582,16 @@ async function serveWallSession(request, env, alias) {
   return wallJson({
     slug: alias.slug,
     title,
+    // 钥匙请求额外告诉调用方这把钥匙是谁、能做什么；密码访问不返回这一段。
+    ...(agent ? { agent: { name: agent.name, scopes: agent.scopes } } : {}),
     limits: {
       max_text: WALL_LIMITS.maxText,
       max_name: WALL_LIMITS.maxName,
       max_images: WALL_LIMITS.maxImages,
       max_image_bytes: WALL_LIMITS.maxImageBytes,
+      max_attachments: WALL_LIMITS.maxAttachments,
+      max_link_cards: WALL_LIMITS.maxLinkCards,
+      max_link_title: WALL_LIMITS.maxLinkTitle,
       page_size: WALL_LIMITS.pageSize,
       reply_page_size: WALL_LIMITS.replyPageSize,
       recent_replies: WALL_LIMITS.recentReplies,
@@ -331,8 +609,8 @@ async function attachWallReplyPreviews(db, slug, rows, context) {
       `SELECT parent_id, COUNT(*) AS count FROM wall_posts WHERE slug=? AND status='visible' AND parent_id IN (${placeholders}) GROUP BY parent_id`
     ).bind(slug, ...ids).all(),
     db.prepare(
-      `SELECT id, parent_id, name, text, images, created_at, status, author_token_hash FROM (
-         SELECT id, parent_id, name, text, images, created_at, status, author_token_hash,
+      `SELECT id, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash FROM (
+         SELECT id, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash,
                 ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY created_at DESC, id DESC) AS rn
          FROM wall_posts WHERE slug=? AND status='visible' AND parent_id IN (${placeholders})
        ) WHERE rn<=? ORDER BY created_at ASC, id ASC`
@@ -343,12 +621,12 @@ async function attachWallReplyPreviews(db, slug, rows, context) {
   for (const row of previews.results || []) {
     const parentId = Number(row.parent_id);
     if (!repliesById.has(parentId)) repliesById.set(parentId, []);
-    repliesById.get(parentId).push(formatWallPost(row, { canDelete: canDeletePost(row, context) }));
+    repliesById.get(parentId).push(formatWallPost(row, { canDelete: canDeletePost(row, context), agent: context.agent }));
   }
   return rows.map(row => ({ ...row, reply_count: countById.get(Number(row.id)) || 0, replies: repliesById.get(Number(row.id)) || [] }));
 }
 
-async function listWallPosts(request, env, alias) {
+async function listWallPosts(request, env, alias, agent) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     const res = wallError(new FileError('不支持此方法', 405));
     res.headers.set('Allow', 'GET, HEAD, OPTIONS');
@@ -370,7 +648,7 @@ async function listWallPosts(request, env, alias) {
   }
 
   // 时间倒序 + id 倒序；游标用 (created_at, id) 组合，避免同一秒的多条帖子漏读或重读。
-  let sql = "SELECT id, parent_id, name, text, images, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND status='visible' AND parent_id=0";
+  let sql = "SELECT id, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND status='visible' AND parent_id=0";
   const args = [alias.slug];
   if (cursor) {
     sql += ' AND (created_at < ? OR (created_at = ? AND id < ?))';
@@ -381,16 +659,13 @@ async function listWallPosts(request, env, alias) {
 
   const { results } = await env.DB.prepare(sql).bind(...args).all();
   const rows = results.slice(0, limit);
-  const principal = await wallPrincipal(request, env);
-  const admin = permit(principal, 'admin');
-  const token = wallToken(request);
-  const context = { admin, tokenHash: token ? await hashSecret(token) : '' };
+  const context = await wallRequestContext(request, env, agent);
   if (request.method === 'HEAD') return new Response(null, { headers: jsonHeaders() });
   const withReplies = await attachWallReplyPreviews(env.DB, alias.slug, rows, context);
   return wallJson({
     slug: alias.slug,
     posts: withReplies.map(row => ({
-      ...formatWallPost(row, { canDelete: canDeletePost(row, context) }),
+      ...formatWallPost(row, { canDelete: canDeletePost(row, context), agent }),
       reply_count: Number(row.reply_count) || 0,
       replies: row.replies,
     })),
@@ -402,7 +677,7 @@ async function listWallPosts(request, env, alias) {
 // - 不带 before：返回最新的一页（页内仍按 created_at ASC, id ASC），next_before 为页内最早一条的 id；
 // - 带 before=<上一页 next_before>：继续往前加载更早的一页；
 // - next_before=null 表示这一侧没有更多回复。
-async function listWallReplies(request, env, alias, rawId) {
+async function listWallReplies(request, env, alias, rawId, agent) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     const res = wallError(new FileError('不支持此方法', 405));
     res.headers.set('Allow', 'GET, HEAD, OPTIONS');
@@ -429,7 +704,7 @@ async function listWallReplies(request, env, alias, rawId) {
     if (!cursor) fail('分页游标不存在', 400);
   }
 
-  let sql = "SELECT id, parent_id, name, text, images, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND parent_id=? AND status='visible'";
+  let sql = "SELECT id, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND parent_id=? AND status='visible'";
   const args = [alias.slug, postId];
   if (cursor) {
     sql += ' AND (created_at < ? OR (created_at = ? AND id < ?))';
@@ -445,21 +720,18 @@ async function listWallReplies(request, env, alias, rawId) {
   const newestFirst = results.slice(0, limit);
   const rows = newestFirst.slice().reverse();
 
-  const principal = await wallPrincipal(request, env);
-  const admin = permit(principal, 'admin');
-  const token = wallToken(request);
-  const context = { admin, tokenHash: token ? await hashSecret(token) : '' };
+  const context = await wallRequestContext(request, env, agent);
   if (request.method === 'HEAD') return new Response(null, { headers: jsonHeaders() });
   return wallJson({
     slug: alias.slug,
     post_id: postId,
-    replies: rows.map(row => formatWallPost(row, { canDelete: canDeletePost(row, context) })),
+    replies: rows.map(row => formatWallPost(row, { canDelete: canDeletePost(row, context), agent })),
     reply_count: Number(total?.count) || 0,
     next_before: results.length > limit ? Number(newestFirst[newestFirst.length - 1].id) : null,
   });
 }
 
-async function createWallPost(request, env, alias) {
+async function createWallPost(request, env, alias, agent = null) {
   if (request.method !== 'POST') {
     const res = wallError(new FileError('不支持此方法', 405));
     res.headers.set('Allow', 'GET, HEAD, POST, OPTIONS');
@@ -477,31 +749,43 @@ async function createWallPost(request, env, alias) {
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail('请求体必须是 JSON 对象', 400);
 
-  const name = normalizeWallName(body.name);
-  const text = normalizeWallText(body.text);
-  const imageIds = parseWallImageIds(body.image_ids);
-  if (!text && !imageIds.length) fail('写点什么或加一张图再发布', 400);
+  // Agent 钥匙只能回复（reply）或发主帖（post）：回复也必须带 parent_id。
   const parentId = parseWallParentId(body.parent_id);
   const isReply = parentId > 0;
+  requireAgentScope(agent, isReply ? 'reply' : 'post', isReply ? '这把钥匙没有回复权限' : '这把钥匙只能回复，不能发主帖');
+  // Agent 的显示名固定为钥匙名：正文里自报的 name 不覆盖它，避免冒名。
+  const name = agent ? normalizeWallName(agent.name) : normalizeWallName(body.name);
+  const text = normalizeWallText(body.text);
+  const imageIds = parseWallImageIds(body.image_ids);
+  const attachmentInput = parseWallAttachmentInput(body.attachments);
+  if (!text && !imageIds.length && !attachmentInput.length) fail('写点什么，或加一张图 / 附件再发布', 400);
   const now = Date.now();
   const ipHash = await wallIpHash(env, alias.slug, wallClientIp(request));
-  // 回复单列 10 条/10 分钟的额度，与主帖的 5 条互不占用；图片上传另有自己的额度。
-  const reason = isReply ? 'reply' : 'post';
-  const limit = isReply ? WALL_LIMITS.repliesPerWindow : WALL_LIMITS.postsPerWindow;
-  const windowed = takeWallHit(`${reason}\u0000${alias.slug}\u0000${ipHash}`, limit, now);
-  if (!windowed.allowed) return wallRateLimited(windowed.retryAfter);
-  const persisted = await wallPostQuota(env, alias.slug, ipHash, now, { reply: isReply });
-  if (!persisted.allowed) return wallRateLimited(persisted.retryAfter);
+  // 回复单列 10 条/10 分钟的额度，与主帖的 5 条互不占用；图片与附件上传另有一档。
+  if (agent) {
+    const keyed = takeAgentWriteHit(agent.id, now);
+    if (!keyed.allowed) return wallAgentRateLimited(keyed.retryAfter);
+  } else {
+    const reason = isReply ? 'reply' : 'post';
+    const limit = isReply ? WALL_LIMITS.repliesPerWindow : WALL_LIMITS.postsPerWindow;
+    const windowed = takeWallHit(`${reason}\u0000${alias.slug}\u0000${ipHash}`, limit, now);
+    if (!windowed.allowed) return wallRateLimited(windowed.retryAfter);
+    const persisted = await wallPostQuota(env, alias.slug, ipHash, now, { reply: isReply });
+    if (!persisted.allowed) return wallRateLimited(persisted.retryAfter);
+  }
   // 只允许回复同 slug 的可见主帖；限速通过后再查，超限请求不额外读 D1。
   const parent = await resolveWallParent(env.DB, alias.slug, parentId);
   const images = await resolveWallImages(env.DB, alias.slug, imageIds);
+  const attachments = await resolveWallAttachments(env.DB, alias.slug, attachmentInput);
 
   const createdAt = new Date(now).toISOString();
-  const token = `wt_${randomHex(24)}`;
-  const tokenHash = await hashSecret(token);
+  const authorKind = agent ? 'agent' : 'human';
+  // Agent 发布的内容不能删，也就不发一次性 wall_token：服务端只留哈希给人类作者。
+  const token = agent ? '' : `wt_${randomHex(24)}`;
+  const tokenHash = token ? await hashSecret(token) : '';
   const result = await env.DB.prepare(
-    "INSERT INTO wall_posts (slug, parent_id, name, text, images, created_at, status, author_token_hash, ip_hash) VALUES (?, ?, ?, ?, ?, ?, 'visible', ?, ?)"
-  ).bind(alias.slug, parent, name, text, JSON.stringify(images), createdAt, tokenHash, ipHash).run();
+    "INSERT INTO wall_posts (slug, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash, ip_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'visible', ?, ?)"
+  ).bind(alias.slug, parent, name, text, JSON.stringify(images), JSON.stringify(attachments), authorKind, createdAt, tokenHash, ipHash).run();
 
   const post = {
     id: Number(result.meta?.last_row_id),
@@ -509,12 +793,14 @@ async function createWallPost(request, env, alias) {
     name,
     text,
     images: images.map(image => ({ id: image.id, filename: image.filename, url: buildFilePath(image.id, image.filename) })),
+    attachments: parseWallAttachments(JSON.stringify(attachments)),
+    author_kind: authorKind,
     created_at: createdAt,
     status: 'visible',
-    can_delete: true,
+    can_delete: !agent,
   };
   // wall_token 只在发帖这一刻回一次；服务端只留哈希，作者靠它删自己的帖子。
-  return wallJson({ slug: alias.slug, post, wall_token: token }, 201);
+  return wallJson({ slug: alias.slug, post, ...(token ? { wall_token: token } : {}) }, 201);
 }
 
 function looksLikeWallImage(bytes, mime) {
@@ -534,12 +820,13 @@ function looksLikeWallImage(bytes, mime) {
   return ['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'mif1', 'msf1'].includes(box);
 }
 
-async function uploadWallImage(request, env, alias) {
+async function uploadWallImage(request, env, alias, agent = null) {
   if (request.method !== 'POST') {
     const res = wallError(new FileError('不支持此方法', 405));
     res.headers.set('Allow', 'POST, OPTIONS');
     return res;
   }
+  requireAgentScope(agent, 'upload', '这把钥匙只能读取，不能上传');
   if (!env.FILES) fail('R2 存储桶未配置（env.FILES）', 503);
   const contentType = String(request.headers.get('Content-Type') || '').toLowerCase();
   if (!contentType.startsWith('multipart/form-data')) fail('图片须用 multipart/form-data 上传', 415);
@@ -550,7 +837,8 @@ async function uploadWallImage(request, env, alias) {
 
   const now = Date.now();
   const ipHash = await wallIpHash(env, alias.slug, wallClientIp(request));
-  const windowed = takeWallHit(`image\u0000${alias.slug}\u0000${ipHash}`, WALL_LIMITS.imagesPerWindow, now);
+  // 图片与附件共用同一档上传额度：同一 IP 每 slug 每 10 分钟 20 个。
+  const windowed = takeWallHit(`upload\u0000${alias.slug}\u0000${ipHash}`, WALL_LIMITS.imagesPerWindow, now);
   if (!windowed.allowed) return wallRateLimited(windowed.retryAfter);
 
   const filename = typeof file.name === 'string' ? file.name : '';
@@ -589,38 +877,167 @@ async function uploadWallImage(request, env, alias) {
   }, 201);
 }
 
-// 删一条帖子的图片（R2 对象 + stored_files 记录），避免留下无法回收的孤儿。
-async function deleteWallPostImages(env, images) {
-  for (const image of parseWallImages(images)) {
-    const file = await env.DB.prepare('SELECT r2_key FROM stored_files WHERE id=?').bind(image.id).first();
-    if (file?.r2_key && env.FILES) await env.FILES.delete(file.r2_key).catch(() => {});
-    await env.DB.prepare('DELETE FROM stored_files WHERE id=?').bind(image.id).run();
+// ---- 附件上传：白名单 + 上限 + 魔数检查，落 R2 与 stored_files（scope='wall'）----
+const WALL_ATTACHMENT_BLOCKED_EXT = new Set([
+  'html', 'htm', 'xhtml', 'shtml', 'svg', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx',
+  'exe', 'msi', 'bat', 'cmd', 'com', 'scr', 'sh', 'bash', 'zsh', 'ps1', 'php', 'asp', 'aspx', 'jsp', 'jar',
+]);
+const WALL_ATTACHMENT_BLOCKED_HINT = '为了安全，HTML、SVG、脚本与可执行文件（.html/.svg/.js/.exe/.sh 等）不能作为附件';
+
+function wallAttachmentLimit(limit) {
+  if (limit === 'video') return WALL_LIMITS.attachmentVideoBytes;
+  if (limit === 'text') return WALL_LIMITS.attachmentTextBytes;
+  return WALL_LIMITS.attachmentDocBytes;
+}
+
+function wallAttachmentLimitLabel(limit) {
+  return `${Math.round(wallAttachmentLimit(limit) / 1024 / 1024)} MB`;
+}
+
+// 内容校验只做「是不是它自称的那种文件」：PDF 头、ZIP/OOXML 头、MP4/MOV 的 ftyp、纯文本的 UTF-8。
+// 这样即使改名成 .pdf 的 HTML 也进不来；文本类本身以 text/plain 之类返回并带 nosniff，不会被执行。
+function looksLikeWallAttachment(bytes, mime) {
+  const tag = (at, text) => {
+    if (bytes.length < at + text.length) return false;
+    for (let i = 0; i < text.length; i++) if (bytes[at + i] !== text.charCodeAt(i)) return false;
+    return true;
+  };
+  if (mime === 'application/pdf') return tag(0, '%PDF');
+  if (mime === 'application/zip' || mime.includes('openxmlformats')) {
+    return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b
+      && ((bytes[2] === 0x03 && bytes[3] === 0x04) || (bytes[2] === 0x05 && bytes[3] === 0x06) || (bytes[2] === 0x07 && bytes[3] === 0x08));
+  }
+  if (mime === 'video/mp4' || mime === 'video/quicktime') {
+    return ['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip'].some(box => tag(4, box));
+  }
+  // 纯文本：不允许 NUL，且必须是合法 UTF-8。
+  if (bytes.includes(0)) return false;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return true;
+  } catch {
+    return false;
   }
 }
 
-// 删帖：删主帖时连带删除其全部回复记录与这些回复的图片；删回复只清这一条。
+async function uploadWallAttachment(request, env, alias, agent = null) {
+  if (request.method !== 'POST') {
+    const res = wallError(new FileError('不支持此方法', 405));
+    res.headers.set('Allow', 'POST, OPTIONS');
+    return res;
+  }
+  requireAgentScope(agent, 'upload', '这把钥匙只能读取，不能上传');
+  if (!env.FILES) fail('R2 存储桶未配置（env.FILES）', 503);
+  const contentType = String(request.headers.get('Content-Type') || '').toLowerCase();
+  if (!contentType.startsWith('multipart/form-data')) fail('附件须用 multipart/form-data 上传', 415);
+  const form = await request.formData().catch(() => null);
+  if (!form) fail('无效的表单上传数据', 400);
+  const file = form.get('file') || form.get('attachment');
+  if (!file || typeof file.arrayBuffer !== 'function') fail('请在表单中提供 file 字段', 400);
+
+  const now = Date.now();
+  const ipHash = await wallIpHash(env, alias.slug, wallClientIp(request));
+  const windowed = takeWallHit(`upload\u0000${alias.slug}\u0000${ipHash}`, WALL_LIMITS.imagesPerWindow, now);
+  if (!windowed.allowed) return wallRateLimited(windowed.retryAfter);
+
+  const filename = typeof file.name === 'string' ? file.name : '';
+  const baseType = String(file.type || '').toLowerCase().split(';')[0].trim();
+  const dot = filename.lastIndexOf('.');
+  const ext = dot < 0 ? '' : filename.slice(dot + 1).toLowerCase();
+  if (WALL_ATTACHMENT_BLOCKED.has(baseType) || (ext && WALL_ATTACHMENT_BLOCKED_EXT.has(ext))) {
+    fail(WALL_ATTACHMENT_BLOCKED_HINT, 400);
+  }
+  const extMime = ext && Object.hasOwn(WALL_ATTACHMENT_EXT_TYPES, ext) ? WALL_ATTACHMENT_EXT_TYPES[ext] : '';
+  let mime;
+  if (ext) {
+    if (!extMime) fail(`不支持这种附件类型。${WALL_ATTACHMENT_HINT}`, 400);
+    const aliases = WALL_ATTACHMENT_ALIASES[ext] || [extMime];
+    if (baseType && baseType !== 'application/octet-stream' && baseType !== extMime && !aliases.includes(baseType)) {
+      fail('附件类型与扩展名不符', 400);
+    }
+    mime = extMime;
+  } else {
+    if (!baseType || !Object.hasOwn(WALL_ATTACHMENT_TYPES, baseType)) {
+      fail(`不支持这种附件类型。${WALL_ATTACHMENT_HINT}`, 400);
+    }
+    mime = baseType;
+  }
+  const spec = WALL_ATTACHMENT_TYPES[mime];
+  const limit = wallAttachmentLimit(spec.limit);
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!bytes.byteLength) fail('附件内容不能为空', 400);
+  if (bytes.byteLength > limit) {
+    fail(`附件大小超过上限（当前 ${bytes.byteLength} 字节，上限 ${wallAttachmentLimitLabel(spec.limit)}）`, 413);
+  }
+  if (!looksLikeWallAttachment(bytes, mime)) fail('文件内容与声明的类型不符', 400);
+
+  // sanitizeFilename 只会用 MIME 反推默认扩展名；这里先补齐扩展名，保证 zip 之类不会被改成 .bin。
+  const named = /\.[A-Za-z0-9]{1,8}$/.test(filename) ? filename : `${filename || 'attachment'}.${spec.ext}`;
+  const safeName = sanitizeFilename(named, mime);
+  const id = `f_${randomHex(18)}`;
+  const r2Key = `walls/${alias.slug}/${id}/${safeName}`;
+  const createdAt = new Date(now).toISOString();
+  await env.FILES.put(r2Key, bytes, {
+    httpMetadata: { contentType: mime },
+    customMetadata: { id, filename: safeName, title: `图墙附件 · ${alias.slug}`, uploader_id: '0', scope: 'wall', created_at: createdAt },
+  });
+  await env.DB.prepare(
+    'INSERT INTO stored_files (id, r2_key, filename, title, content_type, size, uploader_id, task_id, scope, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)'
+  ).bind(id, r2Key, safeName, `图墙附件 · ${alias.slug}`, mime, bytes.byteLength, 'wall', createdAt).run();
+
+  const path = buildFilePath(id, safeName);
+  return wallJson({
+    slug: alias.slug,
+    attachment: {
+      id,
+      filename: safeName,
+      content_type: mime,
+      size: bytes.byteLength,
+      // url 内联（视频可直接播放、文本可读取）；下载一律走带 download=1 的那一条。
+      url: path,
+      download_url: `${path}?download=1`,
+    },
+  }, 201);
+}
+
+// 删一条帖子的图片与附件（R2 对象 + stored_files 记录），避免留下无法回收的孤儿。
+async function deleteWallPostFiles(env, images, attachments) {
+  const ids = new Set(parseWallImages(images).map(image => image.id));
+  for (const item of parseWallAttachments(attachments)) {
+    if (item.kind === 'file') ids.add(item.id);
+  }
+  for (const id of ids) {
+    const file = await env.DB.prepare('SELECT r2_key FROM stored_files WHERE id=?').bind(id).first();
+    if (file?.r2_key && env.FILES) await env.FILES.delete(file.r2_key).catch(() => {});
+    await env.DB.prepare('DELETE FROM stored_files WHERE id=?').bind(id).run();
+  }
+}
+
+// 删帖：删主帖时连带删除其全部回复记录与这些回复的图片/附件；删回复只清这一条。
 async function deleteWallPostRecord(env, row) {
   let deletedReplies = 0;
   if (Number(row.parent_id) === 0) {
-    const { results } = await env.DB.prepare('SELECT id, images FROM wall_posts WHERE parent_id=? AND slug=?')
+    const { results } = await env.DB.prepare('SELECT id, images, attachments FROM wall_posts WHERE parent_id=? AND slug=?')
       .bind(row.id, row.slug).all();
     for (const reply of results || []) {
-      await deleteWallPostImages(env, reply.images);
+      await deleteWallPostFiles(env, reply.images, reply.attachments);
       await env.DB.prepare('DELETE FROM wall_posts WHERE id=?').bind(reply.id).run();
       deletedReplies += 1;
     }
   }
-  await deleteWallPostImages(env, row.images);
+  await deleteWallPostFiles(env, row.images, row.attachments);
   await env.DB.prepare('DELETE FROM wall_posts WHERE id=?').bind(row.id).run();
   return deletedReplies;
 }
 
-async function deleteWallPost(request, env, alias, rawId) {
+async function deleteWallPost(request, env, alias, rawId, agent = null) {
   if (request.method !== 'DELETE') {
     const res = wallError(new FileError('不支持此方法', 405));
     res.headers.set('Allow', 'DELETE, OPTIONS');
     return res;
   }
+  if (agent) fail('Agent 钥匙不能删除内容', 403);
   if (!/^[0-9]{1,15}$/.test(String(rawId || ''))) fail('帖子 id 无效', 400);
   const id = Number(rawId);
   const row = await env.DB.prepare('SELECT * FROM wall_posts WHERE id=? AND slug=?').bind(id, alias.slug).first();
@@ -635,6 +1052,118 @@ async function deleteWallPost(request, env, alias, rawId) {
 
   const deletedReplies = await deleteWallPostRecord(env, row);
   return wallJson({ slug: alias.slug, deleted: id, deleted_replies: deletedReplies });
+}
+
+// ---- Agent 钥匙管理（仅管理员 + 同源）：挂在固定短链别名下，与别名管理同一套鉴权 ----
+const WALL_AGENT_KEY_PATH_RE = /^\/api\/file-aliases\/([^/]+)\/agent-keys(?:\/([0-9]{1,15}))?$/;
+
+function formatWallAgentKey(row) {
+  return {
+    id: Number(row.id),
+    name: row.name || '',
+    scopes: parseAgentScopes(row.scopes),
+    created_at: row.created_at,
+    last_used_at: row.last_used_at || '',
+    revoked_at: row.revoked_at || '',
+    revoked: Boolean(row.revoked_at),
+  };
+}
+
+function parseAgentKeyName(raw) {
+  if (typeof raw !== 'string') fail('name 须为字符串', 400);
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) fail('请给钥匙起个名字', 400);
+  if (Array.from(cleaned).length > WALL_LIMITS.agentKeyNameMax) {
+    fail(`钥匙名最多 ${WALL_LIMITS.agentKeyNameMax} 字`, 400);
+  }
+  return cleaned;
+}
+
+// 默认 ["read","reply"]；能写（reply/post）时自动补上 read，避免签出「能发帖却看不见帖子」的钥匙。
+function parseAgentKeyScopes(raw) {
+  if (raw == null) return ['read', 'reply'];
+  if (!Array.isArray(raw) || !raw.length) fail('scopes 须为非空数组', 400);
+  const scopes = [];
+  for (const value of raw) {
+    const scope = String(value || '').trim().toLowerCase();
+    if (!WALL_AGENT_SCOPES.includes(scope)) fail('scopes 只支持 read、reply、post', 400);
+    if (!scopes.includes(scope)) scopes.push(scope);
+  }
+  if (!scopes.includes('read')) scopes.unshift('read');
+  return WALL_AGENT_SCOPES.filter(scope => scopes.includes(scope));
+}
+
+export async function wallAgentKeyRoute(request, env, principal, path) {
+  const match = WALL_AGENT_KEY_PATH_RE.exec(String(path || ''));
+  if (!match) return null;
+  try {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: jsonHeaders() });
+    if (!principal?.id) fail('需要管理员登录', 401);
+    if (!permit(principal, 'admin') || !originAllowed(request, env, principal)) fail('仅管理员可管理图墙钥匙', 403);
+    if (!env.DB) fail('存储服务未配置', 503);
+
+    let slug;
+    try {
+      slug = decodeURIComponent(match[1]);
+    } catch {
+      fail('无效的别名编码', 400);
+    }
+    if (!FILE_ALIAS_SLUG_RE.test(slug)) fail('短链别名不存在', 404);
+    const alias = await env.DB.prepare('SELECT slug FROM file_aliases WHERE slug=?').bind(slug).first();
+    if (!alias) fail('短链别名不存在', 404);
+
+    if (!match[2]) {
+      if (request.method === 'GET') {
+        const { results } = await env.DB.prepare(
+          'SELECT id, slug, name, scopes, created_at, revoked_at, last_used_at FROM wall_agent_keys WHERE slug=? ORDER BY id DESC'
+        ).bind(slug).all();
+        return wallJson({ slug, keys: (results || []).map(formatWallAgentKey) });
+      }
+      if (request.method === 'POST') {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) fail('请求体必须是 JSON 对象', 400);
+        const name = parseAgentKeyName(body.name);
+        const scopes = parseAgentKeyScopes(body.scopes);
+        const createdAt = new Date().toISOString();
+        // 明文只在这次响应里出现一次，库里只存 SHA-256。
+        const token = `wak_${randomHex(24)}`;
+        const result = await env.DB.prepare(
+          'INSERT INTO wall_agent_keys (slug, name, key_hash, scopes, created_at) VALUES (?, ?, ?, ?, ?)'
+        ).bind(slug, name, await hashSecret(token), JSON.stringify(scopes), createdAt).run();
+        return wallJson({
+          slug,
+          key: formatWallAgentKey({
+            id: result.meta?.last_row_id, name, scopes: JSON.stringify(scopes), created_at: createdAt, revoked_at: '', last_used_at: '',
+          }),
+          token,
+        }, 201);
+      }
+      const res = wallError(new FileError('不支持此方法', 405));
+      res.headers.set('Allow', 'GET, POST, OPTIONS');
+      return res;
+    }
+
+    const id = Number(match[2]);
+    const row = await env.DB.prepare('SELECT * FROM wall_agent_keys WHERE id=? AND slug=?').bind(id, slug).first();
+    if (!row) fail('钥匙不存在', 404);
+    if (request.method === 'DELETE') {
+      // 撤销立即生效：鉴权只认 revoked_at='' 的钥匙；重复撤销保持幂等。
+      if (!row.revoked_at) {
+        row.revoked_at = new Date().toISOString();
+        await env.DB.prepare('UPDATE wall_agent_keys SET revoked_at=? WHERE id=?').bind(row.revoked_at, id).run();
+      }
+      return wallJson({ slug, key: formatWallAgentKey(row) });
+    }
+    const res = wallError(new FileError('不支持此方法', 405));
+    res.headers.set('Allow', 'DELETE, OPTIONS');
+    return res;
+  } catch (e) {
+    if (e instanceof FileError) return wallError(e);
+    throw e;
+  }
 }
 
 // 管理员删除走 /api/*（Board 只在这一层转发 wb_session）：/s/* 的 Cookie 隔离保持不变，
@@ -680,23 +1209,33 @@ export async function serveWallRequest(request, env, path, ensureDb = null) {
 
     const alias = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
     if (!alias) fail('短链别名不存在', 404);
-    const unlocked = await requireAliasAccess(request, env, alias);
+    // Agent 钥匙与短链密码二选一：钥匙有效就不必再带 wba_ Cookie；钥匙无效/撤销一律 401。
+    const agent = await resolveWallAgentKey(request, env, slug);
+    const unlocked = Boolean(agent) || await requireAliasAccess(request, env, alias);
     const rest = String(match[2] || '');
 
     // 门禁先于任何内容读取：未解锁时页面给密码页、接口一律 401，连帖子数量都不碰。
     if (!unlocked && rest !== '') return lockedResponse();
 
     if (rest === '') return await serveWallPage(request, env, slug, !unlocked);
-    if (rest === 'session') return await serveWallSession(request, env, alias);
-    if (rest === 'posts') {
-      if (request.method === 'POST') return await createWallPost(request, env, alias);
-      return await listWallPosts(request, env, alias);
+    if (rest === 'session') {
+      requireAgentScope(agent, 'read', '这把钥匙没有读取权限');
+      return await serveWallSession(request, env, alias, agent);
     }
-    if (rest === 'images') return await uploadWallImage(request, env, alias);
+    if (rest === 'posts') {
+      if (request.method === 'POST') return await createWallPost(request, env, alias, agent);
+      requireAgentScope(agent, 'read', '这把钥匙没有读取权限');
+      return await listWallPosts(request, env, alias, agent);
+    }
+    if (rest === 'images') return await uploadWallImage(request, env, alias, agent);
+    if (rest === 'attachments') return await uploadWallAttachment(request, env, alias, agent);
     const repliesMatch = /^posts\/([0-9]{1,15})\/replies$/.exec(rest);
-    if (repliesMatch) return await listWallReplies(request, env, alias, repliesMatch[1]);
+    if (repliesMatch) {
+      requireAgentScope(agent, 'read', '这把钥匙没有读取权限');
+      return await listWallReplies(request, env, alias, repliesMatch[1], agent);
+    }
     const postMatch = /^posts\/([^/]+)$/.exec(rest);
-    if (postMatch) return await deleteWallPost(request, env, alias, postMatch[1]);
+    if (postMatch) return await deleteWallPost(request, env, alias, postMatch[1], agent);
     fail('不支持此方法', 405);
   } catch (e) {
     if (e instanceof FileError) return wallError(e);

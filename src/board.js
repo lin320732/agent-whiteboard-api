@@ -104,7 +104,12 @@ export default {
       const gateCookies = aliasGateCookies(request.headers.get("Cookie"));
       if (gateCookies) forwarded.headers.set("Cookie", gateCookies);
       else forwarded.headers.delete("Cookie");
-      forwarded.headers.delete("Authorization");
+      // 图墙 Agent 钥匙（wak_）例外：它本来就是给外部 Agent 用的短链凭据，可以走 Board 域名；
+      // 其它 Bearer（管理台 Agent Token、会话）依旧不出这个代理。
+      const authorization = String(request.headers.get("Authorization") || "").trim();
+      if (/^Bearer\s+wak_[a-f0-9]{48}$/i.test(authorization)) forwarded.headers.set("Authorization", authorization);
+      else forwarded.headers.delete("Authorization");
+      if (!String(request.headers.get("X-Wall-Agent-Key") || "").trim()) forwarded.headers.delete("X-Wall-Agent-Key");
       forwarded.headers.set("X-Whiteboard-Require-Auth", "1");
       const res = await env.API.fetch(forwarded);
       const headers = new Headers(res.headers);

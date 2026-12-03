@@ -839,3 +839,208 @@ html { overflow-anchor: none; }
   .wall-count { order: 3; width: 100%; margin-left: 0; text-align: right; }
   .wall-composer-actions .wall-primary { margin-left: auto; }
 }
+
+/* ---- 附件与链接卡片：名字 + 大小 + 图标，窄屏不撑出横向滚动 ---- */
+.wall-editor-attachments,
+.wall-attachments {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wall-attachment {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-soft);
+}
+
+.wall-attachment-file { flex-wrap: wrap; }
+
+.wall-attachment-icon {
+  flex: none;
+  min-width: 40px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  text-align: center;
+}
+
+.wall-attachment-meta {
+  display: grid;
+  gap: 1px;
+  flex: 1 1 8em;
+  min-width: 0;
+}
+
+.wall-attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.wall-attachment-size {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.wall-attachment-download,
+.wall-attachment-preview,
+.wall-attachment-remove {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--accent-strong);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+.wall-attachment-download:hover,
+.wall-attachment-preview:hover,
+.wall-attachment-remove:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  text-decoration: none;
+}
+
+.wall-attachment-remove { color: var(--ink-muted); padding: 3px 9px; }
+
+.wall-attachment-text {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-control);
+  background: var(--surface-soft);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 视频走 <video controls preload="metadata">：浏览器按 Range 拖动进度，不整段预载。 */
+.wall-attachment-video {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  min-width: 0;
+}
+
+.wall-attachment-video video {
+  width: 100%;
+  max-height: 420px;
+  border-radius: var(--radius-control);
+  background: #0b0f16;
+  display: block;
+}
+
+.wall-attachment-video figcaption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 2px;
+}
+
+.wall-link-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent-border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  text-decoration: none;
+}
+
+.wall-link-card:hover,
+.wall-link-card:focus-visible {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  text-decoration: none;
+}
+
+.wall-link-text {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.wall-link-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.wall-link-domain {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.wall-link-form {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-soft);
+}
+
+.wall-link-input {
+  min-height: 0;
+  padding: 8px 10px;
+  background: var(--surface);
+}
+
+.wall-link-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Agent 内容：名字后面跟一个「助手」徽标，鼠标悬停/读屏都能看出不是本人发的。 */
+.wall-agent-badge {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+/* 发布框现在有「图片 / 附件 / 链接」三个入口：390px 下换行，字数与发布留在第二行。 */
+.wall-composer-actions { flex-wrap: wrap; }
+
+@media (max-width: 719px) {
+  .wall-composer:not(.wall-reply-form) .wall-composer-actions { row-gap: 8px; }
+  .wall-composer > .wall-composer-actions .wall-count { order: 3; width: 100%; margin-left: 0; text-align: right; }
+  .wall-composer > .wall-composer-actions .wall-primary { margin-left: auto; }
+}

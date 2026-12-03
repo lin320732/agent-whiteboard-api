@@ -6,6 +6,7 @@
 // 大图画廊（同组左右切换、滑动、方向键、滚动锁定）的手势与索引在 wall-gallery.js，
 // 这里只负责把它接到 DOM 上。
 import {
+  WALL_MAX_ATTACHMENTS,
   WALL_MAX_IMAGES,
   WALL_MAX_TEXT,
   canDeletePost,
@@ -16,13 +17,16 @@ import {
   editorImageLabel,
   formatBytes,
   imageRetryUrl,
+  linkDomain,
   normalizeNickname,
   planImageSelection,
+  renderEditorAttachments,
   renderEditorThumbs,
   renderFeedFooter,
   renderPost,
   renderPostSkeleton,
   renderReplySection,
+  safeLinkUrl,
 } from './wall-view.js';
 import {
   attachReachLoader,
@@ -38,6 +42,21 @@ import {
 
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+// 与后端 0028 白名单一致：先按扩展名给出类型与上限，明显不收的文件不必上传再被拒。
+const ATTACHMENT_RULES = {
+  mp4: ['video/mp4', 80],
+  mov: ['video/quicktime', 80],
+  pdf: ['application/pdf', 25],
+  docx: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 25],
+  xlsx: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 25],
+  pptx: ['application/vnd.openxmlformats-officedocument.presentationml.presentation', 25],
+  zip: ['application/zip', 25],
+  txt: ['text/plain', 5],
+  md: ['text/markdown', 5],
+  markdown: ['text/markdown', 5],
+  csv: ['text/csv', 5],
+};
+const ATTACHMENT_EXT_HINT = '支持 MP4/MOV（80 MB）、PDF、DOCX/XLSX/PPTX、ZIP（25 MB）与 TXT/Markdown/CSV（5 MB）';
 const NAME_KEY = slug => `wbWallName:${slug}`;
 const TOKEN_KEY = slug => `wbWallTokens:${slug}`;
 
@@ -98,7 +117,46 @@ function forgetToken(slug, postId) {
   writeJson(TOKEN_KEY(slug), tokens);
 }
 
-const emptyDraft = () => ({ text: '', pending: [], uploading: 0, busy: false, error: '' });
+const emptyDraft = () => ({
+  text: '',
+  pending: [],
+  files: [],
+  link: null,
+  linkOpen: false,
+  uploading: 0,
+  busy: false,
+  error: '',
+});
+
+// 客户端预检：只按扩展名判断类型与大小，最终仍以服务端校验为准。
+function checkAttachment(file) {
+  const name = String(file?.name || '');
+  const dot = name.lastIndexOf('.');
+  const ext = dot < 0 ? '' : name.slice(dot + 1).toLowerCase();
+  const rule = Object.hasOwn(ATTACHMENT_RULES, ext) ? ATTACHMENT_RULES[ext] : null;
+  if (!rule) return { error: `不支持这种附件类型（${name || '未命名文件'}）。${ATTACHMENT_EXT_HINT}` };
+  const [type, maxMb] = rule;
+  if (Number(file.size) > maxMb * 1024 * 1024) {
+    return { error: `${name} 超过 ${maxMb} MB 上限（当前 ${formatBytes(file.size)}）` };
+  }
+  return { type, maxMb, error: '' };
+}
+
+function attachmentPayload(files, link) {
+  const list = (Array.isArray(files) ? files : [])
+    .filter(item => item && item.id && !item.uploading && !item.error)
+    .map(item => ({ kind: 'file', id: item.id }));
+  const url = safeLinkUrl(link?.url);
+  if (url) list.push({ kind: 'link', url, title: String(link?.title || '').slice(0, 120) });
+  return list;
+}
+
+function hasContent(text, images, files, link) {
+  if (String(text || '').trim()) return true;
+  if ((images || []).some(item => item?.id && !item.uploading && !item.error)) return true;
+  if ((files || []).some(item => item?.id && !item.uploading && !item.error)) return true;
+  return Boolean(safeLinkUrl(link?.url));
+}
 
 export function startWallPage() {
   const slug = currentSlug();
@@ -116,6 +174,12 @@ export function startWallPage() {
     attach: node('wallAttach'),
     attachLabel: node('wallAttachLabel'),
     imageInput: node('wallImageInput'),
+    files: node('wallFiles'),
+    attachFile: node('wallAttachFile'),
+    attachFileLabel: node('wallAttachFileLabel'),
+    fileInput: node('wallFileInput'),
+    linkAdd: node('wallLinkAdd'),
+    linkForm: node('wallLinkForm'),
     publish: node('wallPublish'),
     composerError: node('wallComposerError'),
     status: node('wallStatus'),
@@ -144,6 +208,9 @@ export function startWallPage() {
     tokens: loadTokens(slug),
     isAdmin: false,
     pending: [],
+    // 已上传的附件与（最多一张）链接卡片；与图片可同时存在，合计不超过 6 项。
+    files: [],
+    link: null,
     busy: false,
     // 按主帖 id 保存回复区的分页器与界面状态（展开、就地回复草稿），重绘时不丢。
     replies: new Map(),
@@ -469,9 +536,27 @@ export function startWallPage() {
     syncAttachState();
   }
 
+  // ---- 附件与链接卡片（发帖与回复共用同一套渲染和校验）----
+  function syncAttachFileState() {
+    const full = state.files.length + (state.link ? 1 : 0) >= WALL_MAX_ATTACHMENTS;
+    els.fileInput.disabled = full;
+    els.attachFile.classList.toggle('is-disabled', full);
+    els.attachFile.title = full ? `每条最多 ${WALL_MAX_ATTACHMENTS} 个附件` : '';
+    els.attachFileLabel.textContent = full ? `已选 ${WALL_MAX_ATTACHMENTS} 个` : '添加附件';
+    els.linkAdd.disabled = Boolean(state.link);
+    els.linkAdd.title = state.link ? '每条只有一个链接卡片' : '';
+  }
+
+  function renderPendingAttachments() {
+    const rows = renderEditorAttachments({ files: state.files, link: state.link });
+    els.files.innerHTML = rows;
+    els.files.hidden = !rows;
+    syncAttachFileState();
+  }
+
   function syncPublishState() {
     els.publish.disabled = state.busy || uploading > 0
-      || (!els.text.value.trim() && state.pending.length === 0);
+      || !hasContent(els.text.value, state.pending, state.files, state.link);
     els.textCount.textContent = `${Array.from(els.text.value).length} / ${WALL_MAX_TEXT}`;
   }
 
@@ -519,12 +604,166 @@ export function startWallPage() {
     }
   }
 
+  // ---- 链接卡片：地址必填、标题可选；每条只有一个 ----
+  function openLinkForm(form, open) {
+    if (!form) return;
+    form.hidden = !open;
+    if (open) form.querySelector('[data-link-url]')?.focus();
+  }
+
+  function setLinkError(form, message) {
+    const el = form?.querySelector('[data-link-error]');
+    if (!el) return;
+    el.textContent = message || '';
+    el.hidden = !message;
+  }
+
+  function clearLinkForm(form) {
+    for (const input of form?.querySelectorAll('input') || []) input.value = '';
+    setLinkError(form, '');
+  }
+
+  function readLinkForm(form) {
+    const url = safeLinkUrl(form?.querySelector('[data-link-url]')?.value);
+    const title = String(form?.querySelector('[data-link-title]')?.value || '').replace(/\s+/g, ' ').trim();
+    if (!url) return { error: '请填写 http/https 开头的链接地址' };
+    if (Array.from(title).length > 120) return { error: '链接标题最多 120 字' };
+    return { url, title };
+  }
+
+  // 主发布框与回复框共用：按 data-link-form 的 scope 写回各自的草稿。
+  function applyLink(form) {
+    const result = readLinkForm(form);
+    if (result.error) {
+      setLinkError(form, result.error);
+      return false;
+    }
+    const scope = String(form?.dataset.linkForm || '');
+    if (scope === 'post') {
+      if (state.files.length + 1 > WALL_MAX_ATTACHMENTS) {
+        setLinkError(form, `每条最多 ${WALL_MAX_ATTACHMENTS} 个附件`);
+        return false;
+      }
+      state.link = { url: result.url, title: result.title };
+      clearLinkForm(form);
+      openLinkForm(form, false);
+      renderPendingAttachments();
+      syncPublishState();
+      setStatus(`已添加链接卡片：${linkDomain(result.url)}`);
+      return true;
+    }
+    const entry = replyEntry(Number(scope));
+    if (!entry) return false;
+    if (entry.draft.files.length + 1 > WALL_MAX_ATTACHMENTS) {
+      setLinkError(form, `每条最多 ${WALL_MAX_ATTACHMENTS} 个附件`);
+      return false;
+    }
+    entry.draft.link = { url: result.url, title: result.title };
+    entry.draft.error = '';
+    clearLinkForm(form);
+    openLinkForm(form, false);
+    entry.draft.linkOpen = false;
+    renderReplyAttachments(Number(scope));
+    syncReplyForm(Number(scope));
+    return true;
+  }
+
+  // 文本附件点「查看」：取 ?format=json 的正文，截前 2000 字内联展开，不跳页也不新开标签。
+  async function toggleAttachmentText(button) {
+    const row = button.closest('.wall-attachment-file');
+    const box = row?.nextElementSibling;
+    if (!row || !box || box.tagName !== 'PRE') return;
+    if (!box.hidden) {
+      box.hidden = true;
+      button.textContent = '查看';
+      button.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    if (box.dataset.loaded !== '1') {
+      let url;
+      try {
+        url = new URL(button.dataset.attachmentPreview || '', window.location.origin);
+      } catch {
+        url = null;
+      }
+      if (!url || url.origin !== window.location.origin || !/^\/api\/files\/f_/.test(url.pathname)) {
+        setStatus('这个附件不能在线预览，请直接下载', { error: true });
+        return;
+      }
+      url.searchParams.set('format', 'json');
+      button.disabled = true;
+      try {
+        const res = await fetch(url.href, { credentials: 'same-origin', cache: 'no-store' });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) throw new Error(data?.error || '读取失败');
+        const text = String(data.file?.content ?? '');
+        const all = Array.from(text);
+        box.textContent = all.slice(0, 2000).join('') + (all.length > 2000 ? '…' : '');
+        box.dataset.loaded = '1';
+      } catch (error) {
+        setStatus(error.message || '读取附件内容失败', { error: true });
+        return;
+      } finally {
+        button.disabled = false;
+      }
+    }
+    box.hidden = false;
+    button.textContent = '收起';
+    button.setAttribute('aria-expanded', 'true');
+  }
+
+  async function addAttachments(list) {
+    const incoming = Array.from(list || []);
+    if (!incoming.length) return;
+    const room = Math.max(0, WALL_MAX_ATTACHMENTS - state.files.length - (state.link ? 1 : 0));
+    if (incoming.length > room) {
+      setComposerError(room > 0
+        ? `每条最多 ${WALL_MAX_ATTACHMENTS} 个附件，本次只添加了 ${room} 个`
+        : `每条最多 ${WALL_MAX_ATTACHMENTS} 个附件`);
+    } else {
+      setComposerError('');
+    }
+    for (const file of incoming.slice(0, room)) {
+      const check = checkAttachment(file);
+      if (check.error) {
+        setComposerError(check.error);
+        continue;
+      }
+      const item = { uploading: true, name: file.name, size: file.size, id: '', content_type: check.type, error: false };
+      state.files.push(item);
+      uploading += 1;
+      renderPendingAttachments();
+      syncPublishState();
+      const form = new FormData();
+      form.append('file', file, file.name || 'attachment');
+      try {
+        const data = await request('/attachments', { method: 'POST', body: form });
+        item.id = data.attachment.id;
+        item.filename = data.attachment.filename;
+        item.size = data.attachment.size;
+        item.content_type = data.attachment.content_type;
+      } catch (error) {
+        if (error.status === 401) return showGate();
+        item.error = true;
+        state.files = state.files.filter(entry => entry !== item);
+        setComposerError(error.status === 429
+          ? '上传太频繁了，请过一会儿再试'
+          : (error.message || '附件上传失败'));
+      } finally {
+        item.uploading = false;
+        uploading = Math.max(0, uploading - 1);
+        renderPendingAttachments();
+        syncPublishState();
+      }
+    }
+  }
+
   async function publish() {
     if (state.busy) return;
     const text = clampText(els.text.value.trim(), WALL_MAX_TEXT);
     const images = state.pending.filter(item => !item.uploading && !item.error && item.id);
-    if (!text && !images.length) {
-      setComposerError('写点什么或加一张图再发布');
+    if (!hasContent(text, images, state.files, state.link)) {
+      setComposerError('写点什么，或加一张图 / 附件再发布');
       return;
     }
     state.busy = true;
@@ -535,13 +774,23 @@ export function startWallPage() {
       const data = await request('/posts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: state.name ?? '', text, image_ids: images.map(item => item.id) }),
+        body: JSON.stringify({
+          name: state.name ?? '',
+          text,
+          image_ids: images.map(item => item.id),
+          attachments: attachmentPayload(state.files, state.link),
+        }),
       });
       if (data.wall_token) saveToken(slug, data.post.id, data.wall_token);
       state.tokens = loadTokens(slug);
       els.text.value = '';
       state.pending = [];
+      state.files = [];
+      state.link = null;
+      openLinkForm(els.linkForm, false);
+      clearLinkForm(els.linkForm);
       renderPending();
+      renderPendingAttachments();
       // 新帖直接插到列表最前，不再整表重绘，也不打断已经加载的分页游标。
       feed.prependPost(data.post);
       setStatus('');
@@ -577,21 +826,126 @@ export function startWallPage() {
     const input = form.querySelector('[data-reply-file]');
     const attach = form.querySelector('[data-reply-attach]');
     const label = form.querySelector('[data-reply-attach-label]');
+    const fileInput = form.querySelector('[data-reply-file-attachment]');
+    const fileAttach = form.querySelector('[data-reply-attach-file]');
+    const linkButton = form.querySelector('[data-reply-link]');
+    const linkForm = form.querySelector('[data-link-form]');
     const error = form.querySelector('[data-reply-error]');
     const full = draft.pending.length >= WALL_MAX_IMAGES;
-    const hasImage = draft.pending.some(item => item.id && !item.uploading && !item.error);
+    const attachmentsFull = draft.files.length + (draft.link ? 1 : 0) >= WALL_MAX_ATTACHMENTS;
     if (count) count.textContent = `${Array.from(draft.text || '').length} / ${WALL_MAX_TEXT}`;
     if (publish) {
-      publish.disabled = draft.busy || draft.uploading > 0 || (!String(draft.text || '').trim() && !hasImage);
+      publish.disabled = draft.busy || draft.uploading > 0
+        || !hasContent(draft.text, draft.pending, draft.files, draft.link);
       publish.textContent = draft.busy ? '发布中…' : '发布';
     }
     if (input) input.disabled = full;
     if (attach) attach.classList.toggle('is-disabled', full);
     if (label) label.textContent = full ? `已选 ${WALL_MAX_IMAGES} 张` : '添加图片';
+    if (fileInput) fileInput.disabled = attachmentsFull;
+    if (fileAttach) fileAttach.classList.toggle('is-disabled', attachmentsFull);
+    if (linkButton) {
+      linkButton.disabled = Boolean(draft.link);
+      linkButton.title = draft.link ? '每条只有一个链接卡片' : '';
+    }
+    if (linkForm && draft.linkOpen === false) linkForm.hidden = true;
     if (error) {
       error.textContent = draft.error || '';
       error.hidden = !draft.error;
     }
+  }
+
+  function renderReplyAttachments(postId) {
+    const id = Number(postId);
+    const entry = replyEntry(id);
+    const box = replyFormFor(id)?.querySelector('[data-reply-files]');
+    if (!entry || !box) return;
+    const rows = renderEditorAttachments({ files: entry.draft.files, link: entry.draft.link });
+    box.innerHTML = rows;
+    box.hidden = !rows;
+  }
+
+  async function addReplyAttachments(postId, list) {
+    const id = Number(postId);
+    const entry = replyEntry(id);
+    const incoming = Array.from(list || []);
+    if (!entry || !incoming.length) return;
+    const draft = entry.draft;
+    const room = Math.max(0, WALL_MAX_ATTACHMENTS - draft.files.length - (draft.link ? 1 : 0));
+    if (incoming.length > room) {
+      draft.error = room > 0
+        ? `每条最多 ${WALL_MAX_ATTACHMENTS} 个附件，本次只添加了 ${room} 个`
+        : `每条最多 ${WALL_MAX_ATTACHMENTS} 个附件`;
+    } else {
+      draft.error = '';
+    }
+    for (const file of incoming.slice(0, room)) {
+      const check = checkAttachment(file);
+      if (check.error) {
+        draft.error = check.error;
+        continue;
+      }
+      const item = { uploading: true, name: file.name, size: file.size, id: '', content_type: check.type, error: false };
+      draft.files.push(item);
+      draft.uploading += 1;
+      renderReplyAttachments(id);
+      syncReplyForm(id);
+      const form = new FormData();
+      form.append('file', file, file.name || 'attachment');
+      try {
+        const data = await request('/attachments', { method: 'POST', body: form });
+        item.id = data.attachment.id;
+        item.filename = data.attachment.filename;
+        item.size = data.attachment.size;
+        item.content_type = data.attachment.content_type;
+      } catch (error) {
+        if (error.status === 401) return showGate();
+        item.error = true;
+        draft.files = draft.files.filter(entry => entry !== item);
+        draft.error = error.status === 429
+          ? '上传太频繁了，请过一会儿再试'
+          : (error.message || '附件上传失败');
+      } finally {
+        item.uploading = false;
+        draft.uploading = Math.max(0, draft.uploading - 1);
+        renderReplyAttachments(id);
+        syncReplyForm(id);
+      }
+    }
+  }
+
+  function removeReplyAttachment(postId, index) {
+    const entry = replyEntry(postId);
+    if (!entry) return;
+    entry.draft.files.splice(index, 1);
+    entry.draft.error = '';
+    renderReplyAttachments(Number(postId));
+    syncReplyForm(Number(postId));
+  }
+
+  function removeReplyLink(postId) {
+    const entry = replyEntry(postId);
+    if (!entry) return;
+    entry.draft.link = null;
+    entry.draft.error = '';
+    renderReplyAttachments(Number(postId));
+    syncReplyForm(Number(postId));
+  }
+
+  function toggleReplyLink(postId) {
+    const id = Number(postId);
+    const entry = replyEntry(id);
+    const form = replyFormFor(id)?.querySelector('[data-link-form]');
+    if (!entry || !form) return;
+    if (entry.draft.link) {
+      entry.draft.error = '每条只有一个链接卡片，先移除现有的再添加';
+      syncReplyForm(id);
+      return;
+    }
+    entry.draft.linkOpen = form.hidden;
+    form.hidden = !form.hidden;
+    if (entry.draft.linkOpen) form.querySelector('[data-link-url]')?.focus();
+    else clearLinkForm(form);
   }
 
   function renderReplyThumbs(postId) {
@@ -699,8 +1053,8 @@ export function startWallPage() {
     draft.text = textarea?.value ?? '';
     const text = clampText(draft.text.trim(), WALL_MAX_TEXT);
     const images = draft.pending.filter(item => item.id && !item.uploading && !item.error);
-    if (!text && !images.length) {
-      draft.error = '写点什么或加一张图再发布';
+    if (!hasContent(text, images, draft.files, draft.link)) {
+      draft.error = '写点什么，或加一张图 / 附件再回复';
       syncReplyForm(id);
       return;
     }
@@ -716,6 +1070,7 @@ export function startWallPage() {
           text,
           parent_id: id,
           image_ids: images.map(item => item.id),
+          attachments: attachmentPayload(draft.files, draft.link),
         }),
       });
       if (data.wall_token) saveToken(slug, data.post.id, data.wall_token);
@@ -1124,6 +1479,49 @@ export function startWallPage() {
       removeReplyImage(form?.dataset.replyForm, Number(remove.dataset.removeImage));
       return;
     }
+    const removeFile = event.target.closest('[data-remove-attachment]');
+    if (removeFile) {
+      const form = removeFile.closest('[data-reply-form]');
+      if (form) removeReplyAttachment(Number(form.dataset.replyForm), Number(removeFile.dataset.removeAttachment));
+      return;
+    }
+    const removeLink = event.target.closest('[data-remove-link]');
+    if (removeLink) {
+      const form = removeLink.closest('[data-reply-form]');
+      if (form) removeReplyLink(Number(form.dataset.replyForm));
+      return;
+    }
+    const replyLink = event.target.closest('[data-reply-link]');
+    if (replyLink) {
+      const form = replyLink.closest('[data-reply-form]');
+      if (form) toggleReplyLink(Number(form.dataset.replyForm));
+      return;
+    }
+    const linkSave = event.target.closest('[data-link-save]');
+    if (linkSave) {
+      applyLink(linkSave.closest('[data-link-form]'));
+      return;
+    }
+    const linkCancel = event.target.closest('[data-link-cancel]');
+    if (linkCancel) {
+      const form = linkCancel.closest('[data-link-form]');
+      const scope = String(form?.dataset.linkForm || '');
+      openLinkForm(form, false);
+      clearLinkForm(form);
+      if (scope && scope !== 'post') {
+        const entry = replyEntry(Number(scope));
+        if (entry) {
+          entry.draft.linkOpen = false;
+          syncReplyForm(Number(scope));
+        }
+      }
+      return;
+    }
+    const preview = event.target.closest('[data-attachment-preview]');
+    if (preview) {
+      toggleAttachmentText(preview);
+      return;
+    }
     const thumb = event.target.closest('[data-wall-image]');
     if (thumb) {
       if (thumb.classList.contains('is-broken')) reloadThumbImage(thumb);
@@ -1142,6 +1540,14 @@ export function startWallPage() {
   }, true);
 
   els.list.addEventListener('change', async event => {
+    const attachments = event.target.closest('[data-reply-file-attachment]');
+    if (attachments) {
+      const form = attachments.closest('[data-reply-form]');
+      const list = Array.from(attachments.files || []);
+      attachments.value = '';
+      await addReplyAttachments(form?.dataset.replyForm, list);
+      return;
+    }
     const input = event.target.closest('[data-reply-file]');
     if (!input) return;
     const form = input.closest('[data-reply-form]');
@@ -1165,6 +1571,15 @@ export function startWallPage() {
     if (!form) return;
     event.preventDefault();
     publishReply(Number(form.dataset.replyForm));
+  });
+
+  // 链接输入框里的回车是「添加链接」，不能把整个回复表单提交出去。
+  els.list.addEventListener('keydown', event => {
+    if (event.key !== 'Enter') return;
+    const input = event.target.closest?.('[data-link-form] input');
+    if (!input) return;
+    event.preventDefault();
+    applyLink(input.closest('[data-link-form]'));
   });
 
   // 底部状态区是动态渲染的，点击统一走委托。
@@ -1193,6 +1608,49 @@ export function startWallPage() {
     const files = Array.from(els.imageInput.files || []);
     els.imageInput.value = '';
     await addFiles(files);
+  });
+  els.fileInput.addEventListener('change', async () => {
+    const list = Array.from(els.fileInput.files || []);
+    els.fileInput.value = '';
+    await addAttachments(list);
+  });
+  els.files.addEventListener('click', event => {
+    const remove = event.target.closest('[data-remove-attachment]');
+    if (remove) {
+      state.files.splice(Number(remove.dataset.removeAttachment), 1);
+      renderPendingAttachments();
+      syncPublishState();
+      return;
+    }
+    if (event.target.closest('[data-remove-link]')) {
+      state.link = null;
+      renderPendingAttachments();
+      syncPublishState();
+    }
+  });
+  els.linkAdd.addEventListener('click', () => {
+    if (state.link) {
+      setStatus('每条只有一个链接卡片，先移除现有的再添加。', { error: true });
+      return;
+    }
+    if (state.files.length >= WALL_MAX_ATTACHMENTS) {
+      setStatus(`每条最多 ${WALL_MAX_ATTACHMENTS} 个附件`, { error: true });
+      return;
+    }
+    openLinkForm(els.linkForm, els.linkForm.hidden);
+  });
+  els.linkForm.addEventListener('click', event => {
+    if (event.target.closest('[data-link-cancel]')) {
+      openLinkForm(els.linkForm, false);
+      clearLinkForm(els.linkForm);
+      return;
+    }
+    if (event.target.closest('[data-link-save]')) applyLink(els.linkForm);
+  });
+  els.linkForm.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || !event.target.closest('input')) return;
+    event.preventDefault();
+    applyLink(els.linkForm);
   });
 
   els.nameButton.addEventListener('click', openNameDialog);
@@ -1281,6 +1739,7 @@ export function startWallPage() {
 
   setNameLabel();
   renderPending();
+  renderPendingAttachments();
   syncPublishState();
   promptNameOnce();
   // 首屏先给骨架屏，等 session 与第一页返回后再换成真实列表。

@@ -2,8 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  WALL_MAX_ATTACHMENTS,
   WALL_MAX_IMAGES,
   WALL_RECENT_REPLIES,
+  attachmentBadge,
+  attachmentCategory,
+  attachmentDownloadUrl,
   canDeletePost,
   clampText,
   deleteConfirmMessage,
@@ -18,8 +22,11 @@ import {
   normalizeNickname,
   planImageSelection,
   relativeTime,
+  renderAttachments,
+  renderEditorAttachments,
   renderEditorThumbs,
   renderFeedFooter,
+  renderLinkForm,
   renderPost,
   renderPostSkeleton,
   renderPosts,
@@ -27,7 +34,10 @@ import {
   renderReplyForm,
   renderReplyList,
   renderReplySection,
+  linkDomain,
+  safeAttachmentUrl,
   safeImageUrl,
+  safeLinkUrl,
 } from '../web/wall-view.js';
 import {
   WALL_MAX_POSTS,
@@ -727,4 +737,162 @@ test('auto-loading falls back to the button and CSS keeps the footer in normal f
   assert.match(css, /html \{ overflow-anchor: none; \}/, '滚动补偿由脚本负责，只补一次');
   assert.match(css, /@keyframes wall-spin/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.wall-spinner-dot \{ animation: none; \}/);
+});
+
+
+// ---- 0028：附件与链接卡片 ----
+const FILE_ID = 'f_1234567890abcdef1234';
+const fileUrl = (name) => `/api/files/${FILE_ID}/${encodeURIComponent(name)}`;
+
+test('attachments render as a video player, download rows, text previews and link cards', () => {
+  assert.equal(WALL_MAX_ATTACHMENTS, 6);
+  const pdf = { kind: 'file', id: FILE_ID, filename: '季度报告 "终稿".pdf', content_type: 'application/pdf', size: 2048, url: fileUrl('report.pdf') };
+  const video = { kind: 'file', id: FILE_ID, filename: 'clip.mp4', content_type: 'video/mp4', size: 10 * 1024 * 1024, url: fileUrl('clip.mp4') };
+  const md = { kind: 'file', id: FILE_ID, filename: '行程.md', content_type: 'text/markdown', size: 512, url: fileUrl('plan.md') };
+  const link = { kind: 'link', url: 'https://example.com/agenda?day=1', title: '议程原文', domain: 'example.com' };
+  const html = renderAttachments([video, pdf, md, link]);
+
+  // 视频：controls + preload=metadata，Range 拖动由浏览器与 /api/files 的 206 负责
+  assert.match(html, /<video controls preload="metadata" playsinline src="\/api\/files\/f_1234567890abcdef1234\/clip\.mp4"><\/video>/);
+  assert.match(html, /10\.0 MB/);
+
+  // 文档：下载条目带 download=1，文件名转义后仍可读
+  assert.match(html, /class="wall-attachment-download" href="\/api\/files\/f_1234567890abcdef1234\/report\.pdf\?download=1" download/);
+  assert.match(html, /季度报告 &quot;终稿&quot;\.pdf/);
+  assert.match(html, /2 KB/);
+
+  // 文本：可点开查看，正文容器默认隐藏
+  assert.match(html, /data-attachment-preview="\/api\/files\/f_1234567890abcdef1234\/plan\.md"[^>]*aria-expanded="false">查看</);
+  assert.match(html, /<pre class="wall-attachment-text" data-attachment-text hidden><\/pre>/);
+
+  // 链接卡片：标题 + 域名，新窗口打开
+  assert.match(html, /<a class="wall-link-card" href="https:\/\/example\.com\/agenda\?day=1" target="_blank" rel="noopener noreferrer">/);
+  assert.match(html, /议程原文/);
+  assert.match(html, /example\.com/);
+
+  // 类型标签与降级：未知类型显示「文件」，坏地址直接丢弃
+  assert.equal(attachmentBadge('application/pdf'), 'PDF');
+  assert.equal(attachmentBadge('text/markdown; charset=utf-8'), 'MD');
+  assert.equal(attachmentBadge('application/octet-stream'), '文件');
+  assert.equal(attachmentCategory(video), 'video');
+  assert.equal(attachmentCategory(md), 'text');
+  assert.equal(attachmentCategory(link), 'link');
+  const bad = renderAttachments([
+    { kind: 'file', filename: 'x.pdf', url: 'javascript:alert(1)' },
+    { kind: 'link', url: 'javascript:alert(1)', title: '坏链接' },
+    null,
+  ]);
+  assert.equal(bad, '');
+
+  // 地址白名单：同源能力地址（可带 download=1）与 https，其余（含 data:、//host）拒绝
+  assert.equal(safeAttachmentUrl(fileUrl('a.pdf')), fileUrl('a.pdf'));
+  assert.equal(safeAttachmentUrl(`${fileUrl('a.pdf')}?download=1`), `${fileUrl('a.pdf')}?download=1`);
+  assert.equal(safeAttachmentUrl('https://cdn.example.test/a.pdf'), 'https://cdn.example.test/a.pdf');
+  for (const value of ['javascript:alert(1)', 'data:application/pdf;base64,AAAA', '//evil.example/a.pdf', 'http://insecure.example/a.pdf', '']) {
+    assert.equal(safeAttachmentUrl(value), '', value);
+  }
+  assert.equal(safeLinkUrl('http://example.com/a'), 'http://example.com/a');
+  assert.equal(safeLinkUrl('https://example.com/a'), 'https://example.com/a');
+  assert.equal(safeLinkUrl('javascript:alert(1)'), '');
+  assert.equal(linkDomain('https://www.example.com/a'), 'example.com');
+  assert.equal(linkDomain('javascript:alert(1)'), '');
+
+  // 缺 download_url 时也能从内联地址推导出下载链接
+  assert.equal(attachmentDownloadUrl({ url: fileUrl('a.pdf') }), `${fileUrl('a.pdf')}?download=1`);
+  assert.equal(attachmentDownloadUrl({ url: fileUrl('a.pdf'), download_url: `${fileUrl('a.pdf')}?download=1` }), `${fileUrl('a.pdf')}?download=1`);
+});
+
+test('the attachment editor shows name, size, icon and a remove button, and keeps the six-item cap', () => {
+  const html = renderEditorAttachments({
+    files: [
+      { uploading: true, name: '<b>上传中</b>.pdf', size: 2048, content_type: 'application/pdf' },
+      { id: FILE_ID, name: '行程.docx', filename: '行程.docx', size: 1024, content_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+    ],
+    link: { url: 'https://www.example.org/a', title: '' },
+  });
+  assert.match(html, /&lt;b&gt;上传中&lt;\/b&gt;\.pdf/);
+  assert.doesNotMatch(html, /<b>上传中/);
+  assert.match(html, /上传中…/);
+  assert.match(html, /DOCX/);
+  assert.match(html, /data-remove-attachment="0"/);
+  assert.match(html, /data-remove-attachment="1"/);
+  assert.match(html, /data-remove-link aria-label="移除链接卡片"/);
+  // 没填标题时用域名兜底
+  assert.match(html, /example\.org/);
+  assert.equal(renderEditorAttachments({ files: [], link: null }), '');
+
+  const form = renderLinkForm(7, { open: true });
+  assert.match(form, /data-link-form="7">/);
+  assert.match(form, /data-link-save/);
+  assert.match(form, /maxlength="120"/);
+  assert.match(renderLinkForm('post'), /data-link-form="post" hidden>/);
+});
+
+test('posts and replies show the agent badge and their attachments', () => {
+  const post = {
+    id: 9,
+    name: '助手-行程',
+    text: '已更新行程',
+    created_at: ISO(0),
+    images: [],
+    attachments: [{ kind: 'link', url: 'https://example.com/x', title: '行程表', domain: 'example.com' }],
+    author_kind: 'agent',
+    can_delete: false,
+  };
+  const html = renderPost(post, { now: NOW });
+  assert.match(html, /助手-行程<span class="wall-agent-badge">助手<\/span>/);
+  assert.match(html, /wall-link-card/);
+  assert.doesNotMatch(renderPost({ ...post, author_kind: 'human' }, { now: NOW }), /wall-agent-badge/);
+
+  const reply = renderReply({
+    id: 10,
+    name: '助手-行程',
+    text: '补充',
+    created_at: ISO(0),
+    images: [],
+    attachments: [{ kind: 'file', filename: 'a.pdf', content_type: 'application/pdf', size: 1024, url: fileUrl('a.pdf') }],
+    author_kind: 'agent',
+  }, { now: NOW });
+  assert.match(reply, /wall-agent-badge/);
+  assert.match(reply, /wall-attachment-download/);
+});
+
+test('the reply composer offers attachments and a link card, and the wall page wires both upload endpoints', () => {
+  const form = renderReplyForm(5, {
+    text: '',
+    pending: [],
+    files: [{ id: FILE_ID, name: 'a.pdf', filename: 'a.pdf', size: 1024, content_type: 'application/pdf' }],
+    link: null,
+  });
+  assert.match(form, /data-reply-file-attachment/);
+  assert.match(form, /data-reply-attach-file/);
+  assert.match(form, /data-reply-link/);
+  assert.match(form, /data-reply-files/);
+  assert.match(form, /data-remove-attachment="0"/);
+  assert.match(form, /data-link-form="5"/);
+  // 只有附件、没有文字也能发布
+  assert.doesNotMatch(form, /data-reply-publish disabled/);
+
+  const html = readFileSync(new URL('../web/wall.html', import.meta.url), 'utf8');
+  assert.match(html, /id="wallFileInput"[^>]*multiple hidden/);
+  assert.match(html, /id="wallAttachFileLabel">添加附件/);
+  assert.match(html, /id="wallLinkAdd"[^>]*>添加链接/);
+  assert.match(html, /id="wallLinkForm"[^>]*data-link-form="post"/);
+  assert.match(html, /id="wallFiles"[^>]*hidden/);
+
+  const js = readFileSync(new URL('../web/wall.js', import.meta.url), 'utf8');
+  assert.match(js, /request\('\/attachments'/);
+  assert.match(js, /attachments: attachmentPayload\(state\.files, state\.link\)/);
+  assert.match(js, /attachments: attachmentPayload\(draft\.files, draft\.link\)/);
+  assert.match(js, /data-attachment-preview/);
+  assert.match(js, /url\.searchParams\.set\('format', 'json'\)/);
+
+  // 390px：三个入口换行、附件与链接卡片不撑宽、视频自适应
+  const css = readFileSync(new URL('../web/wall.css', import.meta.url), 'utf8');
+  assert.match(css, /\.wall-composer-actions \{ flex-wrap: wrap; \}/);
+  assert.match(css, /\.wall-attachment \{[^}]*min-width: 0/);
+  assert.match(css, /\.wall-attachment-video video \{[^}]*width: 100%/);
+  assert.match(css, /\.wall-link-title \{[^}]*text-overflow: ellipsis/);
+  assert.match(css, /\.wall-attachment-name \{[^}]*text-overflow: ellipsis/);
+  assert.match(css, /\.wall-agent-badge \{/);
 });
