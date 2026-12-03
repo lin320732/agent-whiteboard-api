@@ -216,13 +216,15 @@ test('alias password validation rejects weak or malformed input without echoing 
   assert.match((await withoutSecret.json()).error, /ALIAS_GATE_SECRET/);
   assert.equal((await f.request('GET', '/api/file-aliases/validation-report', undefined, f.admin)).status, 404);
 
-  // 存的只有 PBKDF2 验证值：加盐、150000 次迭代，且不等于明文
+  // 存的只有 PBKDF2 验证值：加盐、100000 次迭代（Workers 平台上限），且不等于明文
   const created = await f.request('POST', '/api/file-aliases', { ...base, password: 'valid-secret' }, f.admin);
   assert.equal(created.status, 201);
   const row = f.DB.sqlite.prepare('SELECT * FROM file_aliases WHERE slug=?').get('validation-report');
   assert.match(row.password_hash, /^[a-f0-9]{64}$/);
   assert.match(row.password_salt, /^[a-f0-9]{32}$/);
-  assert.equal(row.password_iterations, 150000);
+  assert.equal(row.password_iterations, 100000);
+  // 线上 WebCrypto 迭代上限是 100000，超过会抛 NotSupportedError；锁死上限防止再改回去
+  assert.ok(row.password_iterations <= 100000);
   assert.notEqual(row.password_hash, 'valid-secret');
   assert.ok(row.password_updated_at);
 

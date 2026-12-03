@@ -790,12 +790,14 @@ function formatAlias(row, requestUrl, env, resolved = null) {
 }
 
 // ---- 固定短链访问密码（/s/:slug 门禁） ----
-// 密码只保存 PBKDF2-SHA256 验证值（每别名随机盐、150000 次迭代）；明文密码不进数据库、
+// 密码只保存 PBKDF2-SHA256 验证值（每别名随机盐、100000 次迭代，Workers 平台的 PBKDF2 上限）；明文密码不进数据库、
 // 不进日志、不进错误信息，也不由任何管理接口回传。解锁 Cookie 是用 ALIAS_GATE_SECRET 作
 // 密钥的 HMAC-SHA256（消息 = slug + 当前密码验证值），因此改密码后旧 Cookie 自动失效。
 const ALIAS_PASSWORD_MIN_CHARS = 6;
 const ALIAS_PASSWORD_MAX_CHARS = 256;
-const ALIAS_PASSWORD_ITERATIONS = 150000;
+// Cloudflare Workers 的 WebCrypto 把 PBKDF2 迭代次数上限卡在 100000（150000 会抛
+// NotSupportedError 变成 500），所以取平台允许的最大值；本地 miniflare 不限，测不出这个问题。
+const ALIAS_PASSWORD_ITERATIONS = 100000;
 const ALIAS_GATE_COOKIE_PREFIX = 'wba_';
 const ALIAS_GATE_COOKIE_MAX_AGE = 2592000;
 const ALIAS_GATE_FAIL_LIMIT = 5;
@@ -854,7 +856,7 @@ function parseAliasPasswordChange(body) {
   return { mode: 'set', password: body.password };
 }
 
-// 校验通过后才做 PBKDF2，避免无效请求白跑 150000 次迭代；返回值不含明文密码。
+// 校验通过后才做 PBKDF2，避免无效请求白跑 100000 次迭代；返回值不含明文密码。
 async function resolveAliasPasswordChange(env, change, now) {
   if (change.mode !== 'set') return change;
   if (!aliasGateSecret(env)) fail('服务器未配置访问密码密钥（ALIAS_GATE_SECRET），暂时不能设置访问密码', 503);
@@ -1036,7 +1038,7 @@ async function serveAliasUnlock(request, env, url, slug, ensureDb = null) {
 
   const salt = String(alias.password_salt || '');
   const iterations = Number(alias.password_iterations);
-  if (!salt || !Number.isSafeInteger(iterations) || iterations < 1 || iterations > 1000000) {
+  if (!salt || !Number.isSafeInteger(iterations) || iterations < 1 || iterations > 100000) {
     fail('短链访问密码配置异常，请联系管理员', 503);
   }
 
