@@ -196,7 +196,7 @@ async function resolveWallAgentKey(request, env, slug) {
     await env.DB.prepare('UPDATE wall_agent_keys SET last_used_at=? WHERE id=?')
       .bind(new Date(now).toISOString(), row.id).run();
   }
-  return { id: Number(row.id), name: row.name || '', scopes, slug: row.slug };
+  return { id: Number(row.id), name: row.name || '', scopes, slug: row.slug, source: 'key' };
 }
 
 function agentCan(agent, action) {
@@ -208,13 +208,54 @@ function agentCan(agent, action) {
   return false;
 }
 
-function requireAgentScope(agent, action, message) {
+// Agent 钥匙与白板 Agent 令牌共用这套能力判断；两条通路的文案分开，避免把账号叫成「钥匙」。
+function requireAgentScope(agent, action, keyMessage, principalMessage = keyMessage) {
   if (!agent) return;
-  if (!agentCan(agent, action)) fail(message, 403);
+  if (!agentCan(agent, action)) fail(agent.source === 'principal' ? principalMessage : keyMessage, 403);
 }
 
-function wallAgentRateLimited(retryAfter) {
-  const res = wallError(new FileError('这把钥匙发得太频繁了，请过一会儿再试', 429));
+// 白板现有 Agent 令牌：标准 Authorization: Bearer <token>，且不是 wak_ 图墙钥匙。
+// 每次都重新查 api_credentials 与 principals，所以停用账号、删除或轮换令牌会立即失效。
+function wallAccountBearer(request) {
+  const bearer = /^Bearer\s+(\S+)$/i.exec(String(request.headers.get('Authorization') || '').trim())?.[1] || '';
+  return bearer && !/^wak_/i.test(bearer) ? bearer : '';
+}
+
+async function resolveWallPrincipalAgent(request, env, slug) {
+  if (!wallAccountBearer(request)) return null;
+  let principal = null;
+  try {
+    principal = await principalFor(request, env);
+  } catch {
+    principal = null;
+  }
+  // 只认启用中的 Agent 账号；人的账号、Legacy Key、无效/已撤销令牌一律 401。
+  if (!principal || principal.kind !== 'agent') fail('图墙只接受有效的 Agent 令牌', 401);
+  const grant = await env.DB.prepare(
+    'SELECT can_reply, can_post FROM wall_agent_grants WHERE slug=? AND principal_id=?'
+  ).bind(slug, principal.id).first();
+  // 没有白名单记录就明确拒绝，不能悄悄退回密码/匿名通路。
+  if (!grant) fail('该 Agent 未获准在此图墙发言', 403);
+  const canPost = Number(grant.can_post) === 1;
+  const canReply = canPost || Number(grant.can_reply) === 1;
+  if (!canReply) fail('该 Agent 未获准在此图墙发言', 403);
+  // 两档权限：回复档可读可回复；主帖档包含回复。读列表总在授权范围内。
+  const scopes = canPost ? ['read', 'reply', 'post'] : ['read', 'reply'];
+  return {
+    id: Number(principal.id),
+    name: principal.display_name || principal.name,
+    scopes,
+    slug,
+    source: 'principal',
+    principalId: Number(principal.id),
+  };
+}
+
+function wallAgentRateLimited(retryAfter, agent = null) {
+  const message = agent?.source === 'principal'
+    ? '这个 Agent 发得太频繁了，请过一会儿再试'
+    : '这把钥匙发得太频繁了，请过一会儿再试';
+  const res = wallError(new FileError(message, 429));
   res.headers.set('Retry-After', String(retryAfter));
   return res;
 }
@@ -242,7 +283,9 @@ function takeWallHit(key, limit, now = Date.now()) {
   return { allowed: true, retryAfter: 0 };
 }
 
-function takeAgentWriteHit(keyId, now = Date.now()) {
+function takeAgentWriteHit(identity, now = Date.now()) {
+  // 白板账号与图墙钥匙的 id 会重复，额度桶必须带来源前缀。
+  const keyId = `${identity.source === 'principal' ? 'principal' : 'key'}:${identity.id}`;
   const windowStart = now - WALL_LIMITS.agentWriteWindowMs;
   const hits = (wallAgentHits.get(keyId) || []).filter(at => at > windowStart);
   if (hits.length >= WALL_LIMITS.agentWritesPerHour) {
@@ -307,6 +350,12 @@ function normalizeWallName(raw) {
     .trim();
   if (Array.from(cleaned).length > WALL_LIMITS.maxName) fail(`昵称最多 ${WALL_LIMITS.maxName} 字`, 400);
   return cleaned;
+}
+
+// 白板账号的显示名由管理员设置（1–80 字），不受图墙匿名昵称 20 字限制；
+// 这里只做控制字符清理，不能因为账号名长就拒绝发帖。
+function normalizeWallAgentName(raw) {
+  return String(raw || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim() || 'Agent';
 }
 
 function parseWallImageIds(raw) {
@@ -491,6 +540,7 @@ function formatWallPost(row, { canDelete = false, agent = null } = {}) {
     images: parseWallImages(row.images),
     attachments: parseWallAttachments(row.attachments),
     author_kind: row.author_kind === 'agent' ? 'agent' : 'human',
+    agent_principal_id: row.agent_principal_id ? Number(row.agent_principal_id) : null,
     created_at: row.created_at,
     status: row.status || 'visible',
     can_delete: mine,
@@ -609,8 +659,8 @@ async function attachWallReplyPreviews(db, slug, rows, context) {
       `SELECT parent_id, COUNT(*) AS count FROM wall_posts WHERE slug=? AND status='visible' AND parent_id IN (${placeholders}) GROUP BY parent_id`
     ).bind(slug, ...ids).all(),
     db.prepare(
-      `SELECT id, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash FROM (
-         SELECT id, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash,
+      `SELECT id, parent_id, name, text, images, attachments, author_kind, agent_principal_id, created_at, status, author_token_hash FROM (
+         SELECT id, parent_id, name, text, images, attachments, author_kind, agent_principal_id, created_at, status, author_token_hash,
                 ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY created_at DESC, id DESC) AS rn
          FROM wall_posts WHERE slug=? AND status='visible' AND parent_id IN (${placeholders})
        ) WHERE rn<=? ORDER BY created_at ASC, id ASC`
@@ -648,7 +698,7 @@ async function listWallPosts(request, env, alias, agent) {
   }
 
   // 时间倒序 + id 倒序；游标用 (created_at, id) 组合，避免同一秒的多条帖子漏读或重读。
-  let sql = "SELECT id, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND status='visible' AND parent_id=0";
+  let sql = "SELECT id, parent_id, name, text, images, attachments, author_kind, agent_principal_id, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND status='visible' AND parent_id=0";
   const args = [alias.slug];
   if (cursor) {
     sql += ' AND (created_at < ? OR (created_at = ? AND id < ?))';
@@ -704,7 +754,7 @@ async function listWallReplies(request, env, alias, rawId, agent) {
     if (!cursor) fail('分页游标不存在', 400);
   }
 
-  let sql = "SELECT id, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND parent_id=? AND status='visible'";
+  let sql = "SELECT id, parent_id, name, text, images, attachments, author_kind, agent_principal_id, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND parent_id=? AND status='visible'";
   const args = [alias.slug, postId];
   if (cursor) {
     sql += ' AND (created_at < ? OR (created_at = ? AND id < ?))';
@@ -752,9 +802,16 @@ async function createWallPost(request, env, alias, agent = null) {
   // Agent 钥匙只能回复（reply）或发主帖（post）：回复也必须带 parent_id。
   const parentId = parseWallParentId(body.parent_id);
   const isReply = parentId > 0;
-  requireAgentScope(agent, isReply ? 'reply' : 'post', isReply ? '这把钥匙没有回复权限' : '这把钥匙只能回复，不能发主帖');
-  // Agent 的显示名固定为钥匙名：正文里自报的 name 不覆盖它，避免冒名。
-  const name = agent ? normalizeWallName(agent.name) : normalizeWallName(body.name);
+  requireAgentScope(
+    agent,
+    isReply ? 'reply' : 'post',
+    isReply ? '这把钥匙没有回复权限' : '这把钥匙只能回复，不能发主帖',
+    isReply ? '这个 Agent 没有回复权限' : '这个 Agent 只能回复，不能发主帖',
+  );
+  // Agent 的显示名固定为钥匙名 / 白板账号名：正文里自报的 name 不覆盖它，避免冒名。
+  const name = agent
+    ? (agent.source === 'principal' ? normalizeWallAgentName(agent.name) : normalizeWallName(agent.name))
+    : normalizeWallName(body.name);
   const text = normalizeWallText(body.text);
   const imageIds = parseWallImageIds(body.image_ids);
   const attachmentInput = parseWallAttachmentInput(body.attachments);
@@ -763,8 +820,8 @@ async function createWallPost(request, env, alias, agent = null) {
   const ipHash = await wallIpHash(env, alias.slug, wallClientIp(request));
   // 回复单列 10 条/10 分钟的额度，与主帖的 5 条互不占用；图片与附件上传另有一档。
   if (agent) {
-    const keyed = takeAgentWriteHit(agent.id, now);
-    if (!keyed.allowed) return wallAgentRateLimited(keyed.retryAfter);
+    const keyed = takeAgentWriteHit(agent, now);
+    if (!keyed.allowed) return wallAgentRateLimited(keyed.retryAfter, agent);
   } else {
     const reason = isReply ? 'reply' : 'post';
     const limit = isReply ? WALL_LIMITS.repliesPerWindow : WALL_LIMITS.postsPerWindow;
@@ -780,12 +837,14 @@ async function createWallPost(request, env, alias, agent = null) {
 
   const createdAt = new Date(now).toISOString();
   const authorKind = agent ? 'agent' : 'human';
+  // 只有白板 Agent 令牌能把内容归到账号；图墙钥匙仍保持无名归属（NULL）。
+  const agentPrincipalId = agent?.source === 'principal' ? agent.principalId : null;
   // Agent 发布的内容不能删，也就不发一次性 wall_token：服务端只留哈希给人类作者。
   const token = agent ? '' : `wt_${randomHex(24)}`;
   const tokenHash = token ? await hashSecret(token) : '';
   const result = await env.DB.prepare(
-    "INSERT INTO wall_posts (slug, parent_id, name, text, images, attachments, author_kind, created_at, status, author_token_hash, ip_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'visible', ?, ?)"
-  ).bind(alias.slug, parent, name, text, JSON.stringify(images), JSON.stringify(attachments), authorKind, createdAt, tokenHash, ipHash).run();
+    "INSERT INTO wall_posts (slug, parent_id, name, text, images, attachments, author_kind, agent_principal_id, created_at, status, author_token_hash, ip_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'visible', ?, ?)"
+  ).bind(alias.slug, parent, name, text, JSON.stringify(images), JSON.stringify(attachments), authorKind, agentPrincipalId, createdAt, tokenHash, ipHash).run();
 
   const post = {
     id: Number(result.meta?.last_row_id),
@@ -795,6 +854,7 @@ async function createWallPost(request, env, alias, agent = null) {
     images: images.map(image => ({ id: image.id, filename: image.filename, url: buildFilePath(image.id, image.filename) })),
     attachments: parseWallAttachments(JSON.stringify(attachments)),
     author_kind: authorKind,
+    agent_principal_id: agentPrincipalId,
     created_at: createdAt,
     status: 'visible',
     can_delete: !agent,
@@ -826,7 +886,7 @@ async function uploadWallImage(request, env, alias, agent = null) {
     res.headers.set('Allow', 'POST, OPTIONS');
     return res;
   }
-  requireAgentScope(agent, 'upload', '这把钥匙只能读取，不能上传');
+  requireAgentScope(agent, 'upload', '这把钥匙只能读取，不能上传', '这个 Agent 只能读取，不能上传');
   if (!env.FILES) fail('R2 存储桶未配置（env.FILES）', 503);
   const contentType = String(request.headers.get('Content-Type') || '').toLowerCase();
   if (!contentType.startsWith('multipart/form-data')) fail('图片须用 multipart/form-data 上传', 415);
@@ -926,7 +986,7 @@ async function uploadWallAttachment(request, env, alias, agent = null) {
     res.headers.set('Allow', 'POST, OPTIONS');
     return res;
   }
-  requireAgentScope(agent, 'upload', '这把钥匙只能读取，不能上传');
+  requireAgentScope(agent, 'upload', '这把钥匙只能读取，不能上传', '这个 Agent 只能读取，不能上传');
   if (!env.FILES) fail('R2 存储桶未配置（env.FILES）', 503);
   const contentType = String(request.headers.get('Content-Type') || '').toLowerCase();
   if (!contentType.startsWith('multipart/form-data')) fail('附件须用 multipart/form-data 上传', 415);
@@ -1037,7 +1097,7 @@ async function deleteWallPost(request, env, alias, rawId, agent = null) {
     res.headers.set('Allow', 'DELETE, OPTIONS');
     return res;
   }
-  if (agent) fail('Agent 钥匙不能删除内容', 403);
+  if (agent) fail(agent.source === 'principal' ? 'Agent 不能删除内容' : 'Agent 钥匙不能删除内容', 403);
   if (!/^[0-9]{1,15}$/.test(String(rawId || ''))) fail('帖子 id 无效', 400);
   const id = Number(rawId);
   const row = await env.DB.prepare('SELECT * FROM wall_posts WHERE id=? AND slug=?').bind(id, alias.slug).first();
@@ -1166,6 +1226,111 @@ export async function wallAgentKeyRoute(request, env, principal, path) {
   }
 }
 
+// ---- 白板 Agent 白名单管理（仅管理员 + 同源）：整条短链整体替换 ----
+const WALL_AGENT_GRANT_PATH_RE = /^\/api\/file-aliases\/([^/]+)\/agent-grants$/;
+
+async function readWallAgentGrants(db, slug) {
+  const { results } = await db.prepare(
+    `SELECT g.principal_id, COALESCE(l.display_name, p.name) AS name, p.username,
+            g.can_reply, g.can_post, g.created_at
+     FROM wall_agent_grants g
+     JOIN principals p ON p.id=g.principal_id
+     LEFT JOIN principal_labels l ON l.principal_id=p.id
+     WHERE g.slug=?
+     ORDER BY p.active DESC, p.id ASC`
+  ).bind(slug).all();
+  return (results || []).map(row => ({
+    principal_id: Number(row.principal_id),
+    name: row.name,
+    username: row.username,
+    can_reply: Number(row.can_reply) || 0,
+    can_post: Number(row.can_post) || 0,
+    created_at: row.created_at,
+  }));
+}
+
+function parseWallGrantList(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) fail('请求体必须是 JSON 对象', 400);
+  if (!Array.isArray(body.grants)) fail('grants 须为数组', 400);
+  if (body.grants.length > 90) fail('一次最多保存 90 条授权', 400);
+  const seen = new Set();
+  return body.grants.map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) fail('每条授权必须是 JSON 对象', 400);
+    const principalId = Number(item.principal_id);
+    if (!Number.isSafeInteger(principalId) || principalId <= 0) fail('principal_id 无效', 400);
+    if (seen.has(principalId)) fail('同一个 Agent 只能出现一次', 400);
+    seen.add(principalId);
+    const canReply = item.can_reply === true || item.can_reply === 1;
+    const canPost = item.can_post === true || item.can_post === 1;
+    // 两项都 false 也允许保存（等价于「已列入但没有任何权限」，使用时仍 403）；
+    // 管理台正常不会发这种行，这里不做额外限制，保持 PUT 是纯粹的整体替换。
+    return { principal_id: principalId, can_reply: canReply ? 1 : 0, can_post: canPost ? 1 : 0 };
+  });
+}
+
+export async function wallAgentGrantRoute(request, env, principal, path) {
+  const match = WALL_AGENT_GRANT_PATH_RE.exec(String(path || ''));
+  if (!match) return null;
+  try {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: jsonHeaders() });
+    if (!principal?.id) fail('需要管理员登录', 401);
+    if (!permit(principal, 'admin') || !originAllowed(request, env, principal)) fail('仅管理员可管理图墙 Agent 白名单', 403);
+    if (!env.DB) fail('存储服务未配置', 503);
+
+    let slug;
+    try {
+      slug = decodeURIComponent(match[1]);
+    } catch {
+      fail('无效的别名编码', 400);
+    }
+    if (!FILE_ALIAS_SLUG_RE.test(slug)) fail('短链别名不存在', 404);
+    const alias = await env.DB.prepare('SELECT slug FROM file_aliases WHERE slug=?').bind(slug).first();
+    if (!alias) fail('短链别名不存在', 404);
+
+    if (request.method === 'GET') {
+      return wallJson({ slug, grants: await readWallAgentGrants(env.DB, slug) });
+    }
+
+    if (request.method === 'PUT') {
+      const grants = parseWallGrantList(await request.json().catch(() => null));
+      // 整体替换：先确认每个 principal 都是白板里的 Agent，再在一个 batch 里删旧增新。
+      for (const grant of grants) {
+        const target = await env.DB.prepare('SELECT id, kind FROM principals WHERE id=?').bind(grant.principal_id).first();
+        if (!target || target.kind !== 'agent') fail('只能给白板里的 Agent 账号授权', 400);
+      }
+      const existing = await env.DB.prepare('SELECT principal_id, created_at FROM wall_agent_grants WHERE slug=?')
+        .bind(slug).all();
+      const createdAt = new Map((existing.results || []).map(row => [Number(row.principal_id), row.created_at]));
+      const now = new Date().toISOString();
+      const keep = grants.map(grant => grant.principal_id);
+      const statements = [];
+      if (keep.length) {
+        statements.push(env.DB.prepare(
+          `DELETE FROM wall_agent_grants WHERE slug=? AND principal_id NOT IN (${keep.map(() => '?').join(',')})`
+        ).bind(slug, ...keep));
+      } else {
+        statements.push(env.DB.prepare('DELETE FROM wall_agent_grants WHERE slug=?').bind(slug));
+      }
+      for (const grant of grants) {
+        statements.push(env.DB.prepare(
+          `INSERT INTO wall_agent_grants (slug, principal_id, can_reply, can_post, created_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(slug, principal_id) DO UPDATE SET can_reply=excluded.can_reply, can_post=excluded.can_post`
+        ).bind(slug, grant.principal_id, grant.can_reply, grant.can_post, createdAt.get(grant.principal_id) || now));
+      }
+      if (typeof env.DB.batch === 'function') await env.DB.batch(statements);
+      else for (const statement of statements) await statement.run();
+      return wallJson({ slug, grants: await readWallAgentGrants(env.DB, slug) });
+    }
+
+    const res = wallError(new FileError('不支持此方法', 405));
+    res.headers.set('Allow', 'GET, PUT, OPTIONS');
+    return res;
+  } catch (e) {
+    if (e instanceof FileError) return wallError(e);
+    throw e;
+  }
+}
+
 // 管理员删除走 /api/*（Board 只在这一层转发 wb_session）：/s/* 的 Cookie 隔离保持不变，
 // 图墙页面用 /api/me 判断管理员后调用这里。作者本人仍走 X-Wall-Token。
 export async function wallAdminRoute(request, env, principal, path) {
@@ -1209,8 +1374,10 @@ export async function serveWallRequest(request, env, path, ensureDb = null) {
 
     const alias = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
     if (!alias) fail('短链别名不存在', 404);
-    // Agent 钥匙与短链密码二选一：钥匙有效就不必再带 wba_ Cookie；钥匙无效/撤销一律 401。
-    const agent = await resolveWallAgentKey(request, env, slug);
+    // 两种 Agent 身份二选一：图墙钥匙（wak_）或白板现有 Agent 令牌（Authorization: Bearer）。
+    // 钥匙优先，保持原有头部组合的语义；白板令牌的账号/白名单每次请求都重新解析。
+    const keyAgent = await resolveWallAgentKey(request, env, slug);
+    const agent = keyAgent || await resolveWallPrincipalAgent(request, env, slug);
     const unlocked = Boolean(agent) || await requireAliasAccess(request, env, alias);
     const rest = String(match[2] || '');
 
@@ -1219,19 +1386,19 @@ export async function serveWallRequest(request, env, path, ensureDb = null) {
 
     if (rest === '') return await serveWallPage(request, env, slug, !unlocked);
     if (rest === 'session') {
-      requireAgentScope(agent, 'read', '这把钥匙没有读取权限');
+      requireAgentScope(agent, 'read', '这把钥匙没有读取权限', '这个 Agent 没有读取权限');
       return await serveWallSession(request, env, alias, agent);
     }
     if (rest === 'posts') {
       if (request.method === 'POST') return await createWallPost(request, env, alias, agent);
-      requireAgentScope(agent, 'read', '这把钥匙没有读取权限');
+      requireAgentScope(agent, 'read', '这把钥匙没有读取权限', '这个 Agent 没有读取权限');
       return await listWallPosts(request, env, alias, agent);
     }
     if (rest === 'images') return await uploadWallImage(request, env, alias, agent);
     if (rest === 'attachments') return await uploadWallAttachment(request, env, alias, agent);
     const repliesMatch = /^posts\/([0-9]{1,15})\/replies$/.exec(rest);
     if (repliesMatch) {
-      requireAgentScope(agent, 'read', '这把钥匙没有读取权限');
+      requireAgentScope(agent, 'read', '这把钥匙没有读取权限', '这个 Agent 没有读取权限');
       return await listWallReplies(request, env, alias, repliesMatch[1], agent);
     }
     const postMatch = /^posts\/([^/]+)$/.exec(rest);

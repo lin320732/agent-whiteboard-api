@@ -3940,3 +3940,42 @@ a.inline-floor-ref.is-subtask {
   overflow-wrap: anywhere;
 }
 .file-agent-keys-empty { padding: 10px 2px; font-size: 12.5px; }
+
+/* ---- 图墙 Agent 白名单：与钥匙并列的折叠小节 ---- */
+.file-alias-grants { flex: 1 1 100%; margin-top: 2px; }
+.file-alias-grants-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+.file-alias-grants-summary:hover { color: var(--accent-strong); }
+.file-alias-grants-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+.file-agent-grant-results,
+.file-agent-grant-list { display: grid; gap: 8px; }
+.file-agent-grant {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.file-agent-grant-main { display: grid; gap: 3px; flex: 1 1 200px; min-width: 0; }
+.file-agent-grant-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.file-agent-grant-name { font-size: 13px; overflow-wrap: anywhere; }
+.file-agent-grant-meta { margin: 0; font-size: 12px; color: var(--ink-muted); overflow-wrap: anywhere; }
+.file-agent-grants-empty { padding: 10px 2px; font-size: 12.5px; }
+@media (max-width: 560px) {
+  .file-agent-grant { align-items: flex-start; }
+}

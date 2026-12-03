@@ -179,10 +179,10 @@ test('a wall agent key replaces the alias password for this slug only, and a rev
   const malformed = await call(f, 'GET', '/s/key-gate/wall/posts', { headers: bearer('wak_short') });
   assert.equal(malformed.status, 401);
   assert.match(malformed.data.error, /格式无效/);
-  // 其它凭据体系的 Bearer 不当作钥匙，仍走密码门禁
-  const otherBearer = await call(f, 'GET', '/s/key-gate/wall/posts', { headers: f.worker.auth });
-  assert.equal(otherBearer.status, 401);
-  assert.equal(otherBearer.data.error, '需要访问密码');
+  // 白板 Agent 令牌现在是图墙的另一种身份：没有白名单记录就 403，不会退回密码门禁
+  const principalBearer = await call(f, 'GET', '/s/key-gate/wall/posts', { headers: f.worker.auth });
+  assert.equal(principalBearer.status, 403);
+  assert.equal(principalBearer.data.error, '该 Agent 未获准在此图墙发言');
 
   // 撤销后立即失效，即使同时带着有效密码 Cookie
   await call(f, 'DELETE', `/api/file-aliases/key-gate/agent-keys/${issued.data.key.id}`, { headers: f.admin });
@@ -363,7 +363,7 @@ test('the key records last_used_at at most once per five minutes', async () => {
   assert.notEqual(read(), stale);
 });
 
-test('the board forwards wak_ keys and X-Wall-Agent-Key on /s/* but still strips other credentials', async () => {
+test('the board forwards wak_ keys, X-Wall-Agent-Key and wall-path Bearer tokens, and strips credentials elsewhere', async () => {
   resetWallRateLimits();
   const f = await fixture();
   await makeAlias(f, { slug: 'key-board' });
@@ -408,10 +408,11 @@ test('the board forwards wak_ keys and X-Wall-Agent-Key on /s/* but still strips
   assert.equal(seen.at(-1).headers.get('X-Wall-Agent-Key'), token);
   assert.equal(seen.at(-1).headers.get('Authorization'), null);
 
-  // 管理台 Agent Token 和其它 Bearer 仍然不出 /s/* 代理
+  // 图墙路径上的白板 Agent 令牌会被转发给 API，由 API 按白名单判定（这里未授权 → 403）
   const agentToken = await boardCall('/s/key-board/wall/posts', { headers: f.worker.auth });
-  assert.equal(agentToken.status, 200);
-  assert.equal(seen.at(-1).headers.get('Authorization'), null);
+  assert.equal(agentToken.status, 403);
+  assert.equal(agentToken.data.error, '该 Agent 未获准在此图墙发言');
+  assert.equal(seen.at(-1).headers.get('Authorization'), f.worker.auth.Authorization);
 
   // 加了密码的短链：没有钥匙时仍然是 401，代理也不替客户端补凭据
   const gated = await fixture();

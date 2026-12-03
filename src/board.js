@@ -22,6 +22,8 @@ function aliasGateCookies(header) {
 // 进页面前先用同一个 wba_<slug> Cookie 向 API 确认别名已解锁；未解锁就 302 到
 // /s/<slug>?next=... 的密码页，解锁后回到图墙。密码页与接口的门禁仍由 API 决定。
 const WALL_PAGE_RE = /^\/s\/([^/]+)\/wall\/?$/;
+// 图墙接口接受白板现有 Agent 令牌：只有这些路径会把 Authorization 转给 API。
+const WALL_API_PATH_RE = /^\/s\/[^/]+\/wall(?:\/|$)/;
 
 async function serveWallPage(request, env, rawSlug, url) {
   let slug;
@@ -41,6 +43,9 @@ async function serveWallPage(request, env, rawSlug, url) {
   const gateRequest = new Request(target, { method: "GET", headers: { Accept: "application/json" } });
   const gateCookies = aliasGateCookies(request.headers.get("Cookie"));
   if (gateCookies) gateRequest.headers.set("Cookie", gateCookies);
+  // 图墙页面本身也接受白板 Agent 令牌：只在图墙路径上把 Authorization 交给 API 的判断。
+  const authorization = String(request.headers.get("Authorization") || "").trim();
+  if (authorization) gateRequest.headers.set("Authorization", authorization);
   gateRequest.headers.set("X-Whiteboard-Require-Auth", "1");
   const gate = await env.API.fetch(gateRequest);
 
@@ -105,10 +110,17 @@ export default {
       if (gateCookies) forwarded.headers.set("Cookie", gateCookies);
       else forwarded.headers.delete("Cookie");
       // 图墙 Agent 钥匙（wak_）例外：它本来就是给外部 Agent 用的短链凭据，可以走 Board 域名；
-      // 其它 Bearer（管理台 Agent Token、会话）依旧不出这个代理。
+      // 图墙接口另外接受白板现有 Agent 令牌，所以只在 /s/<slug>/wall 与 /s/<slug>/wall/...
+      // 转发 Authorization。其它 /s/*（报告页、密码页）继续剥掉，避免把管理台令牌泄漏出去。
       const authorization = String(request.headers.get("Authorization") || "").trim();
-      if (/^Bearer\s+wak_[a-f0-9]{48}$/i.test(authorization)) forwarded.headers.set("Authorization", authorization);
-      else forwarded.headers.delete("Authorization");
+      if (WALL_API_PATH_RE.test(url.pathname)) {
+        if (authorization) forwarded.headers.set("Authorization", authorization);
+        else forwarded.headers.delete("Authorization");
+      } else if (/^Bearer\s+wak_[a-f0-9]{48}$/i.test(authorization)) {
+        forwarded.headers.set("Authorization", authorization);
+      } else {
+        forwarded.headers.delete("Authorization");
+      }
       if (!String(request.headers.get("X-Wall-Agent-Key") || "").trim()) forwarded.headers.delete("X-Wall-Agent-Key");
       forwarded.headers.set("X-Whiteboard-Require-Auth", "1");
       const res = await env.API.fetch(forwarded);

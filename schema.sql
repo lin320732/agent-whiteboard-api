@@ -152,8 +152,9 @@ CREATE INDEX IF NOT EXISTS file_aliases_updated ON file_aliases(updated_at DESC,
 
 -- 图墙（/s/:slug/wall）图文记录；图片与附件本身仍存 R2，这里只存不可猜的档案 id 与元数据。
 -- parent_id=0 是主帖；回复与主帖同表，parent_id 指向主帖（只允许一级）。
--- attachments 是 JSON 数组（文件或链接卡片）；author_kind='agent' 表示由该短链的 Agent 钥匙发布。
-CREATE TABLE IF NOT EXISTS wall_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', images TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'visible', author_token_hash TEXT NOT NULL DEFAULT '', ip_hash TEXT NOT NULL DEFAULT '', parent_id INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', author_kind TEXT NOT NULL DEFAULT 'human');
+-- attachments 是 JSON 数组（文件或链接卡片）；author_kind='agent' 表示由该短链的 Agent 钥匙或白板 Agent 令牌发布。
+-- agent_principal_id 只对白板 Agent 令牌发布的内容有值，用于把帖子归到具体 Agent 账号。
+CREATE TABLE IF NOT EXISTS wall_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', images TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'visible', author_token_hash TEXT NOT NULL DEFAULT '', ip_hash TEXT NOT NULL DEFAULT '', parent_id INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', author_kind TEXT NOT NULL DEFAULT 'human', agent_principal_id INTEGER);
 CREATE INDEX IF NOT EXISTS wall_posts_slug_created ON wall_posts(slug, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS wall_posts_slug_parent_created ON wall_posts(slug, parent_id, created_at ASC, id ASC);
 
@@ -161,6 +162,11 @@ CREATE INDEX IF NOT EXISTS wall_posts_slug_parent_created ON wall_posts(slug, pa
 CREATE TABLE IF NOT EXISTS wall_agent_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL, key_hash TEXT NOT NULL, scopes TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT NOT NULL DEFAULT '', last_used_at TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS wall_agent_keys_slug ON wall_agent_keys(slug);
 CREATE INDEX IF NOT EXISTS wall_agent_keys_hash ON wall_agent_keys(key_hash);
+
+-- 图墙白板 Agent 白名单：每条短链允许哪些白板 Agent 账号发言，以及两档权限。
+-- can_reply=1 可读、可回复；can_post=1 还可发主帖（发主帖包含回复）。没有记录就是未获准。
+CREATE TABLE IF NOT EXISTS wall_agent_grants (slug TEXT NOT NULL, principal_id INTEGER NOT NULL, can_reply INTEGER NOT NULL DEFAULT 1, can_post INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, PRIMARY KEY(slug, principal_id));
+CREATE INDEX IF NOT EXISTS wall_agent_grants_principal ON wall_agent_grants(principal_id);
 
 -- Agent 免费与永久额度上报：agent_quotas 存每位 Agent 最新状态，agent_quota_reports 保留近 30 天上报记录。
 CREATE TABLE IF NOT EXISTS agent_quotas (agent_id INTEGER PRIMARY KEY REFERENCES principals(id), unit TEXT NOT NULL DEFAULT 'tokens', free_remaining REAL, free_total REAL, free_percent REAL, permanent_remaining REAL, permanent_total REAL, permanent_percent REAL, overall_percent REAL, status_level TEXT NOT NULL DEFAULT 'none', basis TEXT NOT NULL DEFAULT 'none', payload_json TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', reported_at TEXT, updated_at TEXT NOT NULL);

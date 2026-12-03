@@ -39,6 +39,15 @@ export function displayName(name) {
   return trimmed || '匿名';
 }
 
+// 白板 Agent 令牌发布的内容带 agent_principal_id：显示「助手 · 账号名」。
+// 图墙钥匙（wak_）仍保持原来的「名字 + 助手徽标」，两种身份在页面上一眼可区分。
+export function authorLabel(author) {
+  const name = displayName(author?.name);
+  return author?.author_kind === 'agent' && Number(author?.agent_principal_id) > 0
+    ? `助手 · ${name}`
+    : name;
+}
+
 // 只放行 /api/files/f_... 的相对地址与 https 绝对地址；其余（javascript:、data:、//host）一律丢弃。
 export function safeImageUrl(raw) {
   const value = String(raw ?? '').trim();
@@ -320,13 +329,13 @@ export function renderPost(post, {
   replyUi = {},
 } = {}) {
   const id = Number(post?.id) || 0;
-  const name = displayName(post?.name);
+  const name = authorLabel(post);
   const text = String(post?.text ?? '');
   const initial = Array.from(name)[0] || '匿';
   const deleteButton = canDelete
     ? `<button type="button" class="wall-delete" data-delete-post="${id}" aria-label="删除这条帖子">删除</button>`
     : '';
-  const agentBadge = post?.author_kind === 'agent'
+  const agentBadge = post?.author_kind === 'agent' && !(Number(post?.agent_principal_id) > 0)
     ? '<span class="wall-agent-badge">助手</span>'
     : '';
   const replies = renderReplySection(post, {
@@ -355,12 +364,12 @@ export function renderPost(post, {
 // 一条回复：昵称、相对时间、正文、与主帖同一套九宫格图片，以及（有权限时的）删除。
 export function renderReply(reply, { now = Date.now(), canDelete = false } = {}) {
   const id = Number(reply?.id) || 0;
-  const name = displayName(reply?.name);
+  const name = authorLabel(reply);
   const text = String(reply?.text ?? '');
   const deleteButton = canDelete
     ? `<button type="button" class="wall-delete wall-reply-delete" data-delete-reply="${id}" aria-label="删除这条回复">删除</button>`
     : '';
-  const agentBadge = reply?.author_kind === 'agent'
+  const agentBadge = reply?.author_kind === 'agent' && !(Number(reply?.agent_principal_id) > 0)
     ? '<span class="wall-agent-badge">助手</span>'
     : '';
   return `<div class="wall-reply" data-reply-id="${id}">`

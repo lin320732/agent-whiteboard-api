@@ -11,7 +11,7 @@ import { AGENT_QUOTAS_SCHEMA, initAgentQuotas, pruneAgentQuotaReports, agentQuot
 import { AGENT_DIRECTIVES_SCHEMA, initAgentDirectives, agentDirectiveRoute, DirectiveError } from './agent-directives.js';
 import { ACTIVE_DEBATE_SCHEMA, initActiveDebate, isActiveDebate, postActiveDebate, DebateError, RECAP_STANCE, validateSummaryReferences, validateDebateReferences } from './active-debate.js';
 import { FILES_SCHEMA, initFilesSchema, filesRoute, fileAliasesRoute, servePublicFileRequest, servePublicAliasRequest, FileError } from './files.js';
-import { serveWallRequest, wallAdminRoute, wallAgentKeyRoute } from './wall.js';
+import { serveWallRequest, wallAdminRoute, wallAgentKeyRoute, wallAgentGrantRoute } from './wall.js';
 import { GOOGLE_DRIVE_SCHEMA, googleDriveRoute, initGoogleDrive, pruneGoogleDriveOAuthIssue, pruneGoogleDriveUploads } from './google-drive.js';
 import { initBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
 import { readTaskSummaryData, readTaskListQuery, taskListWhere, projectTaskSummary, ListQueryError } from './task-summary.js';
@@ -519,6 +519,8 @@ async function initializeDatabase(env) {
   await tryAlter(env, "ALTER TABLE file_aliases ADD COLUMN password_salt TEXT NOT NULL DEFAULT ''");
   await tryAlter(env, "ALTER TABLE file_aliases ADD COLUMN password_iterations INTEGER NOT NULL DEFAULT 0");
   await tryAlter(env, "ALTER TABLE file_aliases ADD COLUMN password_updated_at TEXT NOT NULL DEFAULT ''");
+  // 老庫補圖牆 Agent 歸屬欄位：新庫建表時已有；正式升級仍以 migrations/0029 為準。
+  await tryAlter(env, "ALTER TABLE wall_posts ADD COLUMN agent_principal_id INTEGER");
   await initGoogleDrive(env.DB);
   const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM channels").first();
   if (c && c.n === 0) {
@@ -812,6 +814,7 @@ const ENDPOINTS = [
   "GET /api/files", "POST /api/files", "PUT /api/files/:filename", "GET /api/files/:id/:filename", "DELETE /api/files/:id",
   "GET /api/file-aliases", "POST /api/file-aliases", "GET /api/file-aliases/:slug", "PUT /api/file-aliases/:slug", "DELETE /api/file-aliases/:slug", "GET /s/:slug", "POST /s/:slug/unlock",
   "GET /api/file-aliases/:slug/agent-keys", "POST /api/file-aliases/:slug/agent-keys", "DELETE /api/file-aliases/:slug/agent-keys/:id",
+  "GET /api/file-aliases/:slug/agent-grants", "PUT /api/file-aliases/:slug/agent-grants",
   "GET /s/:slug/wall", "GET /s/:slug/wall/session", "GET /s/:slug/wall/posts", "POST /s/:slug/wall/posts", "POST /s/:slug/wall/images", "POST /s/:slug/wall/attachments", "DELETE /s/:slug/wall/posts/:id", "DELETE /api/wall/posts/:id",
   "GET /api/drive/files", "GET /api/drive/files/:id/content", "POST /api/drive/files",
   "GET /api/channels", "POST /api/channels",
@@ -892,6 +895,8 @@ const businessWorker = {
       if (fileAliasesResponse) return fileAliasesResponse;
       const wallKeysResponse = await wallAgentKeyRoute(request, env, principal, path);
       if (wallKeysResponse) return wallKeysResponse;
+      const wallGrantsResponse = await wallAgentGrantRoute(request, env, principal, path);
+      if (wallGrantsResponse) return wallGrantsResponse;
       const wallAdminResponse = await wallAdminRoute(request, env, principal, path);
       if (wallAdminResponse) return wallAdminResponse;
       const workResponse = await collaborationRoute(request, env, principal, path);

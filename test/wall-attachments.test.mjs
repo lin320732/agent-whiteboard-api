@@ -490,7 +490,7 @@ test('wall migration 0028 adds attachments, author_kind and the agent key table;
 
   const schemaSql = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
   for (const source of [schemaSql, FILES_SCHEMA]) {
-    assert.match(source, /wall_posts \(id INTEGER PRIMARY KEY AUTOINCREMENT[\s\S]*?attachments TEXT NOT NULL DEFAULT '\[\]', author_kind TEXT NOT NULL DEFAULT 'human'\);/);
+    assert.match(source, /wall_posts \(id INTEGER PRIMARY KEY AUTOINCREMENT[\s\S]*?attachments TEXT NOT NULL DEFAULT '\[\]', author_kind TEXT NOT NULL DEFAULT 'human', agent_principal_id INTEGER\);/);
     assert.match(source, /CREATE TABLE IF NOT EXISTS wall_agent_keys \(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL, key_hash TEXT NOT NULL, scopes TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT NOT NULL DEFAULT '', last_used_at TEXT NOT NULL DEFAULT ''\);/);
     assert.match(source, /CREATE INDEX IF NOT EXISTS wall_agent_keys_hash ON wall_agent_keys\(key_hash\);/);
   }
@@ -499,7 +499,7 @@ test('wall migration 0028 adds attachments, author_kind and the agent key table;
   resetWallRateLimits();
   return fixture().then(async f => {
     const cols = f.DB.sqlite.prepare('PRAGMA table_info(wall_posts)').all().map(row => row.name);
-    assert.deepEqual(cols.slice(-2), ['attachments', 'author_kind']);
+    assert.deepEqual(cols.slice(-3), ['attachments', 'author_kind', 'agent_principal_id']);
     assert.ok(f.DB.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='wall_agent_keys'").get());
     await makeAlias(f, { slug: 'attach-schema', filename: 'attach-schema.html' });
     assert.equal((await call(f, 'GET', '/s/attach-schema/wall/posts')).status, 200);

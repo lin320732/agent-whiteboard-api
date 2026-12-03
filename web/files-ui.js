@@ -200,6 +200,27 @@ export function aliasRuleSummary(alias = {}) {
   return parts.join(' · ');
 }
 
+// 图墙 Agent 白名单面板的数据投影：把「白板 Agent 账号」与「当前短链已有授权」合并成表格行。
+// active 的排在前面，其余按 id；没有授权记录的账号两个勾选都不打勾。
+export function sortAgentGrantRows(accounts = [], grants = []) {
+  const byId = new Map((Array.isArray(grants) ? grants : []).map(grant => [Number(grant?.principal_id), grant]));
+  return (Array.isArray(accounts) ? accounts : [])
+    .map(account => {
+      const grant = byId.get(Number(account?.id));
+      return {
+        id: Number(account?.id) || 0,
+        username: String(account?.username || ''),
+        name: String(account?.name || account?.username || ''),
+        active: account?.active == null ? true : Number(account.active) !== 0,
+        can_reply: Boolean(grant?.can_reply),
+        can_post: Boolean(grant?.can_post),
+        created_at: grant?.created_at || '',
+      };
+    })
+    .filter(row => row.id > 0)
+    .sort((left, right) => Number(right.active) - Number(left.active) || left.id - right.id);
+}
+
 function formatAliasTime(value) {
   return Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN') : String(value || '');
 }
@@ -227,6 +248,8 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     { key: 'post', label: '发主帖', hint: '可发主帖与回复' },
   ];
   const agentKeys = new Map();
+  // 图墙 Agent 白名单：按 slug 缓存账号行与授权状态，面板挂在同一条固定链接下。
+  const agentGrants = new Map();
 
   async function copyText(text, successMsg) {
     try {
@@ -834,6 +857,8 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
 
     card.append(main, actions);
     card.append(buildAgentKeysPanel(alias));
+    // 非管理员不会走到这里（整个固定链接区按 role 创建）；白名单面板与钥匙并列。
+    if (user()?.role === 'admin') card.append(buildAgentGrantsPanel(alias));
     return card;
   }
 
@@ -1059,6 +1084,176 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
       if (ticket === state.ticket) state.loading = false;
     }
     renderAgentKeysPanel(slug);
+  }
+
+  // ---- 图墙 Agent 白名单（每条固定链接下一节）：白板 Agent 账号 + 两档权限 ----
+  function agentGrantState(slug) {
+    if (!agentGrants.has(slug)) {
+      agentGrants.set(slug, { loaded: false, loading: false, saving: false, error: '', accounts: [], rows: [], ticket: 0 });
+    }
+    return agentGrants.get(slug);
+  }
+
+  function findAgentGrantsPanel(slug) {
+    for (const panel of document.querySelectorAll('[data-agent-grants-for]')) {
+      if (panel.dataset.agentGrantsFor === slug) return panel;
+    }
+    return null;
+  }
+
+  function buildAgentGrantsPanel(alias) {
+    const slug = alias.slug;
+    const details = node('details', null, 'file-alias-grants');
+    details.dataset.agentGrantsFor = slug;
+    const summary = node('summary', null, 'file-alias-grants-summary');
+    summary.textContent = '图墙 Agent 白名单';
+    const body = node('div', null, 'file-alias-grants-body');
+    const hint = node('p', '允许白板里的 Agent 账号用现有令牌在这个图墙发言；没列入的账号会被拒绝（403）。「可发主帖」包含回复。', 'muted file-alias-hint');
+    const results = node('div', null, 'file-agent-grant-results');
+    const errorEl = node('p', '', 'error file-agent-grant-error');
+    errorEl.setAttribute('role', 'alert');
+    const footer = node('div', null, 'form-footer');
+    const save = button('保存白名单', () => saveAgentGrants(slug), 'primary');
+    save.dataset.agentGrantSave = slug;
+    footer.append(save);
+    body.append(hint, results, errorEl, footer);
+    details.append(summary, body);
+    // 展开时才拉账号与授权：不影响固定链接本身的载入速度。
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        renderAgentGrantsPanel(slug);
+        loadAgentGrants(slug);
+      } else {
+        renderAgentGrantsPanel(slug);
+      }
+    });
+    return details;
+  }
+
+  function buildAgentGrantRow(slug, row) {
+    const item = node('div', null, 'file-agent-grant');
+    item.dataset.agentGrantId = String(row.id);
+    const main = node('div', null, 'file-agent-grant-main');
+    const head = node('div', null, 'file-agent-grant-head');
+    head.append(node('strong', row.name || row.username || `#${row.id}`, 'file-agent-grant-name'));
+    if (!row.active) head.append(node('span', '已停用', 'badge warn'));
+    main.append(head, node('p', `@${row.username || row.id}`, 'file-agent-grant-meta'));
+
+    const replyLabel = node('label', null, 'file-alias-check');
+    const replyInput = node('input');
+    Object.assign(replyInput, { type: 'checkbox', checked: row.can_reply, defaultChecked: row.can_reply });
+    replyInput.setAttribute('aria-label', `${row.name || row.username} 可回复`);
+    replyLabel.append(replyInput, node('span', '可回复'));
+
+    const postLabel = node('label', null, 'file-alias-check');
+    const postInput = node('input');
+    Object.assign(postInput, { type: 'checkbox', checked: row.can_post, defaultChecked: row.can_post });
+    postInput.setAttribute('aria-label', `${row.name || row.username} 可发主帖`);
+    postLabel.append(postInput, node('span', '可发主帖'));
+
+    // 两档权限：发主帖必须能回复；取消回复也会一并取消发主帖，保存的就是眼前勾选。
+    postInput.addEventListener('change', () => {
+      row.can_post = postInput.checked;
+      if (postInput.checked) {
+        row.can_reply = true;
+        replyInput.checked = true;
+      }
+    });
+    replyInput.addEventListener('change', () => {
+      row.can_reply = replyInput.checked;
+      if (!replyInput.checked) {
+        row.can_post = false;
+        postInput.checked = false;
+      }
+    });
+
+    item.append(main, replyLabel, postLabel);
+    return item;
+  }
+
+  function renderAgentGrantsPanel(slug) {
+    const panel = findAgentGrantsPanel(slug);
+    if (!panel) return;
+    const state = agentGrantState(slug);
+    const summary = panel.querySelector('.file-alias-grants-summary');
+    if (summary) {
+      const granted = state.rows.filter(row => row.can_reply || row.can_post).length;
+      summary.textContent = state.loaded ? `图墙 Agent 白名单 · ${granted} 个 Agent` : '图墙 Agent 白名单';
+    }
+    const errorEl = panel.querySelector('.file-agent-grant-error');
+    if (errorEl) errorEl.textContent = state.error || '';
+    const save = panel.querySelector('[data-agent-grant-save]');
+    if (save) save.disabled = state.loading || state.saving || !state.rows.length;
+    const results = panel.querySelector('.file-agent-grant-results');
+    if (!results) return;
+    if (state.loading && !state.loaded) {
+      results.replaceChildren(node('p', '正在载入白板 Agent 账号…', 'muted file-agent-grants-empty'));
+      return;
+    }
+    if (!state.rows.length) {
+      const empty = node('div', null, 'file-agent-grants-empty');
+      empty.append(node('p', state.error ? '账号列表载入失败。' : '还没有 Agent 账号。先在「账号」里创建 Agent 后，再回来授权。', state.error ? 'error' : 'muted'));
+      if (state.error) empty.append(button('重试', () => loadAgentGrants(slug, { force: true }), 'ghost-button'));
+      results.replaceChildren(empty);
+      return;
+    }
+    const list = node('div', null, 'file-agent-grant-list');
+    for (const row of state.rows) list.append(buildAgentGrantRow(slug, row));
+    results.replaceChildren(list);
+  }
+
+  async function loadAgentGrants(slug, { force = false } = {}) {
+    const state = agentGrantState(slug);
+    if (state.loading) return;
+    if (state.loaded && !force) return;
+    state.loading = true;
+    state.error = '';
+    renderAgentGrantsPanel(slug);
+    const ticket = ++state.ticket;
+    try {
+      const [grantData, agentsData] = await Promise.all([
+        api(`/api/file-aliases/${encodeURIComponent(slug)}/agent-grants`),
+        api('/api/admin/agents'),
+      ]);
+      if (ticket !== state.ticket) return;
+      state.accounts = Array.isArray(agentsData?.accounts) ? agentsData.accounts : [];
+      state.rows = sortAgentGrantRows(state.accounts, grantData?.grants);
+      state.loaded = true;
+    } catch (error) {
+      if (ticket !== state.ticket) return;
+      state.accounts = [];
+      state.rows = [];
+      state.error = error.message || '无法载入图墙 Agent 白名单';
+      state.loaded = true;
+    } finally {
+      if (ticket === state.ticket) state.loading = false;
+    }
+    renderAgentGrantsPanel(slug);
+  }
+
+  async function saveAgentGrants(slug) {
+    const state = agentGrantState(slug);
+    if (state.loading || state.saving) return;
+    state.saving = true;
+    state.error = '';
+    renderAgentGrantsPanel(slug);
+    const grants = state.rows
+      .filter(row => row.can_reply || row.can_post)
+      .map(row => ({
+        principal_id: row.id,
+        can_reply: row.can_reply ? 1 : 0,
+        can_post: row.can_post ? 1 : 0,
+      }));
+    try {
+      const data = await api(`/api/file-aliases/${encodeURIComponent(slug)}/agent-grants`, 'PUT', { grants });
+      state.rows = sortAgentGrantRows(state.accounts, data?.grants);
+      notify(`已保存 /s/${slug} 的图墙 Agent 白名单，立即生效`);
+    } catch (error) {
+      state.error = error.message || '保存失败';
+    } finally {
+      state.saving = false;
+    }
+    renderAgentGrantsPanel(slug);
   }
 
   function buildAliasForm({ alias = null, submitLabel, onSubmit, onDone, onCancel }) {

@@ -671,7 +671,7 @@ test('wall migration 0027 adds parent_id and the ascending reply index; the ALTE
 
   const schemaSql = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
   for (const source of [schemaSql, FILES_SCHEMA]) {
-    assert.match(source, /CREATE TABLE IF NOT EXISTS wall_posts \(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL[\s\S]*?parent_id INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '\[\]', author_kind TEXT NOT NULL DEFAULT 'human'\);/);
+    assert.match(source, /CREATE TABLE IF NOT EXISTS wall_posts \(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL[\s\S]*?parent_id INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '\[\]', author_kind TEXT NOT NULL DEFAULT 'human', agent_principal_id INTEGER\);/);
     assert.match(source, /CREATE INDEX IF NOT EXISTS wall_posts_slug_parent_created ON wall_posts\(slug, parent_id, created_at ASC, id ASC\)/);
   }
 
