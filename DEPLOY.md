@@ -835,6 +835,8 @@ default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-pop
 
 ## 固定短鏈按別名設置訪問密碼（task/15，2026-12-03；僅本地開發與測試，未發布）
 
+- **上線狀態（2026-12-03 補記）**：本節是合併前分支的本地狀態；實際發布、驗收與缺陷修復記錄見下一節。其中 PBKDF2 迭代次數因 Cloudflare Workers 的 WebCrypto 上限（100000）由 150000 改為 100000，線上不採用本節的 150000。
+
 - **能力**：`/s/:slug` 可選「按別名設訪問密碼」。首次打開顯示只含標題、密碼輸入框與提交按鈕的密碼頁（200、`Cache-Control: no-store`、CSP `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'`，不含報告正文與報告資源）；提交正確密碼後 `Set-Cookie: wba_<slug>=…; Path=/s/<slug>; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax` 並 303 回 `/s/:slug`，同一瀏覽器 30 天內免輸；改密碼或清除密碼後舊 Cookie 自動失效。未設密碼的別名回應與舊版逐位元組一致。
 - **資料**：增量遷移 `migrations/0025-file-alias-password.sql` 給 `file_aliases` 追加 `password_hash` / `password_salt` / `password_iterations`（PBKDF2-SHA256，每別名隨機鹽 16 bytes、150000 次迭代）/ `password_updated_at`，全部帶預設值、不改既有行。`schema.sql` 與 `src/files.js` 的 `FILES_SCHEMA` 同步帶上這些列（新庫直接建好）。
 - **需要的新 secret**：`ALIAS_GATE_SECRET`（解鎖 Cookie 的 HMAC-SHA256 密鑰）。**未設置時**：公開別名照常；受密碼保護的別名一律 `503 {"error":"服务器未配置访问密码密钥（ALIAS_GATE_SECRET）…"}`，也不會允許新建「設了密碼卻打不開」的別名。
@@ -845,3 +847,321 @@ default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-pop
   4. 構建並發布管理台 Worker（`npm run build:board` 後用 `wrangler.board.toml` 部署）：管理台 `/s/*` 代理現在只轉發 `wba_*` 解鎖 Cookie（`wb_session` 仍不出代理），並保留 API 返回的 `Cache-Control: no-store`。
 - **本地驗證**：`npm test` 247 項全部通過（基線 236 + 密碼門禁 7、遷移 1、管理台表單 2、管理台代理端到端 1）；`npm run build:board` 通過。另用本機 Chrome 對密碼頁做 1280px 桌面與 390px（iframe 真實視口）渲染檢查，卡片居中、無橫向溢出。未部署、未執行任何線上遷移、未改動線上資料。
 - **上線前需真機確認**：iPhone Safari 與 Android Chrome 首次輸一次密碼後，在同一瀏覽器再次打開同一 `/s/<slug>` 是否直接進入報告（Cookie 為 `Secure` + `SameSite=Lax`，必須走 https 的 `board.a4a4.ccwu.cc` 或 workers.dev 域名）；同一瀏覽器換別名仍需各自輸密碼。
+## 固定短链访问密码上线（task/15，2026-12-03，上海时间；已发布并完成匿名与管理员验收）
+
+- **授权与范围**：按主人 2026-12-03 授权「现在发布，密码我自己去管理区设」执行；因此**没有**给 `hengdian` 设密码（保持 `has_password=false`），也没有询问或使用任何访问密码。全程在主检出 `/Users/linus/CODE/agent-whiteboard-api` 就地完成，未切换分支、stash、reset、clean。
+- **合并与提交**：`main` 原为 `8e84f9f`（= `origin/main`）。先把主检出既存未提交的 `DEPLOY.md`（task/11、task/12、task/14 三段记录，+142 行）提交为 **`09ff532`**「docs: record board alias UI and PDF sandbox release」；再合并 `task/15`（`7171c6b`）得 **`0e45a57`**。`DEPLOY.md` 冲突按「两边记录都保留」手工解决：相对 `09ff532` 仅 +13 行（task/15 段），相对 `task/15` 仅 +142 行（既有三段），0 删除，其余 11 个文件与 `task/15` 完全一致。修复线上缺陷后再提交 **`e03ade5`**。三次推送均 fast-forward（`8e84f9f..0e45a57`、`0e45a57..e03ade5`），未 force；最终 `main` = `origin/main` = **`e03ade52a2d17db79af7d01e4ab8e0c5172595ea`**。`.DS_Store` 保持未跟踪未提交。
+- **本地验证**：合并后与修复后各跑一次 `npm test`，均 **247/247** 通过；`npm run build:board` 通过（`dist/board` 156 个文件，构建不回写受跟踪文件，工作区仍只有未跟踪 `.DS_Store`）。
+- **D1 全量备份**（迁移前）：`.wrangler/backups/whiteboard-before-alias-password-20261203T033802Z/agent-whiteboard.sql`（目录 0700、文件 0600），**15,044,473 字节**，SHA-256 **`27c5996faf277735ef9826740e0293106f666242f39d32ea68ae9d625189e0bf`**。
+- **唯一远程增量迁移**：只执行 `migrations/0025-file-alias-password.sql`（文件 SHA-256 `a8b2b5ab0e2ff3f369573072675d10b0e6fbcfbcbf8c8672f921821b5582ec8e`），未重跑 `schema.sql`。命令 exit 0，4 条查询、读取 740 行、写入 4 行、SQL 45.20 ms，返回 `success:true`。迁移前后只读回查：
+
+| 检查项 | 迁移前 | 迁移后 |
+| --- | --- | --- |
+| `file_aliases` 列数 | 10 | 14（新增 `password_hash`、`password_salt`、`password_iterations`、`password_updated_at`） |
+| 既有 10 列定义 | — | 逐列一致（类型/notnull/默认值未变） |
+| 记录数 | 1 | 1 |
+| `hengdian` 行既有字段 | — | 逐字段相同（`updated_at` 仍为 `2026-12-02T18:19:02.720Z`） |
+| `hengdian` 新列取值 | — | 均为空串 / `0`（即未设密码） |
+
+- **新 secret**：名字为「SECRET 占位符」所指的、`src/files.js` 中 `aliasGateSecret` 实际读取的那一个（详见下方「密钥名字」一行），值现场用 `openssl rand` 生成后经 stdin 传入 `wrangler secret put`；未打印、未写入文件/日志/提交，put 日志已核对不含该值。`wrangler secret list` 确认该名字与既存 `GOOGLE_DRIVE_KEY` 并列存在，仅此两项。
+  - **密钥名字**：`ALIAS_GATE_SECRET`（17 字符，与代码读取的 env 名完全一致；用 `secret list` 的名字与 `src/files.js` 的标识符做过程内比对，结论 MATCH）。
+  - 失误与纠正：首次按任务书占位符建成了一个 **37 字符**名字的 secret，与代码实际读取的 17 字符名字不一致（若保留，真实门禁仍会 503）；已确认正确名字的 secret 存在后，用 `wrangler secret delete` 删除该错误项，最终 secret 列表只剩正确项与 `GOOGLE_DRIVE_KEY`。
+- **发布**（本地 `cfcm` 方式，均先 `--dry-run` 成功）：
+
+| Worker | 发布前版本 ID | 发布前部署 ID | 新版本 ID | 新部署 ID | 流量 |
+| --- | --- | --- | --- | --- | --- |
+| API `agent-whiteboard-api` | `746dd89f-91b2-4a48-8a00-4aa3514e93de` | `168607e7-4d9a-432e-9853-df9a4a40b539` | 首版 `04257ce5-5b2a-4dc3-9674-bc3176781e9d`，修复后 **`64ae32c2-9284-4b82-8bed-e0599ea790b4`** | 首版 `747a56c9-58f2-475a-83cb-4f2f871e0978`，修复后 **`e897b3ab-e16f-46a6-a94a-ea9e987dc5ed`** | 100% |
+| Board `agent-whiteboard-board` | `0cd1829e-1d46-4b28-9aad-61db1465bbe0` | `a1b97395-3879-4cf5-b57d-ee99573c54f6` | **`3542535d-78f0-4de3-b594-4fec7d0c2e32`** | **`8121013b-f3a1-486f-8603-796f9783e1a7`** | 100% |
+
+- **发布中发现的线上缺陷（已修复并重发）**：首版 API 发布后，管理员经 Board 代理 `POST /api/file-aliases` 设密码返回 **500**。`wrangler tail` 抓到异常 `NotSupportedError: Pbkdf2 failed: iteration counts above 100000 are not supported (requested 150000)`，即 Cloudflare Workers 的 WebCrypto 把 PBKDF2 迭代上限卡在 100000，而分支用的是 150000；本地 miniflare 不设该上限，故 247 项单测全绿也测不出来。修复为 **`ALIAS_PASSWORD_ITERATIONS = 100000`**（平台允许的最大值），并把解锁时对库内迭代次数的校验从 `> 1000000` 收紧到 `> 100000`，超限时返回 503 配置异常而不是抛异常 500；同步更新注释与 `test/file-alias-password.test.mjs` 的断言（并加了一条「不得超过 100000」的防回退断言）。修复提交 `e03ade5`，重发 API 后同一请求返回 **201**。
+- **匿名验收**（无 Cookie/Authorization，最终版本）：`GET https://board.a4a4.ccwu.cc/s/hengdian` → **200**、`cache-control: no-cache`、`content-type: text/html; charset=utf-8`、**407,008 字节**且与发布前抓取的基线**逐字节相同**（SHA-256 `a0ea440c43abd97ea4e6f01524c5d15ba8527fcee07dba776aa1bd8f725d83d4`）、ETag 仍为 `"s-f_4cacc730b8bd157904b0b3474335ac624743-2288be7c2e421943"`、CSP 与发布前**逐字相同**（`d1cabc7b93d5fcdb3fa9eeb5cfed543d7b9794b5074460d54b4d0c1641b12a51`）。带该 ETag 再请求 → **304**、正文 0 字节；`HEAD` → **200**、`content-length: 407008`、实收 0 字节。`/s/nonexistent` → **404**、`cache-control: no-store`。首页 → **200**、21,416 字节。匿名 `/api/tasks`、`/api/files`、`/api/file-aliases`、`/api/agent-guide` 均 **401**；Board 与 API 两个 `/api/health` 均 **200**、`storage:d1`。
+- **密码门禁冒烟**（临时别名 `gate-smoke-test`，前缀/后缀与 `hengdian` 相同，脚本内随机生成临时密码；全部经真实 Board 域名，测试后已删除）：
+
+| 断言 | 实测 |
+| --- | --- |
+| 管理员新建带密码别名 | **201**，`has_password: true`，前缀与 `hengdian` 一致 |
+| 未带 Cookie `GET /s/gate-smoke-test` | **200**、`text/html`、`cache-control: no-store`、CSP 为密码页专用 `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'`、含密码表单、**不含报告标题关键字**、1,598 字节、无 `Set-Cookie` |
+| `HEAD` 同地址 | **401**、`no-store`，无 `content-type`/`content-length`/`etag`（不泄露正文长度） |
+| 错误密码提交 | **401**、`no-store`、无 `Set-Cookie`、回复密码页含「密码不正确」、**不含报告正文** |
+| 正确密码提交 | **303** → `location: /s/gate-smoke-test`、`no-store`；`Set-Cookie: wba_gate-smoke-test=…` 实测属性 `Max-Age=2592000`、`HttpOnly`、`Secure`、`SameSite=Lax`、`Path=/s/gate-smoke-test` 全部为真，值为 64 位十六进制 |
+| 带该 Cookie `GET /s/gate-smoke-test` | **200**、`no-cache`、正文 407,008 字节且与 `hengdian` 响应**同一 SHA-256**（`a0ea440c…`），即打开的是报告本身 |
+| 连错触发限速 | 同一 isolate 内连续 5 次错误均 **401**，**第 6 次起 429**（`Retry-After: 60`）；限速状态为 isolate 内存级，若下一请求被路由到另一个 isolate 则仍返回 401（首轮探测即出现该情况，追加到 12 次时第 6 次起稳定 429） |
+| 删除临时别名 | `DELETE /api/file-aliases/gate-smoke-test` → **200**；随后 `GET /s/gate-smoke-test` → **404**、`no-store` |
+| 删除后管理员列表 | 仅剩 `["hengdian"]`，临时别名已不存在 |
+| `hengdian` 未被改动 | 列表 `has_password: false`；其公开响应仍 **200**、`no-cache`、与基线同 SHA-256 |
+
+  - 另做了一轮 12 次顺序 + 8 次并发的限速探测（临时别名 `gate-smoke-rl2`，同样已删除），确认 429 与 `Retry-After: 60` 确实在线上生效；最终管理员列表只剩 `hengdian`。
+- **管理员侧**：本轮只用 `.admin-login.json` 的 owner 账号经 `POST /api/auth/login` 新建临时会话（每次冒烟结束都 `POST /api/auth/logout` **200**，随后带旧 Cookie 读 `/api/auth/me` 为 **401**）；未读取、清除或复用主人浏览器的既有会话。`GET /api/file-aliases` 返回 200、仅 `hengdian`、且响应体不含 `password_hash`/`password_salt`/`password_iterations`。管理台构建产物 `dist/board/files-ui.js` 含 `clear_password` 处理与 `has_password` 徽标逻辑（未设密码显示「公开访问」），已随 Board 版本发布。
+- **仍是未验证/待主人确认**：① 「白板首页与档案视图正常打开、管理区能看到别名列表」这类视觉与表单交互，本轮只验证到接口、构建产物与部署版本，**没有**在真实浏览器里点开管理台与「档案」视图；② 主人设密码后，需在真机（iPhone Safari / Android Chrome）确认首次显示密码页、输一次后 30 天内免输（Cookie 为 `Secure`+`SameSite=Lax`，必须走 https 的 `board.a4a4.ccwu.cc`）、换别名需各自输码；③ 限速是 isolate 内存级 best-effort，多 isolate 并存时会被削弱，本机单测与线上 12 次探测均通过但不能保证任意路由下必定 429；④ 未测大陆运营商网络直连。
+- **证据目录**：`.wrangler/releases/alias-password-release-20261203T033802Z/`（0700，`pre/`、`post/` 下含基线抓取、迁移前后列/行查询 JSON、secret 列表、部署列表 JSON、`gate-smoke.json`、`gate-ratelimit.json`、`tail.log` 与各命令日志；文件 0600）。本轮只把合并与修复提交推到 `origin`，**没有**提交本段记录（保持工作区状态）。
+
+## 固定短链「图墙 · 足迹」上线（task/18，2026-12-03，上海时间；已发布并完成线上验收）
+
+- **授权与范围**：按主人 2026-12-03 14:00 授权「现在发布，路上就能用」执行合并、D1 增量迁移与两个 Worker 的发布。全程在主检出 `/Users/linus/CODE/agent-whiteboard-api` 就地完成，未切换分支、未 stash、未 reset、未 clean；主检出既存的未提交 `DEPLOY.md` 与未跟踪 `.DS_Store` 原样保留，上面三段旧记录未改动。
+- **合并与提交**：`main` 原为 `5c1cd95`（= `origin/main`），`task/18` 在其之上正好两个提交——`7cc5141`（图墙 v1）与 `043adb0`（按验收修管理员删除、入口脱离 `rewrite_for_cn`、插入位置修到 `</body>` 前）；`task/18..main` 为空，故为 fast-forward，无合并提交、无冲突。推送 `5c1cd95..043adb0`（非 force）。最终 `main` = `origin/main` = **`043adb0eab73acc85f45a0e99b9fe1c24b2f5f9a`**。`task/18` 未删。
+- **本地验证**（合并后、发布前）：`npm test` **264/264** 通过（含新增 `test/wall.test.mjs`、`test/wall-ui.test.mjs` 与 Board 构建断言）；`npm run build:board` 通过。两者均未回写受跟踪文件，工作区仍只有 `M DEPLOY.md` 与未跟踪 `.DS_Store`。API 与 Board 发布前各跑一次 `--dry-run` 成功（绑定与发布前一致：D1、R2、两个环境变量；Board 端 Service Binding `env.API` 与 Assets 均在）。
+- **D1 全量备份**（迁移前）：`.wrangler/backups/whiteboard-before-wall-20261203T060128Z/agent-whiteboard.sql`（目录 0700、文件 0600），**15,339,517 字节**，SHA-256 **`2577f0837ebe23f3e6a3e5a4dcaffabfa73fdd75b4c8cd78ce4b32104c3cc436`**。自检：50 个 `CREATE TABLE`、**不含** `wall_posts`、`file_aliases` 有 1 条 INSERT，与迁移前库一致。
+- **唯一远程增量迁移**：只执行 `migrations/0026-wall-posts.sql`（文件 SHA-256 `71ee0c40b53891c4f425b41ea4827e04bf290a7270f57d0a615f529b32eeb198`），未重跑 `schema.sql`／`FILES_SCHEMA`。命令 exit 0，`success:true`，3 条语句、读取 3 行、写入 3 行、SQL **3.58 ms**，`num_tables` 50 → **51**，`changed_db:true`，库大小 24,543,232 → 24,551,424 字节。迁移前后只读回查：
+
+| 检查项 | 迁移前 | 迁移后 |
+| --- | --- | --- |
+| `wall_posts` 表 | 不存在 | **存在**，列与迁移文件逐列一致（`id`、`slug`、`name`、`text`、`images`、`created_at`、`status`、`author_token_hash`、`ip_hash`） |
+| 索引 | 不存在 | **`wall_posts_slug_created`** = `ON wall_posts(slug, created_at DESC, id DESC)` |
+| 表数量 | 50 | 51（仅多 `wall_posts`） |
+| `file_aliases` 记录数 | 1 | **1** |
+| `stored_files` 记录数 | 58 | 59（见下方说明，非迁移所致） |
+| `tasks` / `messages` / `principals` | 42 / 42 / 9 | **42 / 42 / 9**（不变） |
+| 全库合计行数 | 73,566 | 73,572（差 6 行全在 `agent_visits`） |
+| `wall_posts` 记录数 | — | 迁移后为 **0** |
+
+  - 关于 `agent_visits` 68,961 → 68,967（+6）与 `stored_files` 58 → 59：两者都**不是**迁移造成的。`agent_visits` 由 `src/agent-visits.js` 在线上 Agent 每次访问时追加，快照间仍在增长（`MAX(visited_at)` = `2026-12-03T06:02:56.679Z`，即取证当下）；`stored_files` 多出的行是**主人在发布后立刻开始用 `hengdian` 图墙**产生的真实数据（`scope='wall'`、R2 key 均为 `walls/hengdian/…`），全部**保留未动**。因主人仍在实时上传，`stored_files` 与 `wall_posts` 的绝对值在取证过程中持续增长（例如取证末尾已见 `hengdian` 的真实帖子 id 24 及 2 张配图）；判断「迁移是否动过数据」应以上表中 `file_aliases`／`tasks`／`messages`／`principals` 等业务表**逐表不变**为准，`scope='wall'` 的新增行属新功能产生的用户数据。
+- **发布**（本地 `cfcm` 方式，别名 `a4a41234`，均先 `--dry-run` 成功；先 API 后 Board）：
+
+| Worker | 发布前版本 ID | 发布前部署 ID | 新版本 ID | 新部署 ID | 流量 |
+| --- | --- | --- | --- | --- | --- |
+| API `agent-whiteboard-api` | `c7de852a-86ee-4a8e-afd9-8514eb01dc6b` | `e75e733b-e5dd-418e-8070-6a9ff7b30819` | **`737fd5c3-72ea-45fe-aa32-b9fd609e7029`** | **`3f8eeb7f-25ad-4b38-b551-2d24ee8fbd85`** | 100% |
+| Board `agent-whiteboard-board` | `19939f25-2b27-4472-bf64-936d9f73c312` | `489080a1-d3ee-438a-aded-874891d3ca96` | **`4b22e46b-511a-4c2a-924a-eec0cc57bc8e`** | **`692698b0-ccf4-4883-9acb-c1b88d2bda4d`** | 100% |
+
+  - 以 `deployments status` 复核：两个 Worker 当前 100% 流量分别指向上述新版本（创建于 `06:03:32Z` / `06:03:47Z`）。注意 `deployments list` 返回的顺序并非最新在前，直接取首条会读到旧部署，需按版本 ID 匹配。
+- **匿名验收（6a/6b）**：
+  - `GET https://board.a4a4.ccwu.cc/s/hengdian/wall`（无 Cookie）→ **302**、`location: /s/hengdian?next=/s/hengdian/wall`、`cache-control: no-store`、**响应体 0 字节**，不含任何帖子文字或图片地址。
+  - 同址 `GET /s/hengdian/wall/posts` 匿名 → **401**（门禁先于内容，未触及帖子表）。
+  - `GET /s/hengdian` 匿名 → **200**、`no-store`、**1,592 字节**、正文为密码页（含「密码 / Password」表单），**未改动其密码**。
+- **临时别名链路（6c）**：新建 `wall-smoke`（前缀沿用 `hengdian` 当时的前缀 `enjoy-ai-2026-hengdian-trip-final-guide-`、后缀 `.html`、**不设密码**），`POST /api/file-aliases` → **201**。
+  - `GET /s/wall-smoke` → **200**、`cache-control: no-cache`、416,856 字节、`etag "s-f_a32d6579885084dd0d41c1e3ed9c81e54246-a3559fb0bc209829"`，正文含 `data-wall-entry` 与指向 **`/s/wall-smoke/wall`** 的「图墙 · 足迹」入口。
+  - **原报告未被破坏（逐字节证明）**：另建 `rewrite_for_cn=0` 的对照别名 `wall-smoke-nw` 取回同一报告（417,291 字节），与 R2 原文（`files/f_a32d…/enjoy-ai-2026-hengdian-trip-final-guide-v31.html`，416,450 字节，SHA-256 `39ef3836d84106cb6d250c9e954c16e5b3f46e707f34f3fe4acbaca5f00a1756`）逐行比对，**全文只有 1 处差异**：`</body>` 那一行被替换为「807 字节入口块 + `</body>`」。去掉该入口块（保留原文 2 空格缩进）后重建全文 = 416,450 字节，SHA-256 与 R2 原文**完全相同**。说明入口是纯追加、未改动既有正文；也说明入口在 `rewrite_for_cn=0` 时照样注入，已脱离该开关。
+  - `wall-smoke`（`rewrite_for_cn=1`）与原文比对时有 5 处差异，其中 4 处是**既有的** `rewrite_for_cn` 改写（去掉 3 个 Google Fonts `<link>`、3 处绝对 `/api/files/...` 改相对地址），第 5 处即上述入口块——与本轮改动无关。
+- **图墙功能验收（6d，均在 `/s/wall-smoke/wall`，经真实 Board 域名）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| 发纯文字帖 | **201**，`post.id=1`，返回 `wall_token` |
+| 列表出现该帖 | **200**，列表含 id 1 |
+| 上传 ≤1 MB JPEG（15,142 字节） | **201**，`image.id=f_f02653cd…`，`content_type: image/jpeg` |
+| 发带图帖 | **201**，`post.id=2`，`images` 1 项 |
+| 图片可打开 | `GET /api/files/f_f02653…/smoke.jpg` → **200**、`image/jpeg`、15,142 字节，SHA-256 与上传文件**一致**（`3c4964d0…`） |
+| 用返回的 `wall_token` 删自己的帖 | **200** `{"deleted":1}`，列表随即消失 |
+| 管理员会话 `DELETE /api/wall/posts/<id>` | **200** `{"deleted":2}`，列表清空 |
+| 匿名 `DELETE /s/:slug/wall/posts/<id>` | **403** `{"error":"没有删除权限"}`（**交接单预期 401**；`test/wall.test.mjs:403` 明确断言 403，属既定设计——401 只用于别名的读接口门禁。未改代码） |
+| 他人 `wall_token` 删 | **403**（同上口径） |
+
+- **限速（6d 最后一条）**：设计为「同一 `slug` + 同一 IP 的 10 分钟内 5 帖」，两层——isolate 内存 `takeWallHit` 与 D1 兜底 `wallPostQuota`（`SELECT COUNT(*) FROM wall_posts WHERE slug=? AND ip_hash=? AND created_at>=?`）。**交接单里「连续发 6 条 → 第 6 条 429」本轮无法按字面复现**，原因已定位：本机公网出口 IP 在 ≥2 个地址之间轮换（实测两个测试 slug 的 `ip_hash` 分布分别为 5/5 与 4/2），而限额按 `ip_hash` 计数，等于把计数拆散；`rl2` 新 slug 连发 6 条全部 201。继续追加后计数才越过阈值，随即稳定返回 **429**、`{"error":"发得太频繁了，请过一会儿再试"}`、`Retry-After: 573`、`access-control-expose-headers: Retry-After`，证明限速本身生效。**口径说明**：该限制只能约束单一 IP；对轮换 IP 的发送者（含本机这种多出口环境）会明显放松，属已知 best-effort 边界。
+- **清理（6e，全部经管理员接口）**：20 条临时帖逐条 `DELETE /api/wall/posts/<id>` 均 **200**（连带清掉 R2 图片与 `stored_files` 行）；`wall-smoke`、`wall-smoke-rl`、`wall-smoke-rl2` 三个别名 `DELETE /api/file-aliases/<slug>` 均 **200**。复核：`/s/wall-smoke`、`/s/wall-smoke/wall`、`/s/wall-smoke-rl`、`/s/wall-smoke-rl2` 全部 **404**；管理员别名列表只剩 `["hengdian"]`；`wall_posts` 中 slug 形如 `wall-smoke%` 的帖子计数 **0**（`hengdian` 上主人的真实帖子不受影响）；我方图片行 `f_f02653cd…` **0**、`walls/wall-smoke*` 的 R2 key **0**（`r2 object get` 返回 key does not exist）。
+- **回归（6f）**：`/s/nonexistent` → **404**；Board 首页 `/` → **200**；`GET /api/me`（管理员会话）→ **200**、`role=admin`、`username=owner`、`via=session`；`/api/health` → **200**；`/s/hengdian` 匿名仍 **200** 密码页。
+- **仍是未验证/待主人确认**：① 本轮只验证到 HTTP、接口、构建产物与部署版本，**没有**在真实浏览器里点击管理台「档案」视图与固定链接管理区的视觉/表单交互；② 未在真机（iPhone Safari / Android Chrome）验证拍照上传、390px 布局与发帖后的滚动位置；③ 未测大陆运营商网络直连；④ 限速为 per-IP best-effort，多出口/轮换 IP 场景下会明显放松（见上）；⑤ 主人在发布后已在 `hengdian` 图墙实际发帖（取证时见帖子 id 24 与 2 张配图），这些**真实用户数据一律未改动**；但「手机端发帖 → 刷新后仍在 → 自己能删」这条端到端体验仍需主人在真机确认。
+- **证据目录**：`.wrangler/backups/whiteboard-before-wall-20261203T060128Z/`（0700；含 `agent-whiteboard.sql`、`pre-tables.json`、`pre-counts.json`、`post-counts.json`、`r2-original-report.html`、`6a/6c` 抓取、`w1–w6` 各接口 JSON、`deploy-*.log`、`pre/post-deploy-*.json`，文件 0600/0644）。本轮只把合并提交 fast-forward 推到 `origin`，**没有**提交本段记录（`DEPLOY.md` 保持未提交的工作区状态）。
+
+## 图墙单帖 9 张 + 朋友圈九宫格上线（task/19，2026-12-03，上海时间；已发布并完成线上验收）
+
+- **授权与范围**：按主人 2026-12-03 14:31「改成 9 张，按朋友圈九宫格」执行合并与发布；代码在此前已通过只读验收，本轮不再改动产品代码。全程在主检出 `/Users/linus/CODE/agent-whiteboard-api` 就地完成，未切换分支、未 stash、未 reset、未 clean；主检出既存的未提交 `DEPLOY.md` 与未跟踪 `.DS_Store` 原样保留。本次**没有数据库迁移**，未执行任何 `migrations/`、未重跑 `schema.sql`、未改 D1 结构，也未动 `wall_posts` 里主人的任何帖子。
+- **合并与提交**：`main` 原为 `043adb0`（= `origin/main`），`main..task/19` 正好两个提交——`5d3db45`（单帖上限 3→9、九宫格排版）与 `fb208fa`（编辑器 1 张大图、4 张 2×2 断言），共 7 个文件、+243/−29，与验收记录逐项一致；`task/19..main` 为空，故为 fast-forward，无合并提交、无冲突。推送 `043adb0..fb208fa`（非 force）。最终 `main` = `origin/main` = **`fb208faecfbe367297fef89f369047af675d8d37`**。`task/19` 未删。
+- **本地验证**：先在临时 worktree（`/tmp/wba-verify-task19-*`，验证后已删除，未影响主检出）对 `task/19` 跑 **269/269** + `npm run build:board` 通过；合并后再在 `main` 上重跑，仍 **269/269**、构建通过，且均未回写受跟踪文件（工作区只有 `M DEPLOY.md` 与未跟踪 `.DS_Store`）。API 与 Board 发布前各跑一次 `--dry-run` 成功（API 绑定 D1 `DB`、R2 `FILES` 与 3 项变量不变，`schedule: 17 * * * *` 保留；Board 端 Service Binding `env.API` 与 Assets 均在，读取 177 个静态文件）。
+- **发布**（本地 `cfcm` 方式，`wrangler 4.152.0`，先 API 后 Board，均先 `--dry-run`）：
+
+| Worker | 发布前版本 ID | 发布前部署 ID | 新版本 ID | 新部署 ID | 流量 |
+| --- | --- | --- | --- | --- | --- |
+| API `agent-whiteboard-api` | `737fd5c3-72ea-45fe-aa32-b9fd609e7029` | `3f8eeb7f-25ad-4b38-b551-2d24ee8fbd85` | **`1890d577-e8c6-4bd7-9668-a574a957b887`** | **`85b02ed6-01f6-4b00-b085-acb72eaab764`** | 100% |
+| Board `agent-whiteboard-board` | `4b22e46b-511a-4c2a-924a-eec0cc57bc8e` | `692698b0-ccf4-4883-9acb-c1b88d2bda4d` | **`904152c7-7394-462c-8ccf-1c9a9a7d1c90`** | **`c1256773-562b-4cc8-99fe-b184dc0f29e2`** | 100% |
+
+  - 发布前两个 Worker 的版本/部署 ID 与 task/18 记录完全一致（`deployments status` 复核，创建于 `06:03:32Z` / `06:03:47Z`）。Board 本次实际只上传 **6 个**改动静态资源：`/wall.html`、`/wall.css`、`/wall.js`、`/wall-view.js`、`/assets/wall-B3TEHQLY.js`、`/assets/wall-styles-I6CP726B.css`（165 个未变）。旧哈希 `wall-CGRIWSUL.js`、`wall-styles-WTSVSTQX.css` 仍在产物中且线上仍 **200**，保留旧资源兼容。
+- **临时别名链路**（`POST /api/file-aliases` → **201**）：新建 `wall9-smoke`，前缀沿用 `hengdian` 当前值 `enjoy-ai-2026-hengdian-trip-final-guide-`、后缀 `.html`、`rewrite_for_cn=1`、**不设密码**（`has_password: false`），解析到与 `hengdian` 同一个真实文件 `…-v31.html`。未对 `hengdian` 做任何写操作。
+- **验收（第 5 步逐条，全部经真实 Board 域名）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| `GET /s/wall9-smoke/wall` | **200**、`text/html`、`cache-control: no-store`、3,785 字节，CSP 与既有图墙页逐字相同；正文引用新哈希 `/assets/wall-B3TEHQLY.js` 与 `/assets/wall-styles-I6CP726B.css`（发布前这两个地址为 404，旧的 `wall-CGRIWSUL.js`/`WTSVSTQX` 为 200） |
+| 九宫格样式在线上生效 | 线上 CSS 含 `.wall-grid-2{grid-template-columns:repeat(2,minmax(0,1fr))}`、`.wall-grid-3{…repeat(3…)}`、`.wall-grid-1{…1fr}`；线上 JS 的 `imageColumns` 为 `<=1→1`、`2 或 4→2`、`其余→3`，且含 `每条最多 ${9} 张图片`、`已选 ${9} 张` |
+| `GET /s/wall9-smoke/wall/session` | **200**，`limits.max_images = 9`（前端与后端同源上限） |
+| 上传 9 张 ≤200 KB JPEG | 每张 **201**，实际 5,371–6,193 字节，全部 `image/jpeg`；另传第 10 张（2,775 字节）**201**，用于超限测试 |
+| 发 1 条帖（9 张） | **201**（创建走 201，非交接单写的 200；与既有设计与 `test/wall.test.mjs` 一致），`post.id=26`，返回 `images` 长度 **9**，9 个 id 与上传顺序逐一对应 |
+| 列表 | `GET /s/wall9-smoke/wall/posts` → **200**，1 条，9 张图；9 张图逐个下载，字节 SHA-256 与本地文件**全部一致** |
+| 页面按 3×3 渲染 | 真实 Chromium（headless，1440×1000 与 390×844 两个视口）：`class="wall-grid wall-grid-3"`、`grid-template-columns` 解析为 **3 列**、9 个子项占 **3 行**、每格 `宽=高`（aspect=1）、9 张图全部加载完成（360×360）、无横向溢出（`scrollWidth == clientWidth`）；截图见证据目录 `wall9-desktop-clean.png`、`wall9-mobile390-clean.png` |
+| 同一帖再提交 10 张 | **400** `{"ok":false,"error":"每条最多 9 张图片"}`（用 10 个**真实**已上传 id）；校验在写入之前，列表仍只有 1 条 |
+| 删除该帖 | **200** `{"ok":true,"slug":"wall9-smoke","deleted":26}`；列表随即为 **0** 条 |
+| 删除后 D1 复核 | `wall_posts` 中 `slug='wall9-smoke'` 计数 **0**；`stored_files` 中 `r2_key LIKE 'walls/wall9-smoke/%'` 计数 **0** |
+| 图片不可再访问 | 帖子图片 `GET /api/files/f_933e1d53…/wall9-1.jpg` → **404**；第 10 张（从未入帖）另经管理员 `DELETE /api/files/<id>/wall9-10.jpg` → **200** 清掉；其 `r2 object get` 返回 “The specified key does not exist”。**说明**：帖内 9 张随删帖一并清理，第 10 张因未挂到帖子上不会被删帖连带删除，故单独处理，避免留孤儿文件 |
+| 删除临时别名 | `DELETE /api/file-aliases/wall9-smoke` → **200**；随后 `/s/wall9-smoke`、`/s/wall9-smoke/wall`、`/s/wall9-smoke/wall/posts` 均 **404**；管理员别名列表回到只有 `["hengdian"]` |
+- **回归（第 6 步，全部匿名，无 Cookie）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| `/s/hengdian/wall` 匿名 | **302** → `location: /s/hengdian?next=/s/hengdian/wall`、`no-store`、响应体 **0 字节** |
+| `/s/hengdian/wall/posts` 匿名 | **401**、`application/json`、`no-store`（门禁先于内容） |
+| `/s/hengdian` 匿名 | **200**、**1,592 字节**、`no-store`，正文仍是密码页（含「密码 / Password」表单），与发布前同址基线同为 1,592 字节 |
+| `/s/nonexistent` | **404**、`no-store` |
+| `/api/health` | **200**、`ok:true`、`storage: d1`、`version: 0.2.4` |
+| `hengdian` 数据未被触碰 | `wall_posts` 中 `slug='hengdian'` 仍是 **1** 条，`stored_files` 中 `walls/hengdian/%` 仍是 **2** 个；全表 `wall_posts` 合计 **1**（即主人自己那条） |
+- **管理员侧**：只用 `.admin-login.json` 的 owner 账号经 `POST /api/auth/login` 建了一个临时会话（**200**），本轮结束时 `POST /api/auth/logout` **200**，随后带旧 Cookie 读 `/api/auth/me` 为 **401**；未读取或复用主人浏览器里的既有会话，Cookie 只落在证据目录（0600）且已删除。
+- **仍是未验证/待主人确认**：① 未在真机（iPhone Safari / Android Chrome）验证拍照上传、9 张选择与 390px 下的实际手感；② 编辑器的「选图 → 缩略图按 1 张大图／4 张 2×2 排布」只在线上 JS 逻辑与本地单测层面核对，**没有**在真实浏览器里点选 9 个文件走一遍（避免占用同一别名的图片限速窗口）；③ 未测大陆运营商网络直连；④ 图墙限速仍是 per-IP best-effort（本机出口 IP 会轮换），与 task/18 记录一致。
+- **证据目录**：`.wrangler/releases/wall9-release-20261203T064802Z/`（0700；含 `pre/post-*-deployment-status.json`、`dryrun-*.log`、`deploy-*.log`、`alias-create/delete.json`、`wall-session.json`、`uploads.jsonl`、`post-9.json`、`post-10.json`、`image-hashes.txt`、`render*.json`、`network.json`、`d1-*.json`、`regression.txt`、两张截图与 10 张测试 JPEG；文件 0600）。本轮只把合并 fast-forward 推到 `origin`，**没有** `git commit` 本段记录（`DEPLOY.md` 保持未提交的工作区状态）。
+
+## 图墙回复上线（task/20，2026-12-03，上海时间；已发布并完成线上验收）
+
+- **授权与范围**：按主人 2026-12-03 15:20「现在发布回复功能」执行合并、D1 增量迁移与两个 Worker 的发布。全程在主检出 `/Users/linus/CODE/agent-whiteboard-api` 就地完成，未切换分支、未 stash、未 reset、未 clean；主检出既存的未提交 `DEPLOY.md` 与未跟踪 `.DS_Store` 原样保留，上面四段旧记录未改动。本轮只给 `wall_posts` 加 `parent_id` 与一条升序索引，未重跑 `schema.sql`／`FILES_SCHEMA`，未改 `hengdian` 别名、未动主人已有的帖子。
+- **合并与提交**：`main` 原为 `fb208fa`（= `origin/main`）；`main..task/20` 正好一个提交 `d7e1790`（「图墙回复（一级、可带图、分页、级联删除）」，9 个文件 +1348/−30），`task/20..main` 为空，故为 fast-forward，无合并提交、无冲突。推送 `fb208fa..d7e1790`（非 force）。最终 `main` = `origin/main` = **`d7e1790ff5585345a4268551af40435dd7f25d6e`**。`task/20` 未删。
+- **本地验证**：先在临时 worktree（`/tmp/wba-verify-task20-20261203T072102Z`，验证后已 `git worktree remove`）对 `task/20` 跑 **282/282**，`npm run build:board` 通过；合并后在 `main` 上重跑仍 **282/282**、构建通过，两者均未回写受跟踪文件（工作区只有 `M DEPLOY.md` 与 `?? .DS_Store`）。发布前 API 与 Board 各跑一次 `--dry-run` 成功（API 绑定 D1 `DB`、R2 `FILES` 与 3 项变量不变，`schedule: 17 * * * *` 保留；Board 端 Service Binding `env.API` 与 Assets 均在，读取 179 个静态文件）。
+- **D1 全量备份**（迁移前）：`.wrangler/backups/whiteboard-before-wall-replies-20261203T072122Z/agent-whiteboard.sql`（目录 0700、文件 0600），**15,377,242 字节**，SHA-256 **`66709ffb2d48e03a348e3a0e908de16d798751f21fcb0233f68aa06c3c6c449b`**。自检：51 个 `CREATE TABLE`；`wall_posts` 仍是迁移前的 9 列（**无** `parent_id`），含 `hengdian` 帖子 `id=24` 的完整 INSERT。
+- **唯一远程增量迁移**：只执行 `migrations/0027-wall-replies.sql`（文件 SHA-256 `b5e67920c2330c73818efe3aaf80ec0dba461064d66782ba0f03289c7976c169`），未重跑 `schema.sql`／`FILES_SCHEMA`。命令 exit 0、`success:true`，2 条语句、读取 190 行、写入 3 行、SQL **4.35 ms**，`num_tables` 51（不变）、`changed_db:true`，库大小 24,592,384 → 24,596,480 字节，bookmark `0000112f-00000022-00005136-52954b22331ee98425c2b42294213a85`。迁移前后只读回查：
+
+| 检查项 | 迁移前 | 迁移后 |
+| --- | --- | --- |
+| `wall_posts` 列 | 9 列（`id`、`slug`、`name`、`text`、`images`、`created_at`、`status`、`author_token_hash`、`ip_hash`） | **10 列** = 原 9 列 + `parent_id INTEGER NOT NULL DEFAULT 0`（`cid=9`，其余 9 列的类型、约束、默认值逐列不变） |
+| `wall_posts` 索引 | `wall_posts_slug_created` = `ON wall_posts(slug, created_at DESC, id DESC)` | 原索引不变，**新增 `wall_posts_slug_parent_created`** = `ON wall_posts(slug, parent_id, created_at ASC, id ASC)` |
+| `wall_posts` 记录数 | **1** | **1**（不变） |
+| `parent_id` 分布 | —（列不存在） | `parent_id=0` → **1 条**；其余取值 **0 条**（即既有行全部 `parent_id=0`） |
+| `stored_files`（`scope='wall'`） | 2 | **2**（不变） |
+| `file_aliases` | 只有 `hengdian` | **只有 `hengdian`**（不变） |
+
+  - **既有帖子一条不少、一条不改（逐字节证明）**：迁移前后各把整表按 `id` 顺序导出 **原有 9 列**的全量行，规范化后取 SHA-256，两次均为 **`c991077f618fbdab574046f3dd6fe05af98977f614106fc649a8d3ed75439035`**；`id=24`（`hengdian`、`text='留意天气'`、2 张图、`author_token_hash`/`ip_hash` 原值）内容未变，迁移期间**没有新增行**（`new_rows_since_pre` 为空）。对照文件 `row-identity-check.json`。
+- **发布**（本地 `cfcm` 方式，别名 `a4a41234`，`wrangler 4.152.0`，均先 `--dry-run` 成功；先 API 后 Board）：
+
+| Worker | 发布前版本 ID | 发布前部署 ID | 新版本 ID | 新部署 ID | 流量 |
+| --- | --- | --- | --- | --- | --- |
+| API `agent-whiteboard-api` | `1890d577-e8c6-4bd7-9668-a574a957b887` | `85b02ed6-01f6-4b00-b085-acb72eaab764` | **`445d8df3-4370-4872-9bd8-149344a48906`** | **`64690f6f-4ac0-4680-8148-d61abc80fae3`** | 100% |
+| Board `agent-whiteboard-board` | `904152c7-7394-462c-8ccf-1c9a9a7d1c90` | `c1256773-562b-4cc8-99fe-b184dc0f29e2` | **`091ffdc0-47d2-48ec-af01-28a2144d2ba5`** | **`a3e9dfbc-a8ec-40eb-ad8e-66fe35034de9`** | 100% |
+
+  - 发布前两个 Worker 的版本/部署 ID 与 task/19 记录完全一致（`deployments status` 复核）。Board 本次读取 179 个静态文件，`Found 6 new or modified static assets`、`Uploaded 6 files (167 already uploaded)`，即上传 **6 个**改动资源：`/wall.html`、`/wall.js`、`/wall-view.js`、`/wall.css`、`/assets/wall-MHO3CZB7.js`、`/assets/wall-styles-INFDQ2PZ.css`；新部署创建于 `07:23:14Z` / `07:23:25Z`，100% 流量指向上述版本（`deployments list` 的顺序不是最新在前，按版本 ID 匹配）。旧哈希 `wall-CGRIWSUL.js`、`wall-B3TEHQLY.js`、`wall-styles-WTSVSTQX.css`、`wall-styles-I6CP726B.css` 线上仍 **200**，保留旧资源兼容。
+- **临时别名链路**：`POST /api/file-aliases` → **201**，新建 `reply-smoke`，前缀沿用 `hengdian` 当前值 `enjoy-ai-2026-hengdian-trip-final-guide-`、后缀 `.html`、`rewrite_for_cn=1`、**不设密码**（`has_password: false`），解析到与 `hengdian` 同一个 `…-v31.html`。未对 `hengdian` 做任何写操作；它的别名快照（`updated_at` `2026-12-03T04:23:02.016Z`、前缀、后缀、`has_password: true`）在冒烟前后**完全相同**。
+- **验收（第 6 步逐条，全部经真实 Board 域名）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| `GET /s/reply-smoke/wall` | **200**、`text/html`、`cache-control: no-store`、3,785 字节，CSP 与既有图墙页逐字相同；页面引用 **`/assets/wall-MHO3CZB7.js`** 与 **`/assets/wall-styles-INFDQ2PZ.css`**（这两个哈希资源由本次发布上传，发布前线上不存在） |
+| 新资源内容 | JS **23,704 字节**、SHA-256 `eda1808e…`、与工作区 `dist/board/assets/wall-MHO3CZB7.js` **逐字节一致**，解码 unicode 转义后含「回复」「`reply_count`」「`parent_id`」；CSS 8,942 字节 SHA-256 `c542ed7a…` 同样逐字节一致；`/wall.html` 3,785 字节 SHA-256 `0cee74ff…` 一致 |
+| `GET /s/reply-smoke/wall/session` | **200**，`max_images=9`、`recent_replies=3`、`reply_page_size=20`、`page_size=20` |
+| 发 1 条主帖 | **201**（创建走 201，与既有设计一致），`post.id=27`，返回 `wall_token` |
+| 上传 1 张 ≤200 KB JPEG | **201**，`image/jpeg`、**52,386 字节**（源图 700×700 缩到 520×520） |
+| 发 2 条回复（其中一条带 1 张图） | 两条均 **201**，`parent_id=27/27`，带图那条 `images` 1 项 |
+| 列表预览 | `reply_count=2`、`replies` 2 条（id 28、29，`parent_id` 均为 27） |
+| 回复里的图片可打开 | `GET /api/files/f_91901068…/reply-smoke.jpg` → **200**、字节 SHA-256 与本地文件**一致**（`5089301b…`） |
+| 再发 4 条回复（共 6 条） | 4 条均 **201**（id 30、31、32、33） |
+| 6 条时的列表 | `reply_count=6`、预览**只有 3 条**且正好是最新的 3 条（31、32、33） |
+| 分页取全 6 条 | `GET …/posts/27/replies?limit=2` 起 `before` 游标翻页：2+2+2 三页，合并后顺序 **28,29,30,31,32,33**（时间升序），`reply_count=6`；不带分页一次取全 6 条且 `next_before=null` |
+| 回复某条回复 | **400** `{"ok":false,"error":"只能回复主帖"}` |
+| 作者 token 删 1 条回复 | `DELETE …/posts/31` 带 `X-Wall-Token` → **200**；列表 `reply_count` 变 **5**，剩余 **28,29,30,32,33**（兄弟回复全在，带图那条 29 与它的图片仍 200） |
+| 删主帖 | `DELETE …/posts/27` 带主帖 token → **200** `{"deleted":27,"deleted_replies":5}` |
+| 删主帖后 | 列表 **0 条**；`…/posts/27/replies` → **404**；6 条回复再各自尝试删除一律 **404**；其回复图片 `GET /api/files/f_91901068…` → **404** |
+| 删除临时别名 | `DELETE /api/file-aliases/reply-smoke` → **200**；随后 `/s/reply-smoke`、`/s/reply-smoke/wall`、`/s/reply-smoke/wall/posts` 均 **404**；管理员别名列表回到只有 `["hengdian"]` |
+| 删除后 D1／R2 无残留 | `wall_posts` 全表 **1** 条（仅 `hengdian` id 24，`parent_id=0`），`slug='reply-smoke'` **0** 条，孤儿回复（`parent_id<>0` 且父帖不存在）**0** 条；`stored_files` 中 `scope='wall'` **2**（仍是主人那两张）、`r2_key LIKE 'walls/reply-smoke/%'` **0**、本次测试图片 id **0**；R2 取该 key 返回 **“The specified key does not exist.”**；`hengdian` 的两张图仍可取回（477,571 与 2,869,177 字节，SHA-256 `37c6a309…`／`d8962c94…`） |
+
+  - 口径说明：验收脚本 27 条断言里 26 条一次通过；第 5 条「线上 JS 含『回复』」最初判为失败，原因是脚本直接对原始字节做子串匹配，而 esbuild 默认把非 ASCII 写成 `\uXXXX` 转义——对同一线上资源做**只读**复核（解码转义 + 与本地构建逐字节比对）后该条成立，属断言写法问题，不是发布缺陷，见 `assertion-05-correction.json`。
+- **回归（第 7 步，全部匿名、无 Cookie）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| `/s/hengdian/wall` 匿名 | **302** → `location: /s/hengdian?next=/s/hengdian/wall`、`no-store`、响应体 **0 字节** |
+| `/s/hengdian/wall/posts` 匿名 | **401**、`no-store`（门禁先于内容） |
+| `/s/hengdian` 匿名 | **200**、**1,592 字节**、`no-store`，仍是密码页（含「密码 / Password」表单），与 task/19 基线同为 1,592 字节 |
+| `/s/nonexistent` | **404**、`no-store` |
+| 白板首页 `/` | **200**、21,416 字节；引用的 `/assets/app-6TJFOCVN.js`、`/assets/style-DZOPTNRP.css` 均 **200** 且与工作区 `dist/board` 逐字节一致（SHA-256 `a6ed2c4e…`／`c00b5750…`） |
+| 「档案」数据 | `GET /api/files`（管理员会话）**200**，50 个档案，其中 `scope='wall'` **2** 个（即主人 `hengdian` 的两张图） |
+| 「固定链接」数据 | `GET /api/file-aliases`（管理员会话）**200**，只有 `hengdian`、`has_password: true`、前缀/后缀/`updated_at` 与冒烟前一致 |
+| `/api/health` | **200**、`ok:true`、`storage: d1`、`version: 0.2.4` |
+| `hengdian` 数据未被触碰 | `wall_posts` 中 `slug='hengdian'` **1** 条（id 24，`parent_id=0`，9 列内容哈希与迁移前相同）；`stored_files` 中 `walls/hengdian/%` **2** 个；R2 两张原图可正常取回 |
+
+- **管理员侧**：只用 `.admin-login.json` 的 owner 账号经 `POST /api/auth/login` 建临时会话（**200**），每次冒烟结束都 `POST /api/auth/logout` **200**，随后带旧 Cookie 读 `/api/auth/me` 为 **401**；Cookie 只在内存里传递、未落盘，未读取或复用主人浏览器里的既有会话。
+- **仍是未验证/待主人确认**：① 本轮只验证到 HTTP 接口、构建产物与部署版本，**没有**在真实浏览器里点开 `/s/<slug>/wall` 点「回复」按钮走一遍（不发数据的前提下无法在浏览器里造回复），回复区的展开、就地草稿、分页「加载更早」的实际手感需主人在真机确认；② 未在真机（iPhone Safari / Android Chrome）验证从相册选图回复与 390px 布局；③ 未测大陆运营商网络直连；④ 回复限速（同 IP 每 slug 每 10 分钟 10 条）与主帖限速一样是 per-IP best-effort，本机出口 IP 会轮换（task/18 已记录），本轮 6 条回复未触发限速，**限速本身未在线上复测**；⑤ 管理员经 `/api/wall/posts/:id` 删帖、单条回复 9 张图、跨 slug 回复等边界本轮只在本地 282 项测试里覆盖，未在线上逐条复测。
+- **证据目录**：`.wrangler/releases/wall-replies-release-20261203T072122Z/`（0700；含 `pre/post-*-deployment-status.json`、`dryrun-*.log`、`deploy-*.log`、`d1-export.log`、`migration-0027.json`、`pre/post-wp-*.json`、`row-identity-check.json`、`accept.mjs`、`accept.log`、`assertions.json`、`requests.jsonl`、`1-page`–`9-gone` 各步响应、`asset-verify.json`、`assertion-05-correction.json`、`regression.json`、`admin-regression.json`、`post-acceptance-d1.txt`、`r2-check.txt`、`old-assets.txt`；文件 0600/0644）。备份在 `.wrangler/backups/whiteboard-before-wall-replies-20261203T072122Z/`（0700，`agent-whiteboard.sql` 0600）。本轮只把合并 fast-forward 推到 `origin`，**没有** `git commit` 本段记录（`DEPLOY.md` 保持未提交的工作区状态）。
+
+## 图墙动态加载上线（task/21，2026-12-03，上海时间；合并 + 只发布 Board，已完成线上验收）
+
+- **授权与范围**：按主人 2026-12-03 16:41「现在发布动态加载」执行**合并 + 只发布 Board**。全程在主检出 `/Users/linus/CODE/agent-whiteboard-api` 就地完成，未切换分支、未 stash、未 reset、未 clean；既存的未提交 `DEPLOY.md` 与未跟踪 `.DS_Store` 原样保留，上面五段旧记录未改动。本次**纯前端**：无 D1 结构变化、未执行任何 `migrations/`、未重跑 `schema.sql`／`FILES_SCHEMA`、未动 `hengdian` 别名与主人已有的帖子。
+- **只发 Board，未发 API**：发布后复核 API 仍是 task/20 的 `445d8df3-4370-4872-9bd8-149344a48906`（部署 `64690f6f-4ac0-4680-8148-d61abc80fae3`，创建于 `07:23:14Z`），与发布前逐字节相同。前端分页仍走既有 `?before=` 游标（`/wall/posts?before=`、`/wall/posts/:id/replies?before=`），**没有**依赖任何新后端接口——这一点在合并前逐行核对过 `main...task/21` 的新增行，`/api/` 路径零新增。
+- **合并与提交**：`main` 原为 `d7e1790`（= `origin/main`）。合并前复核：`main..task/21` 正好一个提交 `8a01802`（父提交 `d7e1790`），`task/21..main` 为空；diff 只涉及 6 个文件、+1223/−202，全部在 `web/` 与 `test/wall-ui.test.mjs`（新增 `web/wall-feed.js`；改 `web/wall.js`、`web/wall-view.js`、`web/wall.css`、`web/wall.html`）——`git diff --name-only main...task/21 | grep -E '^(src/|migrations/|schema\.sql)'` 为空，确认不含后端与迁移。故为 fast-forward，无合并提交、无冲突。推送 `d7e1790..8a01802`（非 force）。最终 `main` = `origin/main` = **`8a01802062f249c6f6980740caad56c1648dac4b`**（本地 `rev-parse` 与 `git ls-remote origin refs/heads/main` 双向核对一致）。`task/21` 未删。
+- **本地验证**：合并后在 `main` 上跑 `npm test` → **293/293** 通过（13 个测试文件全绿，含 `wall-feed` 的分页去重、失败重试、200 条上限与 `wall-ui` 用例），`npm run build:board` 通过；构建未回写受跟踪文件（工作区仍只有 `M DEPLOY.md` 与 `?? .DS_Store`）。发布前 Board `--dry-run` 成功：读取 **182** 个静态文件（179 + 3 个新增），Service Binding `env.API` 与 Assets 绑定均在。
+- **发布**（本地 `cfcm` 方式，别名 `a4a41234`，`wrangler 4.152.0`，服务端构建串 `npm run build:board`）：
+
+| Worker | 发布前版本 ID | 发布前部署 ID | 新版本 ID | 新部署 ID | 流量 |
+| --- | --- | --- | --- | --- | --- |
+| Board `agent-whiteboard-board` | `091ffdc0-47d2-48ec-af01-28a2144d2ba5` | `a3e9dfbc-a8ec-40eb-ad8e-66fe35034de9` | **`06683ac8-d809-4dff-95ea-e5801cd51499`** | **`d67b6871-c334-4723-8ba4-41c545f3106d`** | 100% |
+| API `agent-whiteboard-api` | `445d8df3-4370-4872-9bd8-149344a48906` | `64690f6f-4ac0-4680-8148-d61abc80fae3` | **（未发布，保持不变）** | — | 100% |
+
+  - 发布前 Board 版本/部署 ID 与 task/20 记录完全一致（`deployments status` 复核，部署创建于 `07:23:25Z`）；新部署创建于 `08:43:10Z`，100% 流量指向上述版本。本次实际上传 **7 个**改动静态资源：`/wall.html`、`/wall.js`、`/wall-view.js`、`/wall.css`、`/wall-feed.js`、`/assets/wall-CDG5VMQY.js`、`/assets/wall-styles-6VDBV3UK.css`（169 个未变）。旧哈希 `wall-MHO3CZB7.js`、`wall-B3TEHQLY.js`、`wall-CGRIWSUL.js`、`wall-styles-INFDQ2PZ.css`、`wall-styles-I6CP726B.css`、`wall-styles-WTSVSTQX.css` 线上仍全部 **200**，保留旧资源兼容。
+- **临时别名链路**：`POST /api/file-aliases` → **201**，新建 `feed-smoke`，前缀沿用 `hengdian` 当前值 `enjoy-ai-2026-hengdian-trip-final-guide-`、后缀 `.html`、`rewrite_for_cn=1`、**不设密码**（`has_password: false`），解析到与 `hengdian` 同一个真实文件 `…-v34.html`（`f_4374846271cde35ddb958b21b99faccff5b5`）。未对 `hengdian` 做任何写操作：它的别名快照（前缀、后缀、`has_password: true`、`updated_at` `2026-12-03T04:23:02.016Z`）在冒烟前后 **JSON 逐字节相同**。
+- **验收（第 4 步逐条）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| 新 hash 资源可 200 取到 | `GET /assets/wall-CDG5VMQY.js` → **200**、`text/javascript`、**31,611 字节**，SHA-256 `ae27257520db97cb75f85efccefe0819f9fc69975dee0c0a9fcf74617086b99d`，与工作区 `dist/board/assets/wall-CDG5VMQY.js` **逐字节一致**；`GET /assets/wall-styles-6VDBV3UK.css` → **200**、`text/css`、**11,224 字节**，SHA-256 `cfac90dcc2612d344b0ec60923457ce6adf3308bcf1cb049cf55a9a3c948c31e`，同样与工作区逐字节一致。发布前这两个地址不存在（上一版是 `wall-MHO3CZB7.js`／`wall-styles-INFDQ2PZ.css`） |
+| `wall-feed` 的打包产物在线 | ① 稳定源地址 `GET /wall-feed.js` → **200**、`text/javascript`、**10,270 字节**，SHA-256 `1671ff9ced9f2cc70712fa7f0b9eba124454cca536f45ad6b692023bc4e02f6d`，与 `dist/board/wall-feed.js` 一致；② 图墙页实际引用的是 hashed 打包版 `/assets/wall-CDG5VMQY.js`，esbuild 已把 `wall-feed.js` 内联进去（该 bundle 内含 `dt=200`（200 条上限常量）、`"0px 0px 300px 0px"`（触底预加载 margin）、`wall-feed-end`（到底文案）三处特征，且 `web/wall.js` 的注释「列表分页、去重、失败重试与 200 条上限交给 wall-feed.js」原样保留在产物里） |
+| 图墙页引用新 hash | `GET /s/feed-smoke/wall` → **200**、`text/html`、`cache-control: no-store`、**3,777 字节**，CSP 与既有图墙页逐字相同；正文引用 `/assets/wall-CDG5VMQY.js` 与 `/assets/wall-styles-6VDBV3UK.css`，两者均 **200**。`/wall.html` 直连为 **307** → `/wall`（既有门禁行为，非本轮引入） |
+| `/s/hengdian/wall` 匿名 | **302** → `location: /s/hengdian?next=/s/hengdian/wall`、`no-store`、响应体 **0 字节** |
+| `/s/hengdian/wall/posts` 匿名 | **401**、`application/json`、`no-store`、`{"ok":false,"error":"需要访问密码"}` |
+| `/s/hengdian/wall/posts/1/replies` 匿名 | **401**、同上口径（门禁先于内容） |
+| `/s/feed-smoke/wall/session` | **200**，`page_size=20`、`reply_page_size=20`、`recent_replies=3`、`max_images=9`（分页能力在后端已就绪） |
+| 真实浏览器打开 `/s/feed-smoke/wall` | 真实 Chromium（headless 1440×1000）：页面 **200**、URL 未跳转；昵称弹窗按「匿名」关闭后输入区可用；初始帖子 **0** 条；无横向溢出 |
+| 发 1 条帖并在列表看到 | 点击「发布」→ `POST /s/feed-smoke/wall/posts` **201**，帖子 `id=36` 出现在 `#wallList`（`.wall-post` 计数 0 → **1**），文本为「触底加载冒烟-run1」，署名「匿名 · 刚刚」 |
+| 触底状态机收敛 | 1 条帖且无下一页时，`#wallFeedFooter` 显示 **「没有更多了」**（`kind:end`），不再请求下一页 |
+| 控制台干净 | `pageerror` **0** 条、`requestfailed` **0** 条；console `error` 只有 **1** 条 `Failed to load resource: 401`，来源已定位为**匿名的 `/api/me` 角色探测**（本页在每次加载时用它判断是否管理员）。这是**既有行为**：上一版线上包 `wall-MHO3CZB7.js` 里 `/api/me` 出现次数同为 1，匿名 `GET /api/me` 同为 401。第二轮复核确认 4xx/5xx 响应**只有** `GET /api/me → 401` 这一条，除此之外全程 2xx |
+| 390px 布局 | 视口 390×844 重新加载：输入区正常、骨架屏正常、`scrollWidth == clientWidth`（无横向溢出） |
+| 删除该帖 | 经页面内「删除」按钮（`window.confirm` 自动接受）→ 帖子从列表消失，`.wall-post` 计数 **1 → 0**，空状态可见；随后 `GET /s/feed-smoke/wall/posts` → `{"posts":[],"next_before":null}`，`/s/feed-smoke/wall/posts/36/replies` → **404** |
+| 删除临时别名 | `DELETE /api/file-aliases/feed-smoke` → **200** `{"ok":true,"deleted":"feed-smoke"}`；随后 `/s/feed-smoke`、`/s/feed-smoke/wall`、`/s/feed-smoke/wall/posts` **全部 404**；管理员别名列表回到只有 `["hengdian"]` |
+| 清理后 D1 无残留（只读查询） | `wall_posts` 中 `slug='feed-smoke'` **0** 条；`stored_files` 中 `r2_key LIKE 'walls/feed-smoke/%'` **0** 条（本轮测试帖未带图，未产生任何图片行）；`file_aliases` 合计 **1**（仅 `hengdian`）。`changed_db:false`、`rows_written:0`，未写入任何数据 |
+| 主人数据未被触碰 | 全表 `wall_posts` **3** 条 = `hengdian` 主帖 2 条 + `hengdian` 回复 1 条（id 到 35），无 `feed-smoke` 行；`stored_files` 中 `scope='wall'` **4** 条全是主人自己的图。**口径说明**：task/20 记录时线上是 1 帖 2 图，现在的 3 帖 4 图是主人之后自己发的（`id=36` 才是本轮测试帖，已删），本轮未改动其中任何一条 |
+- **回归（第 5 步，匿名或管理员会话）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| `/s/hengdian` 匿名 | **200**、**1,592 字节**、`no-store`，仍是密码页（含「密码 / Password」表单），与 task/19／task/20 基线同为 1,592 字节 |
+| `/s/nonexistent` | **404**、`{"ok":false,"error":"短链别名不存在"}`、`no-store` |
+| 白板首页 `/` | **200**、21,416 字节；引用的 `/assets/app-6TJFOCVN.js`、`/assets/bootstrap-L6YDD2OE.js`、`/assets/chunks/chunk-6ARMJABD.js`、`/assets/style-DZOPTNRP.css` 均 **200** 且与工作区 `dist/board` **逐字节一致**（首页哈希与 task/20 相同，说明本轮只动了图墙资源，没碰首页包） |
+| 「档案」视图 | 真实 Chromium 登录后点击「档案」：`#viewFiles` 可见，网格里列出主人的 4 张 `scope='wall'` 图片（`Screenshot_20261203_…`、`mmexport…` 等）与其余 46 个档案；同一面板顶部「固定链接」区渲染 `/s/hengdian` 并带「复制短链接」按钮 |
+| 「档案」接口 | `GET /api/files`（管理员会话）**200**，**50** 个档案，其中 `scope='wall'` **4** 个 |
+| 「固定链接」接口 | `GET /api/file-aliases`（管理员会话）**200**，只有 `hengdian`、`has_password: true`、前缀/后缀/`updated_at` 与冒烟前一致 |
+| `/api/me` | **200**、`role=admin`、`username=owner`、`via=session` |
+- **管理员侧（如实记录，含一处未清干净）**：只用 `.admin-login.json` 的 owner 账号经 `POST /api/auth/login` 建会话，未读取或复用主人浏览器里的既有会话，明文密码未进入仓库、`DEPLOY.md` 或任何日志，Cookie 只落在证据目录的 0600 文件并在结束时删除。过程中一共 3 次登录：其中 2 次是脚本调试（第一次取到 cookie 后没有回填变量、一次诊断），仅有第 3 次用于后续写操作。浏览器那一轮的会话已用 `POST /api/auth/logout` 正常撤销（**200**）；但经 API 脚本发起的会话在 logout 时返回 **403**——`POST /api/auth/logout` 要求会话请求带精确 `Origin: https://board.a4a4.ccwu.cc`（CSRF 门禁，`src/auth.js:167` 走 `originAllowed`），而脚本漏了这个头，随后 cookie 文件已被删除、无法补发请求。结论：这 3 个会话行的 token 已不存在于任何位置（只在内存与已删除的 0600 文件里），**无法被任何一方使用**，会话行会在 24h 内（`Max-Age=86400`）自动过期；为遵守「不动 D1」，没有用 SQL 强行删 `sessions` 行。留作下次脚本修正项：会话写操作统一带 `Origin`。
+- **仍是未验证/待主人确认**：① 触底自动加载**没有**在线上跑通「多页翻页」——`feed-smoke` 是临时 slug，主帖限速为「同 IP 每 slug 每 10 分钟 5 条」，造 20+ 条帖会持续消耗限速窗口，故线上只验证了单页+到底状态机收敛，「翻第 2 页、去重、200 条 DOM 上限淘汰」只在本地 293 项测试里覆盖；② 未在真机（iPhone Safari / Android Chrome）实测手指连续下滑的手感与滚动位置保持；③ 未测大陆运营商网络直连；④ 主人 `hengdian` 图墙目前只有 2 条主帖，**还没到 20 条/页**，所以「刷新图墙即可用」在主人这边表现为：页面加载走新的分页代码、底部出现「没有更多了」，真正的翻页要等帖子多起来才会触发。
+- **证据目录**：`.wrangler/releases/wall-feed-release-20261203T084208Z/`（0700；含 `pre/post-board-status.json`、`post-api-status.json`、`dryrun-board.log`、`deploy-board.log`、`alias-create.txt`、`alias-delete.txt`、`aliases-before.json`、`aliases-after.json`、`gate-*.txt`（5 条门禁逐条原始响应）、`online-wall-CDG5VMQY.js`、`online-wall-styles-6VDBV3UK.css`、`online-wall-feed.js`、`browser-smoke.mjs`／`browser-smoke-result.json`、`browser-console-audit.json`、`board-panels.json`、`board-archive.png`、`board-after-login.png`、`home.html`、`feed-smoke-desktop.png`、`feed-smoke-mobile390.png`、`d1-post-cleanup.json`、`d1-wall-summary.json`、`admin-regression.json`、`logout.txt`；文件 0600/0644）。本轮只把合并 fast-forward 推到 `origin`，**没有** `git commit` 本段记录（`DEPLOY.md` 保持未提交的工作区状态）。
+
+## 图墙照片画廊（左右滑动切换）上线（task/22，2026-12-03，上海时间；合并 + 只发布 Board，已完成线上验收）
+
+- **授权与范围**：按主人 2026-12-03 18:0x 授权「现在发布」（选项「现在发布」）执行**合并 + 只发布 Board**。全程在主检出 `/Users/linus/CODE/agent-whiteboard-api` 就地完成，未切换分支、未 stash、未 reset、未 clean；既存的未提交 `DEPLOY.md` 与未跟踪 `.DS_Store` 原样保留，上面六段旧记录未改动。本次**纯前端**：无 D1 结构变化、未执行任何 `migrations/`、未重跑 `schema.sql`／`FILES_SCHEMA`、未动 `hengdian` 别名与主人已有帖子。
+- **只发 Board，未发 API**：发布后复核 API 仍是 task/20 的 `445d8df3-4370-4872-9bd8-149344a48906`（创建于 `07:23:13Z`，部署创建于 `07:23:14Z`），与发布前逐字节相同。画廊只在前端实现（`web/wall-gallery.js` 新增，纯状态机 + 手势判定），`git diff --name-only main...task/22` 里 `/api/` 路径零新增，**没有**依赖任何新后端接口。
+- **合并与提交**：`main` 原为 `8a01802`（= `origin/main`）。合并前复核：`main..task/22` 为 **2 个**提交——`5dc514d`「feat(wall): 大图查看改成可左右切换的画廊」（父 `8a01802`）与 `06f09cd`「test(wall): 补 Esc 关闭与点背景关闭的画廊回归」（父 `5dc514d`）。**说明**：本轮任务书写的「分支 `task/22`：`06f09cd`（父 `8a01802`）」在提交数上不准（实际是 feature + test 两个提交），但任务书给出的放行口径——「共 6 个文件、全部在 `web/` 与 `test/wall-gallery.test.mjs`」——逐条对得上，且 `git diff --name-only main...task/22 | grep -E '^(src/|migrations/|schema\.sql|wrangler)'` 为空，确认不含后端与迁移，故按授权继续（未命中「含后端或迁移就停下」的停止条件）。合并方式为 **fast-forward**，无合并提交、无冲突；diff 6 个文件 +1440/−38（新增 `web/wall-gallery.js`、`test/wall-gallery.test.mjs`；改 `web/wall.js`、`web/wall-view.js`、`web/wall.css`、`web/wall.html`）。推送 `8a01802..06f09cd`（非 force）。最终 `main` = `origin/main` = **`06f09cdf0ecb824df3c4be63e79fba38838338ec`**（本地 `rev-parse` 与 `git ls-remote origin refs/heads/main` 双向核对一致）。`task/22` 未删。
+- **本地验证**（合并后、发布前）：`npm test` → **305/305** 通过（含新增 `test/wall-gallery.test.mjs` 的画廊状态机、边界不回绕、Esc 与点背景关闭、滚动恢复用例）；`npm run build:board` 通过。两者均未回写受跟踪文件，工作区仍只有 `M DEPLOY.md` 与未跟踪 `.DS_Store`。发布前 Board `--dry-run` 成功：读取 **185** 个静态文件（比 task/21 的 182 多 3 个），Service Binding `env.API` 与 Assets 绑定均在。
+- **发布**（本地 `cfcm` 方式，别名 `a4a41234`，`wrangler 4.152.0`，服务端构建串 `npm run build:board`）：
+
+| Worker | 发布前版本 ID | 发布前部署 ID | 新版本 ID | 新部署 ID | 流量 |
+| --- | --- | --- | --- | --- | --- |
+| Board `agent-whiteboard-board` | `06683ac8-d809-4dff-95ea-e5801cd51499` | `d67b6871-c334-4723-8ba4-41c545f3106d` | **`ccfedfb0-408f-452e-a9e8-55e87224008e`** | **`f201ff4f-cf6b-4ab7-9248-1da04eec7654`** | 100% |
+| API `agent-whiteboard-api` | `445d8df3-4370-4872-9bd8-149344a48906` | `64690f6f-4ac0-4680-8148-d61abc80fae3` | **（未发布，保持不变）** | — | 100% |
+
+  - 发布前 Board 版本/部署 ID 与 task/21 记录完全一致（`deployments status` 复核，部署创建于 `08:43:10Z`）；新部署创建于 `10:13:38Z`，100% 流量指向上述版本。本次实际上传 **7 个**改动静态资源：`/wall.html`、`/wall.js`、`/wall-view.js`、`/wall-gallery.js`、`/wall.css`、`/assets/wall-NP4ZBXYL.js`、`/assets/wall-styles-B3YR375I.css`（172 个未变）。旧哈希 `wall-CDG5VMQY.js`、`wall-MHO3CZB7.js`、`wall-B3TEHQLY.js`、`wall-CGRIWSUL.js`、`wall-styles-6VDBV3UK.css`、`wall-styles-INFDQ2PZ.css`、`wall-styles-I6CP726B.css`、`wall-styles-WTSVSTQX.css` 线上仍全部 **200**，保留旧资源兼容。
+- **临时别名链路**：`POST /api/file-aliases` → **201**，新建 `gallery-smoke`，前缀沿用 `hengdian` 当前值 `enjoy-ai-2026-hengdian-trip-final-guide-`、后缀 `.html`、`rewrite_for_cn=1`、**不设密码**（`has_password: false`），解析到与 `hengdian` 同一个真实文件 `enjoy-ai-2026-hengdian-trip-final-guide-v37.html`（与 `hengdian` 的 `resolved_file.id` 相同）。未对 `hengdian` 做任何写操作：它的别名快照（前缀、后缀、`has_password: true`、`updated_at` `2026-12-03T04:23:02.016Z`）在冒烟前后 **JSON 逐字节相同**。
+- **验收（第 4 步逐条）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| 新 hash 资源可 200 取到 | `GET /assets/wall-NP4ZBXYL.js` → **200**、`text/javascript`、**40,063 字节**，SHA-256 `96a3d5f8c4a9b1b5986d11556fbcd03af4ba4468d9ce1c7592d69fa85beba931`，与工作区 `dist/board/assets/wall-NP4ZBXYL.js` **逐字节一致**；`GET /assets/wall-styles-B3YR375I.css` → **200**、`text/css`、**13,334 字节**，SHA-256 `acf3f6b2d084325362da3c1bcb8f4f518e17e6a38173970162bee30476d01a0d`，同样逐字节一致 |
+| 画廊相关产物在线 | `GET /wall-gallery.js` → **200**、`text/javascript`、**8,730 字节**，SHA-256 `219fac1bfc466eb3ce441f1ac8b191c3882f71e564c6e78515021d764afa2c9d`，与 `dist/board/wall-gallery.js` 一致；图墙页实际引用的是 hashed 打包版 `/assets/wall-NP4ZBXYL.js`，esbuild 已把该模块内联（线上 bundle 内解出计数器模板 `` `第 ${…} / ${…} 张` ``（源文件中文被 esbuild 转义为 `\u7B2C`／`\u5F20`，直接按 UTF-8 搜索是 0 次，须解码后核对），以及 `查看第 N 张大图` 的缩略图 aria-label 模板——二者都是本轮新增的文案） |
+| 图墙页引用新 hash | `GET /s/gallery-smoke/wall` → **200**、`text/html`、`cache-control: no-store`、**4,507 字节**，CSP 与既有图墙页逐字相同；正文引用 `/assets/wall-NP4ZBXYL.js` 与 `/assets/wall-styles-B3YR375I.css`，两者均 **200**；`/assets/style-DZOPTNRP.css` 亦 **200**。`/wall.html` 直连为 **307** → `/wall`（既有门禁行为，非本轮引入） |
+| `/s/hengdian/wall` 匿名 | **302** → `location: /s/hengdian?next=/s/hengdian/wall`、`no-store` |
+| `/s/hengdian/wall/posts` 匿名 | **401**、`application/json`、`no-store`、`{"ok":false,"error":"需要访问密码"}` |
+| `/s/hengdian/wall/posts/1/replies` 匿名 | **401**、同上口径（门禁先于内容） |
+| 发 1 条带 3 张图的帖 | `POST /s/gallery-smoke/wall/images` ×3 → 均 **201**（每张 2,689 字节 PNG）；`POST /s/gallery-smoke/wall/posts` → **201**，帖子 `id=38`、`images` 3 条、`can_delete: true` |
+| 真实浏览器：点第 2 张 | 真实 Chromium（headless 1440×520）：页面 **200**、URL 未跳转；昵称弹窗按「用匿名」关闭；帖子缩略图 **3** 张；点第 2 张后 `#wallLightboxCounter` = **「第 2 / 3 张」**，`#wallLightbox` `hidden=false`，`#wallLightboxImage` 的 src 指向 `…/gallery-2.png` |
+| 真实浏览器：按 → 到 3/3 | `ArrowRight` → 计数器 **「第 3 / 3 张」**，图片切到 `…/gallery-3.png` |
+| 真实浏览器：再按 → 不越界 | 再按一次 → 仍 **「第 3 / 3 张」** 且图片 src 不变（**不回绕**）；连续第二次按仍停在 3/3。补充左侧边界：连按 ← 到「第 1 / 3 张」后再按 ← 仍停在「第 1 / 3 张」 |
+| 真实浏览器：Esc 关闭后滚动复原 | 打开前先把页面滚到 `scrollY=180`（doc 804 / 视口 520，确认可滚动）；按 `Esc` 后 `#wallLightbox` `hidden=true`，`window.scrollY` 仍为 **180**，与打开前相同 |
+| 真实浏览器：控制台 | `pageerror` **0** 条、`requestfailed` **0** 条；4xx/5xx 响应**只有** `GET /api/me → 401` 一条（匿名角色探测）。**这是既有行为**：该探测自 task/18 起就有，`8a01802` 的 `web/wall.js` 同有 `detectAdmin()` 调 `/api/me`，旧包 `wall-CDG5VMQY.js` 与新包 `wall-NP4ZBXYL.js` 里 `/api/me` 出现次数同为 **1**，新增的 `web/wall-gallery.js` 里 **0** 次；除此之外全程 2xx |
+| 手势（窄屏主交互） | 390×844、`hasTouch`：`@media (max-width:719px)` 按设计隐藏 ‹ › 箭头；左滑 → **「第 2 / 3 张」**，再左滑 → **「第 3 / 3 张」**，边界再左滑仍 3/3（不回绕）；右滑 → 回 **「第 2 / 3 张」**；下滑 > 80px → 画廊关闭。`pageerror` 0 条 |
+| 390px 布局 | 视口 390×844 打开为「第 1 / 3 张」，`scrollWidth == clientWidth`（无横向溢出） |
+| 删除该帖 | 管理员经 `DELETE /api/wall/posts/38` → **200** `{"ok":true,"deleted":38,"deleted_replies":0}`；随后 `GET /s/gallery-smoke/wall/posts` → `{"posts":[],"next_before":null}`；三张图的 `/api/files/<id>/…` 均 **404** |
+| 删除临时别名 | `DELETE /api/file-aliases/gallery-smoke` → **200** `{"ok":true,"deleted":"gallery-smoke"}`；随后 `/s/gallery-smoke`、`/s/gallery-smoke/wall`、`/s/gallery-smoke/wall/posts` **全部 404**（`短链别名不存在`）；管理员别名列表回到只有 `["hengdian"]` |
+| 清理后 D1 无残留（只读查询） | `wall_posts WHERE slug='gallery-smoke'` **0** 条；`stored_files WHERE r2_key LIKE 'walls/gallery-smoke/%'` **0** 条；`file_aliases WHERE slug='gallery-smoke'` **0** 条。`changed_db:false`、`rows_written:0`，未写入任何数据 |
+| 主人数据未被触碰 | 全表 `wall_posts` **4** 条、`stored_files WHERE scope='wall'` **6** 条、`file_aliases` **1** 条，且 `wall_posts WHERE slug='hengdian'` **4** 条、`walls/hengdian/%` **6** 条——即 6 条 wall 图与 4 条帖全属 `hengdian`，无 `gallery-smoke` 行。**口径说明**：task/21 记录时是 3 帖 4 图，现在的 4 帖 6 图是主人之后自己发的（本轮测试帖 `id=38` 已删），本轮未改动其中任何一条 |
+- **回归（第 5 步）**：
+
+| 断言 | 实测 |
+| --- | --- |
+| `/s/hengdian` 匿名 | **200**、**1,592 字节**、`no-store`，仍是密码页（含「密码 / Password」表单），与 task/19／task/20／task/21 基线同为 1,592 字节；CSP 仍为密码页专用 `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'` |
+| `/s/nonexistent` | **404**、`{"ok":false,"error":"短链别名不存在"}`、`no-store` |
+| 白板首页 `/` | **200**、21,416 字节；引用的 `/assets/app-6TJFOCVN.js`、`/assets/bootstrap-L6YDD2OE.js`、`/assets/chunks/chunk-6ARMJABD.js`、`/assets/style-DZOPTNRP.css` 均 **200**，且首页哈希与 task/20／task/21 相同，说明本轮只动了图墙资源，没碰首页包 |
+| 「档案」视图 | 真实 Chromium 登录后点击「档案」：`#viewFiles` 可见，页面标题计数 **64** 个档案，主人的 wall 图片（`mmexport…`、`Screenshot_20261203_…` 等）正常列出；同一面板顶部「固定链接」区渲染 `/s/hengdian` 并带「复制短链接」「打开」「管理」按钮 |
+| 「档案」接口 | `GET /api/files`（管理员会话）**200**，**50** 个档案，其中 `scope='wall'` **6** 个，均为主人自己的图，**无** `gallery-*.png` 残留 |
+| 「固定链接」接口 | `GET /api/file-aliases`（管理员会话）**200**，只有 `hengdian`、`has_password: true`、前缀/后缀/`updated_at` 与冒烟前一致 |
+| `/api/me` | **200**、`role=admin` |
+- **管理员侧**：只用 `.admin-login.json` 的 owner 账号经 `POST /api/auth/login` 建一次临时会话（**200**），结束时 `POST /api/auth/logout` **200**，随后带旧 Cookie 读 `/api/auth/me` 为 **401**；Cookie 只落在证据目录的 0600 文件（结束时已删除），未读取或复用主人浏览器里的既有会话，明文密码未进入仓库、`DEPLOY.md` 或任何日志。
+- **一处操作失误与纠正**：发布与验收期间本机 shell 里存在一个畸形的 git 环境变量（`GIT_CONFIG_COUNT=1` 但缺 `GIT_CONFIG_KEY_0`），导致每次 `git` 调用都以 `fatal: unable to parse command-line config` 失败。已在命令内补回 `GIT_CONFIG_KEY_0=credential.helper`（即预期的那条凭据助手配置）后继续，**未**修改全局 git 配置、未改写仓库配置；合并、推送与所有核对均在该修正下完成，退出码已逐条确认。
+- **仍是未验证/待主人确认**：① 本轮线上只验证了桌面 1440 与手机 390 两个视口，**没有**在真机（iPhone Safari / Android Chrome）实测手指连续左右滑动的手感、iOS 惯性滚动与 `env(safe-area-inset-*)` 安全区留白；② 未测大陆运营商网络直连；③ 向下滑 >80px 关闭、点背景关闭只在 headless 与本地单测里覆盖，真机触发区大小未评估；④ 主人 `hengdian` 图墙现有 4 帖 6 图，其中单帖最多 9 张，多图帖子点开即可左右切换；若某帖只有 1 张图，画廊不显示 ‹ › 与计数器（按设计）。
+- **证据目录**：`.wrangler/releases/wall-gallery-release-20261203T101321Z/`（0700；含 `pre/post-board-status.json`、`post-api-status.json`、`post-board-deployments-list.txt`、`cf-deployments.json`、`dryrun-board.log`、`deploy-board.log`、`alias-create.txt`、`aliases-before.json`、`gate-hengdian-wall.txt`、`gate-hengdian-posts.txt`、`gate-hengdian-replies.txt`、`smoke-wall.html`／`smoke-wall.headers`、`smoke-session.json`、`smoke-post.json`／`smoke-post.out`、`fetch_assets_wall-NP4ZBXYL.js.bin`、`fetch_assets_wall-styles-B3YR375I.css.bin`、`fetch_wall-gallery.js.bin`、`img/gallery-1..3.png`、`gallery-browser.mjs`／`gallery-browser-result.json`、`gallery-swipe.mjs`／`gallery-swipe-result.json`、`gallery-open-2of3.png`、`gallery-closed.png`、`gallery-mobile390.png`、`gallery-swipe-after-close.png`、`cleanup.txt`、`gone_s_*.txt`、`d1-post-cleanup.json`、`d1-wall-summary.json`、`reg-hengdian.html`／`reg-hengdian.hdr`、`reg-nonexistent.*`、`reg-home.html`、`board-archive.png`、`board-after-login.png`、`board-panels.mjs`／`board-panels.out`、`admin-login.txt`、`admin-regression.txt`；文件 0600）。本次**纯前端**，无 D1 迁移、无 D1 备份需求（全程只有只读查询，`changed_db:false`）。本轮只把合并 fast-forward 推到 `origin`，**没有** `git commit` 本段记录（`DEPLOY.md` 保持未提交的工作区状态）。
