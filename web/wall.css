@@ -332,6 +332,103 @@
   color: var(--ink);
 }
 
+/* ---- 回复：默认最近 3 条，展开后分页加载更早的；就地输入框与主帖同一套控件 ---- */
+.wall-replies {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.wall-reply-list {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wall-reply {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-soft);
+}
+
+.wall-reply-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wall-reply-name {
+  font-weight: 650;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.wall-reply-time {
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+.wall-reply-text { font-size: 14px; }
+
+/* 回复里的九宫格与主帖同一套列数；min-width:0 保证 390px 下三列不撑出横向滚动。 */
+.wall-reply .wall-grid { min-width: 0; }
+.wall-reply .wall-grid-1 .wall-thumb { max-height: 320px; }
+
+.wall-replies-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.wall-replies-more,
+.wall-reply-toggle {
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--accent-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.wall-replies-more:hover,
+.wall-reply-toggle:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.wall-replies-more:disabled {
+  color: var(--ink-muted);
+  cursor: progress;
+}
+
+.wall-reply-form {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.wall-reply-textarea { min-height: 64px; }
+
+/* 回复框比主发布框多一个「取消」：字数固定换到下一行，390px 下按钮不互相挤压。 */
+.wall-reply-form .wall-composer-actions { flex-wrap: wrap; }
+.wall-reply-form .wall-count { order: 3; width: 100%; margin-left: 0; text-align: right; }
+.wall-reply-form .wall-primary { margin-left: auto; }
+
+.wall-reply-thumbs { min-width: 0; }
+
 /* 朋友圈式九宫格：列数由 imageGridClass 决定，每格固定 1:1；
    所以最后一行只剩一张时它仍是正方形，不会撑满整行被拉宽。 */
 .wall-grid {

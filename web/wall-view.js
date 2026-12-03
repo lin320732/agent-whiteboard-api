@@ -5,6 +5,7 @@
 export const WALL_MAX_TEXT = 2000;
 export const WALL_MAX_NAME = 20;
 export const WALL_MAX_IMAGES = 9;
+export const WALL_RECENT_REPLIES = 3;
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -41,6 +42,19 @@ export function relativeTime(value, now = Date.now()) {
 
 export function clampText(value, max = WALL_MAX_TEXT) {
   return Array.from(String(value ?? '')).slice(0, max).join('');
+}
+
+export function formatBytes(bytes) {
+  if (!Number.isFinite(bytes)) return '';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// 编辑器缩略图（发帖与回复共用）右下角的状态文案。
+export function editorImageLabel(item) {
+  if (item?.uploading) return '上传中…';
+  if (item?.error) return '上传失败';
+  return formatBytes(item?.size);
 }
 
 // 昵称：折叠空白、去掉控制字符、按字素截到 20 字；留空保存为空串（显示「匿名」）。
@@ -114,7 +128,12 @@ export function canDeletePost(post, { isAdmin = false, hasToken = false } = {}) 
   return Boolean(post?.can_delete) || Boolean(hasToken) || Boolean(isAdmin);
 }
 
-export function renderPost(post, { now = Date.now(), canDelete = false } = {}) {
+export function renderPost(post, {
+  now = Date.now(),
+  canDelete = false,
+  canDeleteReply = () => false,
+  replyUi = {},
+} = {}) {
   const id = Number(post?.id) || 0;
   const name = displayName(post?.name);
   const text = String(post?.text ?? '');
@@ -122,6 +141,13 @@ export function renderPost(post, { now = Date.now(), canDelete = false } = {}) {
   const deleteButton = canDelete
     ? `<button type="button" class="wall-delete" data-delete-post="${id}" aria-label="删除这条帖子">删除</button>`
     : '';
+  const replies = renderReplySection(post, {
+    replies: Array.isArray(post?.replies) ? post.replies : [],
+    replyCount: Number(post?.reply_count) || 0,
+    ...replyUi,
+    now,
+    canDeleteReply,
+  });
   return `<article class="wall-post" data-post-id="${id}">`
     + '<header class="wall-post-head">'
     + `<span class="wall-avatar" aria-hidden="true">${escapeHtml(initial)}</span>`
@@ -133,7 +159,107 @@ export function renderPost(post, { now = Date.now(), canDelete = false } = {}) {
     + '</header>'
     + (text ? `<p class="wall-post-text">${escapeHtml(text)}</p>` : '')
     + renderImages(post?.images)
+    + replies
     + '</article>';
+}
+
+// 一条回复：昵称、相对时间、正文、与主帖同一套九宫格图片，以及（有权限时的）删除。
+export function renderReply(reply, { now = Date.now(), canDelete = false } = {}) {
+  const id = Number(reply?.id) || 0;
+  const name = displayName(reply?.name);
+  const text = String(reply?.text ?? '');
+  const deleteButton = canDelete
+    ? `<button type="button" class="wall-delete wall-reply-delete" data-delete-reply="${id}" aria-label="删除这条回复">删除</button>`
+    : '';
+  return `<div class="wall-reply" data-reply-id="${id}">`
+    + '<header class="wall-reply-head">'
+    + `<span class="wall-reply-name">${escapeHtml(name)}</span>`
+    + `<time class="wall-reply-time" datetime="${escapeHtml(reply?.created_at ?? '')}">${escapeHtml(relativeTime(reply?.created_at, now))}</time>`
+    + deleteButton
+    + '</header>'
+    + (text ? `<p class="wall-post-text wall-reply-text">${escapeHtml(text)}</p>` : '')
+    + renderImages(reply?.images)
+    + '</div>';
+}
+
+export function renderReplyList(replies, options = {}) {
+  return (Array.isArray(replies) ? replies : []).map(reply => renderReply(reply, options)).join('');
+}
+
+// 就地回复输入框：文字 + 最多 9 张图，复用发帖那套缩略图与九宫格列数。
+export function renderReplyForm(postId, draft = {}) {
+  const id = Number(postId) || 0;
+  const text = String(draft?.text ?? '');
+  const pending = Array.isArray(draft?.pending) ? draft.pending : [];
+  const full = pending.length >= WALL_MAX_IMAGES;
+  const error = String(draft?.error ?? '');
+  const thumbs = renderEditorThumbs(pending, editorImageLabel);
+  return `<form class="wall-reply-form" data-reply-form="${id}" aria-label="回复这条帖子">`
+    + `<label class="sr-only" for="wallReplyText-${id}">回复内容</label>`
+    + `<textarea id="wallReplyText-${id}" class="wall-textarea wall-reply-textarea" data-reply-text rows="2" maxlength="${WALL_MAX_TEXT}" placeholder="写下回复…">${escapeHtml(text)}</textarea>`
+    + `<div class="${editorGridClass(pending.length)} wall-reply-thumbs" data-reply-thumbs${pending.length ? '' : ' hidden'}>${thumbs}</div>`
+    + '<div class="wall-composer-actions">'
+    + `<label class="wall-attach${full ? ' is-disabled' : ''}" data-reply-attach>`
+    + `<input type="file" data-reply-file accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple hidden${full ? ' disabled' : ''}>`
+    + `<span data-reply-attach-label>${full ? `已选 ${WALL_MAX_IMAGES} 张` : '添加图片'}</span>`
+    + '</label>'
+    + `<span class="wall-count" data-reply-count>${Array.from(text).length} / ${WALL_MAX_TEXT}</span>`
+    + '<button type="button" class="wall-ghost" data-reply-cancel>取消</button>'
+    + `<button type="submit" class="wall-primary" data-reply-publish${draft?.busy || (!text.trim() && !pending.filter(item => item?.id && !item.uploading && !item.error).length) ? ' disabled' : ''}>${draft?.busy ? '发布中…' : '发布'}</button>`
+    + '</div>'
+    + `<p class="wall-error" role="alert" data-reply-error${error ? '' : ' hidden'}>${escapeHtml(error)}</p>`
+    + '</form>';
+}
+
+// 主帖下方的回复区：默认显示最近 3 条；点击「查看全部 N 条回复」展开，
+// 展开后用 nextBefore 继续加载更早的回复。open 时附上就地回复输入框。
+export function renderReplySection(post, {
+  replies = [],
+  replyCount = 0,
+  expanded = false,
+  nextBefore = null,
+  loading = false,
+  open = false,
+  error = '',
+  draft = {},
+  now = Date.now(),
+  canDeleteReply = () => false,
+} = {}) {
+  const id = Number(post?.id) || 0;
+  const known = Array.isArray(replies) ? replies : [];
+  const total = Math.max(Number(replyCount) || 0, known.length);
+  const visible = expanded ? known : known.slice(-WALL_RECENT_REPLIES);
+  const hiddenCount = Math.max(0, total - visible.length);
+
+  let more = '';
+  if (loading) {
+    more = `<button type="button" class="wall-replies-more" disabled>正在加载…</button>`;
+  } else if (expanded) {
+    if (nextBefore) more = `<button type="button" class="wall-replies-more" data-load-earlier="${id}">加载更早的回复${hiddenCount > 0 ? `（还有 ${hiddenCount} 条）` : ''}</button>`;
+  } else if (hiddenCount > 0) {
+    more = `<button type="button" class="wall-replies-more" data-show-replies="${id}">查看全部 ${total} 条回复</button>`;
+  }
+
+  return `<section class="wall-replies" data-replies-for="${id}" aria-label="回复">`
+    + (visible.length
+      ? `<div class="wall-reply-list" data-reply-list>${visible.map(reply => renderReply(reply, { now, canDelete: canDeleteReply(reply) })).join('')}</div>`
+      : '')
+    + (error ? `<p class="wall-error wall-replies-error" role="alert">${escapeHtml(error)}</p>` : '')
+    + '<div class="wall-replies-actions">'
+    + more
+    + `<button type="button" class="wall-reply-toggle" data-reply-toggle="${id}" aria-expanded="${open ? 'true' : 'false'}">${open ? '收起' : '回复'}</button>`
+    + '</div>'
+    + (open ? renderReplyForm(id, draft) : '')
+    + '</section>';
+}
+
+// 删除确认文案：主帖要提示其下回复会一起删除，回复只影响自己。
+export function deleteConfirmMessage({ isReply = false, replyCount = 0 } = {}) {
+  if (isReply) return '删除这条回复？图片会一起删除，无法恢复。';
+  const count = Math.max(0, Number(replyCount) || 0);
+  return count > 0
+    ? `删除这条帖子？其下 ${count} 条回复也会一起删除，图片一并删除，无法恢复。`
+    : '删除这条帖子？其下回复也会一起删除，图片一并删除，无法恢复。';
 }
 
 export function renderPosts(posts, options = {}) {

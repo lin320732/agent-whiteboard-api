@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   WALL_MAX_IMAGES,
+  WALL_RECENT_REPLIES,
   canDeletePost,
   clampText,
+  deleteConfirmMessage,
   displayName,
   editorGridClass,
+  editorImageLabel,
   escapeHtml,
+  formatBytes,
   imageGridClass,
   normalizeNickname,
   planImageSelection,
@@ -15,6 +19,10 @@ import {
   renderEditorThumbs,
   renderPost,
   renderPosts,
+  renderReply,
+  renderReplyForm,
+  renderReplyList,
+  renderReplySection,
   safeImageUrl,
 } from '../web/wall-view.js';
 
@@ -195,4 +203,171 @@ test('image selection stops at 9 and explains why', () => {
   const full = planImageSelection(9, 2);
   assert.equal(full.accepted, 0);
   assert.equal(full.message, '每条最多 9 张图片');
+});
+
+test('reply renderer escapes user content and keeps nickname, relative time, images and delete', () => {
+  const reply = {
+    id: 12,
+    parent_id: 7,
+    name: '<img src=x onerror=alert(1)>',
+    text: '<script>alert(1)</script>\n第二行',
+    created_at: ISO(30 * 60 * 1000),
+    images: [{ id: 'f_1234567890abcdef1234', filename: '" onerror="alert(1).png', url: '/api/files/f_1234567890abcdef1234/%22.png' }],
+  };
+  const html = renderReply(reply, { now: NOW, canDelete: true });
+  assert.doesNotMatch(html, /<script/i);
+  assert.doesNotMatch(html, /<img src=x/i);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(html, /30 分钟前/);
+  assert.match(html, /data-delete-reply="12"/);
+  assert.match(html, /class="wall-grid wall-grid-1"/);
+  assert.match(html, /data-wall-image="\/api\/files\/f_1234567890abcdef1234\/%22.png"/);
+  assert.match(html, /data-reply-id="12"/);
+
+  const anonymous = renderReply({ id: 3, parent_id: 1, text: '匿名回复', created_at: ISO(0), images: [] }, { now: NOW });
+  assert.match(anonymous, />匿名</);
+  assert.doesNotMatch(anonymous, /data-delete-reply/);
+  assert.equal(renderReplyList([], { now: NOW }), '');
+});
+
+test('reply section shows the latest three, the show-all affordance, earlier pagination and the inline composer', () => {
+  const replies = Array.from({ length: 5 }, (_, index) => ({
+    id: 20 + index,
+    parent_id: 7,
+    name: `回复者${index}`,
+    text: `第 ${index + 1} 条`,
+    created_at: ISO((5 - index) * 60 * 1000),
+    images: [],
+  }));
+  assert.equal(WALL_RECENT_REPLIES, 3);
+  const post = { id: 7 };
+
+  const collapsed = renderReplySection(post, { replies, replyCount: 5, now: NOW });
+  assert.equal((collapsed.match(/data-reply-id=/g) || []).length, 3, '只显示最近 3 条');
+  assert.doesNotMatch(collapsed, /data-reply-id="20"/);
+  assert.match(collapsed, /查看全部 5 条回复/);
+  assert.match(collapsed, /data-show-replies="7"/);
+  assert.doesNotMatch(collapsed, /data-load-earlier/);
+  assert.doesNotMatch(collapsed, /data-reply-form/);
+  assert.match(collapsed, /data-reply-toggle="7"/);
+
+  const expanded = renderReplySection(post, {
+    replies: replies.slice(2), replyCount: 25, expanded: true, nextBefore: 22, now: NOW,
+  });
+  assert.equal((expanded.match(/data-reply-id=/g) || []).length, 3);
+  assert.doesNotMatch(expanded, /查看全部/);
+  assert.match(expanded, /data-load-earlier="7"/);
+  assert.match(expanded, /加载更早的回复（还有 22 条）/);
+
+  const loading = renderReplySection(post, { replies, replyCount: 5, expanded: true, loading: true, now: NOW });
+  assert.match(loading, /正在加载…/);
+  assert.match(loading, /disabled/);
+
+  const open = renderReplySection(post, {
+    replies, replyCount: 5, open: true, now: NOW,
+    draft: { text: '写了一半', pending: [], uploading: 0, busy: false, error: '<b>后端报错原文</b>' },
+  });
+  assert.match(open, /data-reply-form="7"/);
+  assert.match(open, /写了一半<\/textarea>/);
+  assert.match(open, /&lt;b&gt;后端报错原文&lt;\/b&gt;/);
+  assert.match(open, /data-reply-publish/);
+  assert.doesNotMatch(open, /data-reply-publish disabled/, '有文字时可以发布');
+  assert.match(open, /收起/);
+
+  const error = renderReplySection(post, { replies: [], replyCount: 0, expanded: false, error: '只能回复主帖', now: NOW });
+  assert.match(error, /role="alert">只能回复主帖/);
+  assert.match(error, /data-reply-toggle="7"/);
+  assert.doesNotMatch(error, /data-show-replies/);
+});
+
+test('renderPost includes the server reply preview and delete permission per reply', () => {
+  const post = {
+    id: 9,
+    parent_id: 0,
+    name: '楼主',
+    text: '主帖正文',
+    created_at: ISO(10 * 60 * 1000),
+    images: [],
+    reply_count: 4,
+    replies: [
+      { id: 31, parent_id: 9, name: '甲', text: '回复一', created_at: ISO(4 * 60 * 1000), images: [], can_delete: false },
+      { id: 32, parent_id: 9, name: '乙', text: '回复二', created_at: ISO(3 * 60 * 1000), images: [], can_delete: true },
+      { id: 33, parent_id: 9, name: '丙', text: '回复三', created_at: ISO(2 * 60 * 1000), images: [], can_delete: false },
+    ],
+  };
+  const html = renderPost(post, {
+    now: NOW,
+    canDeleteReply: reply => Boolean(reply.can_delete),
+  });
+  assert.match(html, /data-post-id="9"/);
+  assert.equal((html.match(/data-reply-id=/g) || []).length, 3);
+  assert.match(html, /查看全部 4 条回复/);
+  assert.match(html, /data-delete-reply="32"/);
+  assert.doesNotMatch(html, /data-delete-reply="31"/);
+  assert.doesNotMatch(html, /data-delete-post/);
+
+  const replyUi = renderPost(post, {
+    now: NOW,
+    replyUi: { replies: post.replies, replyCount: 4, expanded: true, nextBefore: null, open: true, draft: { text: '', pending: [] } },
+  });
+  assert.match(replyUi, /data-reply-form="9"/);
+  assert.doesNotMatch(replyUi, /查看全部/);
+});
+
+test('inline reply composer escapes draft text, keeps the nine-image cap and shows backend errors', () => {
+  const pending = count => Array.from({ length: count }, (_, index) => {
+    const id = `f_${String(index).padStart(16, '0')}`;
+    return { uploading: false, error: false, size: 2048, name: `p${index}.png`, url: `/api/files/${id}/p${index}.png` };
+  });
+  const html = renderReplyForm(5, {
+    text: '</textarea><script>alert(1)</script>',
+    pending: pending(9),
+    error: '<img src=x onerror=alert(1)>',
+  });
+  assert.doesNotMatch(html, /<script/i);
+  assert.doesNotMatch(html, /<img src=x/i);
+  assert.match(html, /&lt;\/textarea&gt;&lt;script&gt;/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.equal((html.match(/data-remove-image=/g) || []).length, 9);
+  assert.match(html, /wall-editor-cols-3/);
+  assert.match(html, /data-reply-file[^>]*disabled/);
+  assert.match(html, /已选 9 张/);
+  assert.match(html, /maxlength="2000"/);
+  assert.match(html, /data-reply-count>36 \/ 2000/);
+
+  const empty = renderReplyForm(5, {});
+  assert.match(empty, /data-reply-publish disabled/);
+  assert.match(empty, /data-reply-thumbs hidden/);
+});
+
+test('delete confirmation distinguishes a main post (replies follow) from a reply', () => {
+  const reply = deleteConfirmMessage({ isReply: true });
+  assert.match(reply, /删除这条回复/);
+  assert.doesNotMatch(reply, /回复也会一起删除/);
+
+  const empty = deleteConfirmMessage({ replyCount: 0 });
+  assert.match(empty, /删除这条帖子/);
+  assert.match(empty, /其下回复也会一起删除/);
+
+  const withReplies = deleteConfirmMessage({ replyCount: 3 });
+  assert.match(withReplies, /其下 3 条回复也会一起删除/);
+  assert.match(withReplies, /图片一并删除/);
+});
+
+test('reply formatting helpers and CSS keep the same image grid inside 390px', () => {
+  assert.equal(formatBytes(2048), '2 KB');
+  assert.equal(formatBytes(10 * 1024 * 1024), '10.0 MB');
+  assert.equal(editorImageLabel({ uploading: true }), '上传中…');
+  assert.equal(editorImageLabel({ error: true }), '上传失败');
+  assert.equal(editorImageLabel({ size: 2048 }), '2 KB');
+
+  const css = readFileSync(new URL('../web/wall.css', import.meta.url), 'utf8');
+  const block = pattern => (css.match(pattern) || [''])[0];
+  assert.match(block(/(?:^|\n)\.wall-replies \{[^}]*\}/), /min-width: 0/);
+  assert.match(block(/(?:^|\n)\.wall-reply \{[^}]*\}/), /min-width: 0/);
+  assert.match(block(/(?:^|\n)\.wall-reply-list \{[^}]*\}/), /min-width: 0/);
+  assert.match(css, /\.wall-reply \.wall-grid \{ min-width: 0; \}/, '回复图片不撑宽');
+  assert.match(css, /\.wall-reply-form \.wall-composer-actions \{ flex-wrap: wrap; \}/, '回复框按钮换行');
+  assert.match(css, /\.wall-reply-form \.wall-count \{[^}]*order: 3;[^}]*width: 100%/, '字数在窄屏独占一行');
+  assert.match(css, /\.wall-reply-thumbs \{ min-width: 0; \}/);
 });

@@ -4,14 +4,19 @@
 import {
   WALL_MAX_IMAGES,
   WALL_MAX_TEXT,
+  WALL_RECENT_REPLIES,
   canDeletePost,
   clampText,
+  deleteConfirmMessage,
   displayName,
   editorGridClass,
+  editorImageLabel,
+  formatBytes,
   normalizeNickname,
   planImageSelection,
   renderEditorThumbs,
   renderPost,
+  renderReplySection,
   safeImageUrl,
 } from './wall-view.js';
 
@@ -77,12 +82,6 @@ function forgetToken(slug, postId) {
   writeJson(TOKEN_KEY(slug), tokens);
 }
 
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes)) return '';
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
 export function startWallPage() {
   const slug = currentSlug();
   const base = `/s/${encodeURIComponent(slug)}/wall`;
@@ -126,6 +125,8 @@ export function startWallPage() {
     nextBefore: null,
     loading: false,
     busy: false,
+    // 按主帖 id 保存回复区的界面状态（展开、分页游标、就地回复草稿），重绘列表时不丢。
+    replies: new Map(),
   };
 
   async function requestUrl(url, options = {}) {
@@ -184,13 +185,48 @@ export function startWallPage() {
     return canDeletePost(post, { isAdmin: state.isAdmin, hasToken: Boolean(state.tokens[String(post?.id)]) });
   }
 
+  function replyUiFor(post) {
+    const id = Number(post?.id) || 0;
+    let ui = state.replies.get(id);
+    if (!ui) {
+      const preview = Array.isArray(post?.replies) ? post.replies : [];
+      ui = {
+        replies: preview,
+        replyCount: Math.max(Number(post?.reply_count) || 0, preview.length),
+        expanded: false,
+        loading: false,
+        nextBefore: null,
+        open: false,
+        error: '',
+        draft: { text: '', pending: [], uploading: 0, busy: false, error: '' },
+      };
+      state.replies.set(id, ui);
+    }
+    return ui;
+  }
+
   function renderList() {
     if (!els.gate.hidden) return;
     els.list.innerHTML = state.posts
-      .map(post => renderPost(post, { canDelete: canDelete(post) }))
+      .map(post => renderPost(post, {
+        canDelete: canDelete(post),
+        canDeleteReply: reply => canDelete(reply),
+        replyUi: replyUiFor(post),
+      }))
       .join('');
     els.empty.hidden = state.posts.length > 0;
     els.more.hidden = !state.nextBefore || state.loading;
+  }
+
+  function renderReplySectionFor(postId) {
+    const id = Number(postId);
+    const post = state.posts.find(item => Number(item.id) === id);
+    const section = els.list.querySelector(`[data-replies-for="${id}"]`);
+    if (!post || !section) return;
+    section.outerHTML = renderReplySection(post, {
+      ...replyUiFor(post),
+      canDeleteReply: reply => canDelete(reply),
+    });
   }
 
   function prependPost(post) {
@@ -368,8 +404,248 @@ export function startWallPage() {
     }
   }
 
-  async function removePost(id) {
-    if (!window.confirm('删除这条帖子？图片会一起删除，无法恢复。')) return;
+  // ---- 回复 ----
+  // 同一秒写入的多条回复按 id 兜底排序，服务端分页与本地插入都保持时间正序。
+  function mergeReplies(current, incoming) {
+    const byId = new Map();
+    for (const reply of [...(current || []), ...(incoming || [])]) {
+      const id = Number(reply?.id);
+      if (id) byId.set(id, reply);
+    }
+    return [...byId.values()].sort((left, right) => {
+      const a = Date.parse(left.created_at) || 0;
+      const b = Date.parse(right.created_at) || 0;
+      return a - b || Number(left.id) - Number(right.id);
+    });
+  }
+
+  function replyFormFor(postId) {
+    return els.list.querySelector(`[data-reply-form="${Number(postId)}"]`);
+  }
+
+  function syncReplyForm(postId) {
+    const id = Number(postId);
+    const ui = state.replies.get(id);
+    const form = replyFormFor(id);
+    if (!ui || !form) return;
+    const count = form.querySelector('[data-reply-count]');
+    const publish = form.querySelector('[data-reply-publish]');
+    const input = form.querySelector('[data-reply-file]');
+    const attach = form.querySelector('[data-reply-attach]');
+    const label = form.querySelector('[data-reply-attach-label]');
+    const error = form.querySelector('[data-reply-error]');
+    const full = ui.draft.pending.length >= WALL_MAX_IMAGES;
+    const hasImage = ui.draft.pending.some(item => item.id && !item.uploading && !item.error);
+    if (count) count.textContent = `${Array.from(ui.draft.text || '').length} / ${WALL_MAX_TEXT}`;
+    if (publish) {
+      publish.disabled = ui.draft.busy || ui.draft.uploading > 0 || (!String(ui.draft.text || '').trim() && !hasImage);
+      publish.textContent = ui.draft.busy ? '发布中…' : '发布';
+    }
+    if (input) input.disabled = full;
+    if (attach) attach.classList.toggle('is-disabled', full);
+    if (label) label.textContent = full ? `已选 ${WALL_MAX_IMAGES} 张` : '添加图片';
+    if (error) {
+      error.textContent = ui.draft.error || '';
+      error.hidden = !ui.draft.error;
+    }
+  }
+
+  function renderReplyThumbs(postId) {
+    const id = Number(postId);
+    const ui = state.replies.get(id);
+    const thumbs = replyFormFor(id)?.querySelector('[data-reply-thumbs]');
+    if (!ui || !thumbs) return;
+    thumbs.hidden = ui.draft.pending.length === 0;
+    thumbs.className = `${editorGridClass(ui.draft.pending.length)} wall-reply-thumbs`;
+    thumbs.innerHTML = renderEditorThumbs(ui.draft.pending, editorImageLabel);
+  }
+
+  async function addReplyFiles(postId, files) {
+    const id = Number(postId);
+    const ui = state.replies.get(id);
+    const list = Array.from(files || []);
+    if (!ui || !list.length) return;
+    const plan = planImageSelection(ui.draft.pending.length, list.length);
+    if (plan.message) ui.draft.error = plan.message;
+    for (const file of list.slice(0, plan.accepted)) {
+      const type = String(file.type || '').toLowerCase();
+      if (type && !IMAGE_TYPES.includes(type)) {
+        ui.draft.error = '只支持 JPEG、PNG、WebP、HEIC 图片';
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        ui.draft.error = `图片不能超过 10 MB（${file.name || '这张图'} 是 ${formatBytes(file.size)}）`;
+        continue;
+      }
+      const item = { uploading: true, name: file.name, size: file.size, id: '', url: '', error: false };
+      ui.draft.pending.push(item);
+      ui.draft.uploading += 1;
+      renderReplyThumbs(id);
+      syncReplyForm(id);
+      const form = new FormData();
+      form.append('file', file, file.name || 'wall.jpg');
+      try {
+        const data = await request('/images', { method: 'POST', body: form });
+        item.id = data.image.id;
+        item.filename = data.image.filename;
+        item.url = data.image.url;
+      } catch (error) {
+        if (error.status === 401) return showGate();
+        item.error = true;
+        ui.draft.pending = ui.draft.pending.filter(entry => entry !== item);
+        ui.draft.error = error.status === 429
+          ? '图片上传太频繁，请过一会儿再试'
+          : (error.message || '图片上传失败');
+      } finally {
+        item.uploading = false;
+        ui.draft.uploading = Math.max(0, ui.draft.uploading - 1);
+        renderReplyThumbs(id);
+        syncReplyForm(id);
+      }
+    }
+  }
+
+  function removeReplyImage(postId, index) {
+    const id = Number(postId);
+    const ui = state.replies.get(id);
+    if (!ui) return;
+    ui.draft.pending.splice(index, 1);
+    ui.draft.error = '';
+    renderReplyThumbs(id);
+    syncReplyForm(id);
+  }
+
+  function toggleReplyComposer(postId) {
+    const id = Number(postId);
+    const post = state.posts.find(item => Number(item.id) === id);
+    if (!post) return;
+    const ui = replyUiFor(post);
+    const open = !ui.open;
+    // 同时只展开一个回复框，避免多个草稿抢焦点。
+    for (const [otherId, other] of state.replies) {
+      if (otherId !== id && other.open) {
+        other.open = false;
+        renderReplySectionFor(otherId);
+      }
+    }
+    ui.open = open;
+    ui.draft.error = '';
+    renderReplySectionFor(id);
+    if (open) replyFormFor(id)?.querySelector('[data-reply-text]')?.focus();
+  }
+
+  function closeReplyComposer(postId) {
+    const id = Number(postId);
+    const ui = state.replies.get(id);
+    if (!ui) return;
+    ui.open = false;
+    ui.draft.error = '';
+    renderReplySectionFor(id);
+  }
+
+  async function publishReply(postId) {
+    const id = Number(postId);
+    const ui = state.replies.get(id);
+    const post = state.posts.find(item => Number(item.id) === id);
+    const form = replyFormFor(id);
+    if (!ui || !post || !form || ui.draft.busy) return;
+    const textarea = form.querySelector('[data-reply-text]');
+    ui.draft.text = textarea?.value ?? '';
+    const text = clampText(ui.draft.text.trim(), WALL_MAX_TEXT);
+    const images = ui.draft.pending.filter(item => item.id && !item.uploading && !item.error);
+    if (!text && !images.length) {
+      ui.draft.error = '写点什么或加一张图再发布';
+      syncReplyForm(id);
+      return;
+    }
+    ui.draft.busy = true;
+    ui.draft.error = '';
+    syncReplyForm(id);
+    try {
+      const data = await request('/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: state.name ?? '',
+          text,
+          parent_id: id,
+          image_ids: images.map(item => item.id),
+        }),
+      });
+      if (data.wall_token) saveToken(slug, data.post.id, data.wall_token);
+      state.tokens = loadTokens(slug);
+      const reply = data.post;
+      ui.replyCount += 1;
+      ui.replies = ui.expanded
+        ? mergeReplies(ui.replies, [reply])
+        : mergeReplies(ui.replies, [reply]).slice(-WALL_RECENT_REPLIES);
+      ui.open = false;
+      ui.draft = { text: '', pending: [], uploading: 0, busy: false, error: '' };
+      post.reply_count = ui.replyCount;
+      post.replies = ui.replies.slice(-WALL_RECENT_REPLIES);
+      renderReplySectionFor(id);
+    } catch (error) {
+      if (error.status === 401) return showGate();
+      ui.draft.error = error.message || '发布失败，请重试';
+      syncReplyForm(id);
+    } finally {
+      ui.draft.busy = false;
+      syncReplyForm(id);
+    }
+  }
+
+  async function showAllReplies(postId) {
+    const id = Number(postId);
+    const post = state.posts.find(item => Number(item.id) === id);
+    if (!post) return;
+    const ui = replyUiFor(post);
+    if (ui.loading) return;
+    ui.expanded = true;
+    ui.loading = true;
+    ui.error = '';
+    renderReplySectionFor(id);
+    try {
+      const data = await request(`/posts/${id}/replies`);
+      ui.replies = mergeReplies(ui.replies, data.replies);
+      ui.replyCount = Math.max(Number(data.reply_count) || 0, ui.replies.length);
+      ui.nextBefore = data.next_before ?? null;
+      post.reply_count = ui.replyCount;
+      post.replies = ui.replies.slice(-WALL_RECENT_REPLIES);
+    } catch (error) {
+      if (error.status === 401) return showGate();
+      ui.expanded = false;
+      ui.error = error.message || '回复加载失败，请重试';
+    } finally {
+      ui.loading = false;
+      renderReplySectionFor(id);
+    }
+  }
+
+  async function loadEarlierReplies(postId) {
+    const id = Number(postId);
+    const ui = state.replies.get(id);
+    if (!ui || !ui.nextBefore || ui.loading) return;
+    ui.loading = true;
+    ui.error = '';
+    renderReplySectionFor(id);
+    try {
+      const data = await request(`/posts/${id}/replies?before=${encodeURIComponent(ui.nextBefore)}`);
+      ui.replies = mergeReplies(data.replies, ui.replies);
+      ui.replyCount = Math.max(Number(data.reply_count) || 0, ui.replies.length);
+      ui.nextBefore = data.next_before ?? null;
+    } catch (error) {
+      if (error.status === 401) return showGate();
+      ui.error = error.message || '回复加载失败，请重试';
+    } finally {
+      ui.loading = false;
+      renderReplySectionFor(id);
+    }
+  }
+
+  async function deleteReply(replyId, postId) {
+    if (!window.confirm(deleteConfirmMessage({ isReply: true }))) return;
+    const id = Number(replyId);
+    const parentId = Number(postId);
     const token = state.tokens[String(id)];
     // 管理员走 /api/wall/posts/:id（Board 在这里转发 wb_session）；作者用一次性 wall_token。
     const adminRoute = state.isAdmin;
@@ -378,7 +654,35 @@ export function startWallPage() {
         method: 'DELETE',
         headers: !adminRoute && token ? { 'X-Wall-Token': token } : {},
       });
-      state.posts = state.posts.filter(post => post.id !== Number(id));
+      forgetToken(slug, id);
+      state.tokens = loadTokens(slug);
+      const ui = state.replies.get(parentId);
+      if (ui) {
+        ui.replies = ui.replies.filter(reply => Number(reply.id) !== id);
+        ui.replyCount = Math.max(0, ui.replyCount - 1);
+        renderReplySectionFor(parentId);
+      }
+    } catch (error) {
+      if (error.status === 401) return showGate();
+      setStatus(error.message || '删除失败', { error: true });
+    }
+  }
+
+  async function removePost(id) {
+    const post = state.posts.find(item => Number(item.id) === Number(id));
+    const ui = state.replies.get(Number(id));
+    const replyCount = ui?.replyCount ?? (Number(post?.reply_count) || 0);
+    if (!window.confirm(deleteConfirmMessage({ replyCount }))) return;
+    const token = state.tokens[String(id)];
+    // 管理员走 /api/wall/posts/:id（Board 在这里转发 wb_session）；作者用一次性 wall_token。
+    const adminRoute = state.isAdmin;
+    try {
+      await requestUrl(adminRoute ? `/api/wall/posts/${id}` : `${base}/posts/${id}`, {
+        method: 'DELETE',
+        headers: !adminRoute && token ? { 'X-Wall-Token': token } : {},
+      });
+      state.posts = state.posts.filter(post => Number(post.id) !== Number(id));
+      state.replies.delete(Number(id));
       forgetToken(slug, id);
       state.tokens = loadTokens(slug);
       renderList();
@@ -409,8 +713,66 @@ export function startWallPage() {
       removePost(del.dataset.deletePost);
       return;
     }
+    const delReply = event.target.closest('[data-delete-reply]');
+    if (delReply) {
+      const section = delReply.closest('[data-replies-for]');
+      deleteReply(delReply.dataset.deleteReply, section?.dataset.repliesFor);
+      return;
+    }
+    const showAll = event.target.closest('[data-show-replies]');
+    if (showAll) {
+      showAllReplies(showAll.dataset.showReplies);
+      return;
+    }
+    const earlier = event.target.closest('[data-load-earlier]');
+    if (earlier) {
+      loadEarlierReplies(earlier.dataset.loadEarlier);
+      return;
+    }
+    const toggle = event.target.closest('[data-reply-toggle]');
+    if (toggle) {
+      toggleReplyComposer(toggle.dataset.replyToggle);
+      return;
+    }
+    const cancel = event.target.closest('[data-reply-cancel]');
+    if (cancel) {
+      closeReplyComposer(cancel.closest('[data-reply-form]')?.dataset.replyForm);
+      return;
+    }
+    const remove = event.target.closest('[data-remove-image]');
+    if (remove && remove.closest('[data-reply-thumbs]')) {
+      const form = remove.closest('[data-reply-form]');
+      removeReplyImage(form?.dataset.replyForm, Number(remove.dataset.removeImage));
+      return;
+    }
     const thumb = event.target.closest('[data-wall-image]');
     if (thumb) openLightbox(thumb.dataset.wallImage, thumb.dataset.wallImageName);
+  });
+
+  els.list.addEventListener('change', async event => {
+    const input = event.target.closest('[data-reply-file]');
+    if (!input) return;
+    const form = input.closest('[data-reply-form]');
+    const files = Array.from(input.files || []);
+    input.value = '';
+    await addReplyFiles(form?.dataset.replyForm, files);
+  });
+
+  els.list.addEventListener('input', event => {
+    const textarea = event.target.closest('[data-reply-text]');
+    if (!textarea) return;
+    const form = textarea.closest('[data-reply-form]');
+    const id = Number(form?.dataset.replyForm);
+    const ui = state.replies.get(id);
+    if (ui) ui.draft.text = textarea.value;
+    syncReplyForm(id);
+  });
+
+  els.list.addEventListener('submit', event => {
+    const form = event.target.closest('[data-reply-form]');
+    if (!form) return;
+    event.preventDefault();
+    publishReply(Number(form.dataset.replyForm));
   });
 
   els.thumbs.addEventListener('click', event => {
@@ -456,6 +818,12 @@ export function startWallPage() {
     if (!els.nameDialog.hidden) {
       if (state.name === null) commitName('');
       else closeNameDialog();
+    }
+    for (const [id, ui] of state.replies) {
+      if (ui.open) {
+        closeReplyComposer(id);
+        break;
+      }
     }
   });
 

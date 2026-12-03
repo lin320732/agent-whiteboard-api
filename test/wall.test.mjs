@@ -82,6 +82,25 @@ async function postText(f, slug, text, { headers = {}, name = '', imageIds } = {
   });
 }
 
+async function postReply(f, slug, parentId, text, { headers = {}, name = '', imageIds } = {}) {
+  return call(f, 'POST', `/s/${slug}/wall/posts`, {
+    body: { text, name, parent_id: parentId, ...(imageIds ? { image_ids: imageIds } : {}) },
+    headers,
+  });
+}
+
+async function adminLogin(f, username) {
+  const created = await f.request('POST', '/api/admin/users', { username, name: 'Wall Admin', role: 'admin' }, f.admin);
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const login = await f.request('POST', '/api/auth/login', { username, password: created.data.password });
+  assert.equal(login.status, 200, JSON.stringify(login.data));
+  return login.cookie.split(';')[0];
+}
+
+const storedRows = (f, id) => f.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM stored_files WHERE id=?').get(id).n;
+const wallRows = (f, slug) => f.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM wall_posts WHERE slug=?').get(slug).n;
+const storedKey = (f, id) => f.DB.sqlite.prepare('SELECT r2_key FROM stored_files WHERE id=?').get(id)?.r2_key;
+
 async function gatedFixture(options = {}) {
   resetWallRateLimits();
   const f = await fixture();
@@ -120,6 +139,7 @@ test('locked wall serves only the password page: no posts, no image addresses, 4
     ['GET', 'session'],
     ['GET', 'posts'],
     ['GET', 'posts?limit=1'],
+    ['GET', `posts/${created.data.post.id}/replies`],
     ['POST', 'posts'],
     ['POST', 'images'],
     ['DELETE', 'posts/1'],
@@ -130,6 +150,18 @@ test('locked wall serves only the password page: no posts, no image addresses, 4
     assert.doesNotMatch(res.text, /LOCKED-SECRET-TEXT/);
     assert.doesNotMatch(res.text, new RegExp(image.data.image.id));
   }
+
+  // 回复接口与带 parent_id 的发帖同样在门禁之后：401，不泄露回复数量或内容
+  const lockedReply = await call(f, 'POST', `/s/${alias.slug}/wall/posts`, {
+    body: { text: 'LOCKED-REPLY-TEXT', parent_id: created.data.post.id },
+  });
+  assert.equal(lockedReply.status, 401);
+  assert.deepEqual(lockedReply.data, { ok: false, error: '需要访问密码' });
+  assert.doesNotMatch(lockedReply.text, /LOCKED-REPLY-TEXT|reply_count/);
+  const lockedReplies = await call(f, 'GET', `/s/${alias.slug}/wall/posts/${created.data.post.id}/replies`);
+  assert.equal(lockedReplies.status, 401);
+  assert.deepEqual(lockedReplies.data, { ok: false, error: '需要访问密码' });
+  assert.doesNotMatch(lockedReplies.text, /LOCKED-SECRET-TEXT|reply_count|replies/);
 
   // 别的 slug 的 cookie 不算解锁
   const foreign = await call(f, 'GET', `/s/${alias.slug}/wall/posts`, { headers: { Cookie: cookie.replace(/^wba_[^=]*=/, 'wba_other=') } });
@@ -361,6 +393,8 @@ test('a post accepts 9 images, and the 10th is rejected with the 9-image message
   // 页面读到的上限与后端一致
   const session = await call(f, 'GET', '/s/nine-grid/wall/session');
   assert.equal(session.data.limits.max_images, 9);
+  assert.equal(session.data.limits.reply_page_size, 20);
+  assert.equal(session.data.limits.recent_replies, 3);
 
   const created = await postText(f, 'nine-grid', '九宫格满编', { imageIds: ids });
   assert.equal(created.status, 201, JSON.stringify(created.data));
@@ -612,4 +646,363 @@ test('board serves the static wall page only after the API confirms the alias is
   }), env);
   assert.equal(proxied.status, 200);
   assert.ok(Array.isArray((await proxied.json()).posts));
+});
+
+test('wall migration 0027 adds parent_id and the ascending reply index; the ALTER is one-time', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(readFileSync(new URL('../migrations/0026-wall-posts.sql', import.meta.url), 'utf8'));
+  sqlite.prepare('INSERT INTO wall_posts (slug, name, text, images, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run('legacy', '旧昵称', '迁移前的帖子', '[]', '2026-12-01T00:00:00.000Z');
+
+  const migration = readFileSync(new URL('../migrations/0027-wall-replies.sql', import.meta.url), 'utf8');
+  sqlite.exec(migration);
+  const columns = sqlite.prepare('PRAGMA table_info(wall_posts)').all().map(row => row.name);
+  assert.equal(columns.at(-1), 'parent_id', 'ALTER 追加在末尾，与新库 schema 的列顺序一致');
+  assert.equal(sqlite.prepare('SELECT parent_id FROM wall_posts WHERE slug=?').get('legacy').parent_id, 0, '既有行默认是主帖');
+  const indexSql = sqlite.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='wall_posts_slug_parent_created'").get()?.sql || '';
+  assert.match(indexSql, /slug, parent_id, created_at ASC, id ASC/);
+
+  // SQLite 没有 ADD COLUMN IF NOT EXISTS（与 0025 同口径）：重跑只报 duplicate column name，
+  // 不改数据；索引语句带 IF NOT EXISTS，首次执行后已存在。
+  assert.throws(() => sqlite.exec(migration), /duplicate column name: parent_id/);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM wall_posts').get().n, 1);
+  assert.equal(sqlite.prepare('SELECT parent_id FROM wall_posts WHERE slug=?').get('legacy').parent_id, 0);
+  assert.ok(sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='wall_posts_slug_parent_created'").get());
+
+  const schemaSql = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+  for (const source of [schemaSql, FILES_SCHEMA]) {
+    assert.match(source, /CREATE TABLE IF NOT EXISTS wall_posts \(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL[\s\S]*?parent_id INTEGER NOT NULL DEFAULT 0\);/);
+    assert.match(source, /CREATE INDEX IF NOT EXISTS wall_posts_slug_parent_created ON wall_posts\(slug, parent_id, created_at ASC, id ASC\)/);
+  }
+
+  // 运行时新建的库直接带 parent_id，回复读写可用
+  resetWallRateLimits();
+  return fixture().then(async f => {
+    assert.ok(f.DB.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='wall_posts_slug_parent_created'").get());
+    await makeAlias(f, { slug: 'reply-schema', rewrite: false, filename: 'reply-probe.html' });
+    assert.equal((await call(f, 'GET', '/s/reply-schema/wall/posts')).status, 200);
+  });
+});
+
+test('replies are one level deep: same-slug visible main posts only, with latest-three previews', async () => {
+  resetWallRateLimits();
+  const f = await fixture();
+  await makeAlias(f, { slug: 'threads', rewrite: false, filename: 'threads.html' });
+  await makeAlias(f, { slug: 'threads-other', rewrite: false, filename: 'threads-other.html' });
+
+  const main = await postText(f, 'threads', '主帖');
+  const second = await postText(f, 'threads', '另一条主帖', { headers: { 'CF-Connecting-IP': '198.51.100.70' } });
+  const foreign = await postText(f, 'threads-other', '别的图墙主帖');
+  assert.equal(main.status, 201, JSON.stringify(main.data));
+  assert.equal(second.status, 201, JSON.stringify(second.data));
+  assert.equal(foreign.status, 201, JSON.stringify(foreign.data));
+
+  const created = [];
+  const replyTokens = [];
+  for (let index = 0; index < 5; index++) {
+    const res = await postReply(f, 'threads', main.data.post.id, `回复 ${index + 1}`);
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(res.data.post.parent_id, main.data.post.id);
+    assert.match(res.data.wall_token, /^wt_[a-f0-9]{48}$/);
+    created.push(res.data.post);
+    replyTokens.push(res.data.wall_token);
+  }
+
+  const list = await call(f, 'GET', '/s/threads/wall/posts');
+  assert.equal(list.status, 200);
+  assert.deepEqual(list.data.posts.map(post => post.id).sort((a, b) => a - b), [main.data.post.id, second.data.post.id].sort((a, b) => a - b), '列表只返回主帖');
+  const first = list.data.posts.find(post => post.id === main.data.post.id);
+  assert.equal(first.reply_count, 5);
+  assert.deepEqual(first.replies.map(reply => reply.id), created.slice(-3).map(reply => reply.id));
+  assert.deepEqual(first.replies.map(reply => reply.parent_id), [main.data.post.id, main.data.post.id, main.data.post.id]);
+  assert.equal(first.replies[0].text, '回复 3', '最近 3 条按时间正序返回');
+  assert.equal(list.data.posts.find(post => post.id === second.data.post.id).reply_count, 0);
+  assert.equal(JSON.stringify(list.data).includes('author_token_hash'), false);
+  assert.equal(first.replies.every(reply => reply.can_delete === false), true, '匿名读者看不到回复的删除');
+
+  const lastToken = replyTokens[4];
+  const withToken = await call(f, 'GET', '/s/threads/wall/posts', { headers: { 'X-Wall-Token': lastToken } });
+  const withTokenMain = withToken.data.posts.find(post => post.id === main.data.post.id);
+  assert.deepEqual(withTokenMain.replies.map(reply => reply.can_delete), [false, false, true]);
+
+  // 回复只能指向主帖：指向回复、跨 slug、不存在都是 400「只能回复主帖」
+  for (const parentId of [created[0].id, foreign.data.post.id, 999999]) {
+    const bad = await postReply(f, 'threads', parentId, '不该成功');
+    assert.equal(bad.status, 400, String(parentId));
+    assert.match(bad.data.error, /只能回复主帖/);
+  }
+  const badType = await postReply(f, 'threads', 'abc', '不该成功');
+  assert.equal(badType.status, 400);
+  assert.match(badType.data.error, /parent_id 须为主帖 id/);
+
+  // 回复不能当主帖继续分页；跨 slug 看回复也是 404
+  const repliesOfReply = await call(f, 'GET', `/s/threads/wall/posts/${created[0].id}/replies`);
+  assert.equal(repliesOfReply.status, 404);
+  const crossSlugReplies = await call(f, 'GET', `/s/threads-other/wall/posts/${main.data.post.id}/replies`);
+  assert.equal(crossSlugReplies.status, 404);
+});
+
+test('replies accept up to 9 images through the same upload endpoint and keep the one-post-per-image rule', async () => {
+  resetWallRateLimits();
+  const f = await fixture();
+  await makeAlias(f, { slug: 'reply-photos', rewrite: false, filename: 'reply-photos.html' });
+  await makeAlias(f, { slug: 'reply-photos-other', rewrite: false, filename: 'reply-photos-other.html' });
+  const main = await postText(f, 'reply-photos', '主帖');
+
+  const single = await uploadImage(f, 'reply-photos', { file: pngFile('reply-1.png') });
+  assert.equal(single.status, 201);
+  const withOne = await postReply(f, 'reply-photos', main.data.post.id, '带一张图', { imageIds: [single.data.image.id] });
+  assert.equal(withOne.status, 201, JSON.stringify(withOne.data));
+  assert.deepEqual(withOne.data.post.images, [{ id: single.data.image.id, filename: 'reply-1.png', url: single.data.image.url }]);
+
+  const nineIds = [];
+  for (let index = 0; index < 9; index++) {
+    const uploaded = await uploadImage(f, 'reply-photos', { file: pngFile(`reply-grid-${index}.png`) });
+    assert.equal(uploaded.status, 201, JSON.stringify(uploaded.data));
+    nineIds.push(uploaded.data.image.id);
+  }
+  const withNine = await postReply(f, 'reply-photos', main.data.post.id, '九宫格回复', { imageIds: nineIds });
+  assert.equal(withNine.status, 201, JSON.stringify(withNine.data));
+  assert.equal(withNine.data.post.images.length, 9);
+
+  const tenth = 'f_' + 'b'.repeat(16);
+  const tooMany = await postReply(f, 'reply-photos', main.data.post.id, '十张图', { imageIds: [...nineIds, tenth] });
+  assert.equal(tooMany.status, 400);
+  assert.match(tooMany.data.error, /每条最多 9 张图片/);
+
+  const reuse = await postReply(f, 'reply-photos', main.data.post.id, '重复用图', { imageIds: [single.data.image.id] });
+  assert.equal(reuse.status, 400);
+  assert.match(reuse.data.error, /已经用过/);
+
+  const foreign = await uploadImage(f, 'reply-photos-other', { file: pngFile('foreign.png') });
+  assert.equal(foreign.status, 201);
+  const wrongSlug = await postReply(f, 'reply-photos', main.data.post.id, '借用别的图墙', { imageIds: [foreign.data.image.id] });
+  assert.equal(wrongSlug.status, 400);
+  assert.match(wrongSlug.data.error, /不属于这个图墙/);
+
+  const list = await call(f, 'GET', '/s/reply-photos/wall/posts');
+  const preview = list.data.posts.find(post => post.id === main.data.post.id);
+  assert.equal(preview.reply_count, 2);
+  assert.equal(preview.replies.length, 2);
+  assert.equal(preview.replies[1].images.length, 9);
+});
+
+test('reply pagination returns ascending pages and before loads earlier replies', async () => {
+  resetWallRateLimits();
+  const f = await fixture();
+  await makeAlias(f, { slug: 'reply-pages', rewrite: false, filename: 'reply-pages.html' });
+  const main = await postText(f, 'reply-pages', '分页主帖');
+  const other = await postText(f, 'reply-pages', '另一条主帖', { headers: { 'CF-Connecting-IP': '198.51.100.88' } });
+  assert.equal(main.status, 201);
+  assert.equal(other.status, 201);
+
+  const replies = [];
+  for (let index = 0; index < 25; index++) {
+    const headers = { 'CF-Connecting-IP': `203.0.113.${100 + Math.floor(index / 10)}` };
+    const res = await postReply(f, 'reply-pages', main.data.post.id, `第 ${index + 1} 条回复`, { headers });
+    assert.equal(res.status, 201, `reply ${index}: ${JSON.stringify(res.data)}`);
+    replies.push(res.data.post);
+  }
+  const otherReply = await postReply(f, 'reply-pages', other.data.post.id, '别的主帖的回复');
+  assert.equal(otherReply.status, 201);
+
+  const page = await call(f, 'GET', `/s/reply-pages/wall/posts/${main.data.post.id}/replies`);
+  assert.equal(page.status, 200);
+  assert.equal(page.data.post_id, main.data.post.id);
+  assert.equal(page.data.reply_count, 25);
+  assert.deepEqual(page.data.replies.map(reply => reply.id), replies.slice(5).map(reply => reply.id), '默认给最新 20 条，页内正序');
+  assert.equal(page.data.next_before, replies[5].id, 'next_before 是本页最早一条');
+  assert.equal(page.data.replies.every(reply => reply.parent_id === main.data.post.id), true);
+
+  const earlier = await call(f, 'GET', `/s/reply-pages/wall/posts/${main.data.post.id}/replies?before=${page.data.next_before}`);
+  assert.equal(earlier.status, 200);
+  assert.deepEqual(earlier.data.replies.map(reply => reply.id), replies.slice(0, 5).map(reply => reply.id));
+  assert.equal(earlier.data.next_before, null);
+  assert.equal(earlier.data.reply_count, 25);
+
+  const seven = await call(f, 'GET', `/s/reply-pages/wall/posts/${main.data.post.id}/replies?limit=7`);
+  assert.deepEqual(seven.data.replies.map(reply => reply.id), replies.slice(18).map(reply => reply.id));
+  assert.equal(seven.data.next_before, replies[18].id);
+  const sevenEarlier = await call(f, 'GET', `/s/reply-pages/wall/posts/${main.data.post.id}/replies?limit=7&before=${seven.data.next_before}`);
+  assert.deepEqual(sevenEarlier.data.replies.map(reply => reply.id), replies.slice(11, 18).map(reply => reply.id));
+  assert.equal(sevenEarlier.data.next_before, replies[11].id);
+
+  // 游标必须是这条主帖下的可见回复
+  for (const before of ['abc', '0', String(main.data.post.id), String(otherReply.data.post.id), '999999']) {
+    const bad = await call(f, 'GET', `/s/reply-pages/wall/posts/${main.data.post.id}/replies?before=${before}`);
+    assert.equal(bad.status, 400, before);
+    assert.equal(bad.data.ok, false);
+  }
+  const huge = await call(f, 'GET', `/s/reply-pages/wall/posts/${main.data.post.id}/replies?limit=9999`);
+  assert.equal(huge.data.replies.length, 25);
+
+  const head = await call(f, 'HEAD', `/s/reply-pages/wall/posts/${main.data.post.id}/replies`);
+  assert.equal(head.status, 200);
+  assert.equal(head.text, '');
+});
+
+test('authors and admins delete replies; deleting one reply keeps the main post and its siblings', async () => {
+  resetWallRateLimits();
+  const f = await fixture();
+  await makeAlias(f, { slug: 'reply-delete', rewrite: false, filename: 'reply-delete.html' });
+  const main = await postText(f, 'reply-delete', '删除回复的主帖');
+  const other = await postText(f, 'reply-delete', '别人的帖子', { headers: { 'CF-Connecting-IP': '198.51.100.91' } });
+
+  const imageA = await uploadImage(f, 'reply-delete', { file: pngFile('reply-a.png') });
+  const imageB = await uploadImage(f, 'reply-delete', { file: pngFile('reply-b.png') });
+  const replyA = await postReply(f, 'reply-delete', main.data.post.id, '作者自己的回复', {
+    headers: { 'CF-Connecting-IP': '198.51.100.92' }, imageIds: [imageA.data.image.id],
+  });
+  const replyB = await postReply(f, 'reply-delete', main.data.post.id, '另一条回复', {
+    headers: { 'CF-Connecting-IP': '198.51.100.93' }, imageIds: [imageB.data.image.id],
+  });
+  assert.equal(replyA.status, 201, JSON.stringify(replyA.data));
+  assert.equal(replyB.status, 201, JSON.stringify(replyB.data));
+  const keyA = storedKey(f, imageA.data.image.id);
+  const keyB = storedKey(f, imageB.data.image.id);
+  assert.ok(keyA && f.FILES.store.has(keyA));
+
+  // 别人的 token 删不了；主帖作者令牌也删不了回复
+  const foreignToken = await call(f, 'DELETE', `/s/reply-delete/wall/posts/${replyA.data.post.id}`, {
+    headers: { 'X-Wall-Token': replyB.data.wall_token },
+  });
+  assert.equal(foreignToken.status, 403);
+  const mainToken = await call(f, 'DELETE', `/s/reply-delete/wall/posts/${replyA.data.post.id}`, {
+    headers: { 'X-Wall-Token': main.data.wall_token },
+  });
+  assert.equal(mainToken.status, 403);
+
+  // 作者删自己的回复：只删这一条与它的图片
+  const byAuthor = await call(f, 'DELETE', `/s/reply-delete/wall/posts/${replyA.data.post.id}`, {
+    headers: { 'X-Wall-Token': replyA.data.wall_token },
+  });
+  assert.equal(byAuthor.status, 200, JSON.stringify(byAuthor.data));
+  assert.equal(byAuthor.data.deleted, replyA.data.post.id);
+  assert.equal(byAuthor.data.deleted_replies, 0);
+  assert.equal(storedRows(f, imageA.data.image.id), 0);
+  assert.equal(f.FILES.store.has(keyA), false);
+  assert.equal(storedRows(f, imageB.data.image.id), 1, '别的回复图片不受影响');
+  assert.equal(f.FILES.store.has(keyB), true);
+  const afterAuthor = await call(f, 'GET', '/s/reply-delete/wall/posts');
+  const mainAfterAuthor = afterAuthor.data.posts.find(post => post.id === main.data.post.id);
+  assert.equal(mainAfterAuthor.reply_count, 1);
+  assert.deepEqual(mainAfterAuthor.replies.map(reply => reply.id), [replyB.data.post.id]);
+
+  // 管理员经 /api/wall/posts/:id 删回复
+  const adminCookie = await adminLogin(f, 'replyadmin');
+  const anonymous = await call(f, 'DELETE', `/api/wall/posts/${replyB.data.post.id}`, {
+    headers: { Origin: 'https://board.test' },
+  });
+  assert.equal(anonymous.status, 401);
+  const byAdmin = await call(f, 'DELETE', `/api/wall/posts/${replyB.data.post.id}`, {
+    headers: { Cookie: adminCookie, Origin: 'https://board.test' },
+  });
+  assert.equal(byAdmin.status, 200, JSON.stringify(byAdmin.data));
+  assert.equal(byAdmin.data.deleted_replies, 0);
+  assert.equal(storedRows(f, imageB.data.image.id), 0);
+  assert.equal(f.FILES.store.has(keyB), false);
+  const afterAdmin = await call(f, 'GET', '/s/reply-delete/wall/posts');
+  assert.equal(afterAdmin.data.posts.find(post => post.id === main.data.post.id).reply_count, 0);
+  assert.equal(wallRows(f, 'reply-delete'), 2, '主帖与另一条帖子都还在');
+
+  // 主帖还在时删回复不会连带主帖；主帖作者可正常删除主帖
+  const missing = await call(f, 'DELETE', `/api/wall/posts/${replyB.data.post.id}`, {
+    headers: { Cookie: adminCookie, Origin: 'https://board.test' },
+  });
+  assert.equal(missing.status, 404);
+  assert.equal((await call(f, 'DELETE', `/s/reply-delete/wall/posts/${main.data.post.id}`, {
+    headers: { 'X-Wall-Token': main.data.wall_token },
+  })).status, 200);
+  assert.equal((await call(f, 'DELETE', `/s/reply-delete/wall/posts/${other.data.post.id}`, {
+    headers: { 'X-Wall-Token': other.data.wall_token },
+  })).status, 200);
+});
+
+test('deleting a main post cascades every reply and all reply images with no R2 or D1 leftovers', async () => {
+  resetWallRateLimits();
+  const f = await fixture();
+  await makeAlias(f, { slug: 'reply-cascade', rewrite: false, filename: 'reply-cascade.html' });
+  const adminCookie = await adminLogin(f, 'cascadeadmin');
+
+  async function buildThread(label, replyCount, deleteAs) {
+    const images = [];
+    for (let index = 0; index <= replyCount; index++) {
+      const uploaded = await uploadImage(f, 'reply-cascade', { file: pngFile(`${label}-${index}.png`) });
+      assert.equal(uploaded.status, 201, JSON.stringify(uploaded.data));
+      images.push(uploaded.data.image);
+    }
+    const main = await postText(f, 'reply-cascade', `${label} 主帖`, { imageIds: [images[0].id] });
+    assert.equal(main.status, 201, JSON.stringify(main.data));
+    const replies = [];
+    for (let index = 0; index < replyCount; index++) {
+      const reply = await postReply(f, 'reply-cascade', main.data.post.id, `${label} 回复 ${index + 1}`, {
+        headers: { 'CF-Connecting-IP': `198.51.100.${120 + index + (label === 'B' ? 10 : 0)}` },
+        imageIds: [images[index + 1].id],
+      });
+      assert.equal(reply.status, 201, JSON.stringify(reply.data));
+      replies.push(reply.data.post);
+    }
+    const keys = images.map(image => storedKey(f, image.id));
+    assert.equal(keys.every(key => key && f.FILES.store.has(key)), true);
+    const list = await call(f, 'GET', '/s/reply-cascade/wall/posts');
+    assert.equal(list.data.posts.find(post => post.id === main.data.post.id).reply_count, replyCount);
+    const deleted = deleteAs === 'admin'
+      ? await call(f, 'DELETE', `/api/wall/posts/${main.data.post.id}`, { headers: { Cookie: adminCookie, Origin: 'https://board.test' } })
+      : await call(f, 'DELETE', `/s/reply-cascade/wall/posts/${main.data.post.id}`, {
+        headers: { 'X-Wall-Token': main.data.wall_token },
+      });
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.data));
+    assert.equal(deleted.data.deleted_replies, replyCount);
+    for (const image of images) {
+      assert.equal(storedRows(f, image.id), 0, `${image.id} 的 stored_files 记录已删除`);
+    }
+    for (const key of keys) assert.equal(f.FILES.store.has(key), false, `${key} 的 R2 对象已删除`);
+    for (const reply of replies) {
+      assert.equal(f.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM wall_posts WHERE id=?').get(reply.id).n, 0);
+    }
+    assert.equal(f.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM wall_posts WHERE id=?').get(main.data.post.id).n, 0);
+    return replies.length;
+  }
+
+  const authorReplies = await buildThread('A', 2, 'author');
+  assert.equal(authorReplies, 2);
+  const adminReplies = await buildThread('B', 1, 'admin');
+  assert.equal(adminReplies, 1);
+  assert.equal(wallRows(f, 'reply-cascade'), 0, '两个主帖及全部回复都没有残留');
+  const list = await call(f, 'GET', '/s/reply-cascade/wall/posts');
+  assert.deepEqual(list.data.posts, []);
+});
+
+test('reply rate limit is a separate 10-per-IP-per-slug-per-10-minute bucket, enforced in memory and by D1', async () => {
+  resetWallRateLimits();
+  const f = await fixture();
+  await makeAlias(f, { slug: 'reply-busy', rewrite: false, filename: 'reply-busy.html' });
+  const ip = { 'CF-Connecting-IP': '203.0.113.200' };
+  const main = await postText(f, 'reply-busy', '限速主帖', { headers: ip });
+  assert.equal(main.status, 201, JSON.stringify(main.data));
+
+  for (let index = 0; index < 10; index++) {
+    const res = await postReply(f, 'reply-busy', main.data.post.id, `回复 ${index + 1}`, { headers: ip });
+    assert.equal(res.status, 201, `reply ${index}: ${JSON.stringify(res.data)}`);
+  }
+  const limited = await postReply(f, 'reply-busy', main.data.post.id, '第 11 条回复', { headers: ip });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.data.ok, false);
+  const retryAfter = Number(limited.headers.get('Retry-After'));
+  assert.ok(Number.isInteger(retryAfter) && retryAfter > 0 && retryAfter <= 600, `Retry-After=${limited.headers.get('Retry-After')}`);
+
+  // 内存窗口清空后，D1 里的 10 条回复仍兜住额度（重启/换 isolate 不会清零）
+  resetWallRateLimits();
+  const persistedLimit = await postReply(f, 'reply-busy', main.data.post.id, '第 12 条回复', { headers: ip });
+  assert.equal(persistedLimit.status, 429);
+  assert.ok(Number(persistedLimit.headers.get('Retry-After')) > 0);
+
+  // 换 IP 能继续回复；同一 IP 的主帖额度与回复额度分开计算
+  const otherIp = await postReply(f, 'reply-busy', main.data.post.id, '别的 IP', { headers: { 'CF-Connecting-IP': '203.0.113.201' } });
+  assert.equal(otherIp.status, 201, JSON.stringify(otherIp.data));
+  resetWallRateLimits();
+  const stillCanPost = await postText(f, 'reply-busy', '同一 IP 还能发主帖', { headers: ip });
+  assert.equal(stillCanPost.status, 201, JSON.stringify(stillCanPost.data));
+  const list = await call(f, 'GET', '/s/reply-busy/wall/posts');
+  assert.equal(list.data.posts.find(post => post.id === main.data.post.id).reply_count, 11);
 });

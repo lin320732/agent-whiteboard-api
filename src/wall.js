@@ -31,8 +31,13 @@ export const WALL_LIMITS = Object.freeze({
   pageSize: 20,
   maxPageSize: 50,
   postsPerWindow: 5,
+  // 回复与发帖分开计额度：同一 IP 每 slug 每 10 分钟最多 5 条主帖、10 条回复；
+  // 图片上传仍共用每 10 分钟 20 张的那一档。两类帖子各自在 D1 里按 parent_id 计数兜底。
+  repliesPerWindow: 10,
   imagesPerWindow: 20,
   windowMs: 10 * 60 * 1000,
+  recentReplies: 3,
+  replyPageSize: 20,
 });
 
 const WALL_IMAGE_TYPES = {
@@ -133,13 +138,16 @@ async function wallIpHash(env, slug, ip) {
   return hashSecret(`${salt}\u0000${slug}\u0000${ip}`);
 }
 
-async function wallPostQuota(env, slug, ipHash, now) {
+// 主帖与回复各算各的额度；旧库迁移后既有记录 parent_id 默认 0，仍计入主帖。
+async function wallPostQuota(env, slug, ipHash, now, { reply = false } = {}) {
   const since = new Date(now - WALL_LIMITS.windowMs).toISOString();
+  const parentClause = reply ? 'parent_id<>0' : 'parent_id=0';
   const row = await env.DB.prepare(
-    'SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM wall_posts WHERE slug=? AND ip_hash=? AND created_at>=?'
+    `SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM wall_posts WHERE slug=? AND ip_hash=? AND created_at>=? AND ${parentClause}`
   ).bind(slug, ipHash, since).first();
   const count = Number(row?.count) || 0;
-  if (count < WALL_LIMITS.postsPerWindow) return { allowed: true, retryAfter: 0 };
+  const limit = reply ? WALL_LIMITS.repliesPerWindow : WALL_LIMITS.postsPerWindow;
+  if (count < limit) return { allowed: true, retryAfter: 0 };
   const oldest = Date.parse(row?.oldest || '');
   const retryAfter = Number.isFinite(oldest) ? Math.max(1, Math.ceil((oldest + WALL_LIMITS.windowMs - now) / 1000)) : 60;
   return { allowed: false, retryAfter };
@@ -214,6 +222,7 @@ function parseWallImages(raw) {
 function formatWallPost(row, { canDelete = false } = {}) {
   return {
     id: Number(row.id),
+    parent_id: Number(row.parent_id) || 0,
     name: row.name || '',
     text: row.text || '',
     images: parseWallImages(row.images),
@@ -221,6 +230,25 @@ function formatWallPost(row, { canDelete = false } = {}) {
     status: row.status || 'visible',
     can_delete: Boolean(canDelete),
   };
+}
+
+// parent_id 只接受正整数（JSON 数字或纯数字字符串）；0/空表示主帖，与不传等价。
+function parseWallParentId(raw) {
+  if (raw == null || raw === '' || raw === 0 || raw === '0') return 0;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return raw;
+  if (typeof raw === 'string' && /^[1-9][0-9]{0,14}$/.test(raw)) return Number(raw);
+  fail('parent_id 须为主帖 id', 400);
+}
+
+// 只允许一级回复：目标必须存在、同 slug、是可见主帖（parent_id=0）。
+// 跨 slug、指向回复或已删除的主帖一律 400，统一文案不额外暴露目标是否存在。
+async function resolveWallParent(db, slug, parentId) {
+  if (!parentId) return 0;
+  const parent = await db.prepare(
+    "SELECT id, parent_id, status FROM wall_posts WHERE id=? AND slug=?"
+  ).bind(parentId, slug).first();
+  if (!parent || parent.status !== 'visible' || Number(parent.parent_id) !== 0) fail('只能回复主帖', 400);
+  return Number(parent.id);
 }
 
 // 只有带凭据的请求才查会话；匿名读者（图墙常态）不额外读写 D1。
@@ -287,8 +315,37 @@ async function serveWallSession(request, env, alias) {
       max_images: WALL_LIMITS.maxImages,
       max_image_bytes: WALL_LIMITS.maxImageBytes,
       page_size: WALL_LIMITS.pageSize,
+      reply_page_size: WALL_LIMITS.replyPageSize,
+      recent_replies: WALL_LIMITS.recentReplies,
     },
   });
+}
+
+// 列表一页最多 20 条主帖：用两条聚合查询补齐 reply_count 与最近 3 条回复，避免按帖 N+1。
+async function attachWallReplyPreviews(db, slug, rows, context) {
+  if (!rows.length) return rows;
+  const ids = rows.map(row => Number(row.id));
+  const placeholders = ids.map(() => '?').join(',');
+  const [counts, previews] = await Promise.all([
+    db.prepare(
+      `SELECT parent_id, COUNT(*) AS count FROM wall_posts WHERE slug=? AND status='visible' AND parent_id IN (${placeholders}) GROUP BY parent_id`
+    ).bind(slug, ...ids).all(),
+    db.prepare(
+      `SELECT id, parent_id, name, text, images, created_at, status, author_token_hash FROM (
+         SELECT id, parent_id, name, text, images, created_at, status, author_token_hash,
+                ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY created_at DESC, id DESC) AS rn
+         FROM wall_posts WHERE slug=? AND status='visible' AND parent_id IN (${placeholders})
+       ) WHERE rn<=? ORDER BY created_at ASC, id ASC`
+    ).bind(slug, ...ids, WALL_LIMITS.recentReplies).all(),
+  ]);
+  const countById = new Map((counts.results || []).map(row => [Number(row.parent_id), Number(row.count) || 0]));
+  const repliesById = new Map();
+  for (const row of previews.results || []) {
+    const parentId = Number(row.parent_id);
+    if (!repliesById.has(parentId)) repliesById.set(parentId, []);
+    repliesById.get(parentId).push(formatWallPost(row, { canDelete: canDeletePost(row, context) }));
+  }
+  return rows.map(row => ({ ...row, reply_count: countById.get(Number(row.id)) || 0, replies: repliesById.get(Number(row.id)) || [] }));
 }
 
 async function listWallPosts(request, env, alias) {
@@ -307,13 +364,13 @@ async function listWallPosts(request, env, alias) {
   let cursor = null;
   if (beforeRaw) {
     if (!/^[0-9]{1,15}$/.test(beforeRaw)) fail('before 须为帖子 id', 400);
-    cursor = await env.DB.prepare('SELECT id, created_at FROM wall_posts WHERE id=? AND slug=?')
+    cursor = await env.DB.prepare('SELECT id, created_at FROM wall_posts WHERE id=? AND slug=? AND parent_id=0')
       .bind(Number(beforeRaw), alias.slug).first();
     if (!cursor) fail('分页游标不存在', 400);
   }
 
   // 时间倒序 + id 倒序；游标用 (created_at, id) 组合，避免同一秒的多条帖子漏读或重读。
-  let sql = "SELECT id, name, text, images, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND status='visible'";
+  let sql = "SELECT id, parent_id, name, text, images, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND status='visible' AND parent_id=0";
   const args = [alias.slug];
   if (cursor) {
     sql += ' AND (created_at < ? OR (created_at = ? AND id < ?))';
@@ -329,10 +386,76 @@ async function listWallPosts(request, env, alias) {
   const token = wallToken(request);
   const context = { admin, tokenHash: token ? await hashSecret(token) : '' };
   if (request.method === 'HEAD') return new Response(null, { headers: jsonHeaders() });
+  const withReplies = await attachWallReplyPreviews(env.DB, alias.slug, rows, context);
   return wallJson({
     slug: alias.slug,
-    posts: rows.map(row => formatWallPost(row, { canDelete: canDeletePost(row, context) })),
+    posts: withReplies.map(row => ({
+      ...formatWallPost(row, { canDelete: canDeletePost(row, context) }),
+      reply_count: Number(row.reply_count) || 0,
+      replies: row.replies,
+    })),
     next_before: results.length > limit ? Number(rows[rows.length - 1].id) : null,
+  });
+}
+
+// 回复分页（时间正序）：
+// - 不带 before：返回最新的一页（页内仍按 created_at ASC, id ASC），next_before 为页内最早一条的 id；
+// - 带 before=<上一页 next_before>：继续往前加载更早的一页；
+// - next_before=null 表示这一侧没有更多回复。
+async function listWallReplies(request, env, alias, rawId) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    const res = wallError(new FileError('不支持此方法', 405));
+    res.headers.set('Allow', 'GET, HEAD, OPTIONS');
+    return res;
+  }
+  if (!/^[0-9]{1,15}$/.test(String(rawId || ''))) fail('帖子 id 无效', 400);
+  const postId = Number(rawId);
+  const post = await env.DB.prepare('SELECT id, status, parent_id FROM wall_posts WHERE id=? AND slug=?')
+    .bind(postId, alias.slug).first();
+  if (!post || post.status !== 'visible' || Number(post.parent_id) !== 0) fail('帖子不存在或已删除', 404);
+
+  const url = new URL(request.url);
+  const limitParam = Number(url.searchParams.get('limit'));
+  const limit = Number.isSafeInteger(limitParam) && limitParam > 0
+    ? Math.min(WALL_LIMITS.maxPageSize, limitParam)
+    : WALL_LIMITS.replyPageSize;
+
+  const beforeRaw = String(url.searchParams.get('before') || '').trim();
+  let cursor = null;
+  if (beforeRaw) {
+    if (!/^[0-9]{1,15}$/.test(beforeRaw)) fail('before 须为回复 id', 400);
+    cursor = await env.DB.prepare('SELECT id, created_at FROM wall_posts WHERE id=? AND slug=? AND parent_id=?')
+      .bind(Number(beforeRaw), alias.slug, postId).first();
+    if (!cursor) fail('分页游标不存在', 400);
+  }
+
+  let sql = "SELECT id, parent_id, name, text, images, created_at, status, author_token_hash FROM wall_posts WHERE slug=? AND parent_id=? AND status='visible'";
+  const args = [alias.slug, postId];
+  if (cursor) {
+    sql += ' AND (created_at < ? OR (created_at = ? AND id < ?))';
+    args.push(cursor.created_at, cursor.created_at, cursor.id);
+  }
+  sql += ' ORDER BY created_at DESC, id DESC LIMIT ?';
+  args.push(limit + 1);
+  const [{ results }, total] = await Promise.all([
+    env.DB.prepare(sql).bind(...args).all(),
+    env.DB.prepare("SELECT COUNT(*) AS count FROM wall_posts WHERE slug=? AND parent_id=? AND status='visible'")
+      .bind(alias.slug, postId).first(),
+  ]);
+  const newestFirst = results.slice(0, limit);
+  const rows = newestFirst.slice().reverse();
+
+  const principal = await wallPrincipal(request, env);
+  const admin = permit(principal, 'admin');
+  const token = wallToken(request);
+  const context = { admin, tokenHash: token ? await hashSecret(token) : '' };
+  if (request.method === 'HEAD') return new Response(null, { headers: jsonHeaders() });
+  return wallJson({
+    slug: alias.slug,
+    post_id: postId,
+    replies: rows.map(row => formatWallPost(row, { canDelete: canDeletePost(row, context) })),
+    reply_count: Number(total?.count) || 0,
+    next_before: results.length > limit ? Number(newestFirst[newestFirst.length - 1].id) : null,
   });
 }
 
@@ -358,24 +481,31 @@ async function createWallPost(request, env, alias) {
   const text = normalizeWallText(body.text);
   const imageIds = parseWallImageIds(body.image_ids);
   if (!text && !imageIds.length) fail('写点什么或加一张图再发布', 400);
+  const parentId = parseWallParentId(body.parent_id);
+  const isReply = parentId > 0;
   const now = Date.now();
   const ipHash = await wallIpHash(env, alias.slug, wallClientIp(request));
-  const windowed = takeWallHit(`post\u0000${alias.slug}\u0000${ipHash}`, WALL_LIMITS.postsPerWindow, now);
+  // 回复单列 10 条/10 分钟的额度，与主帖的 5 条互不占用；图片上传另有自己的额度。
+  const reason = isReply ? 'reply' : 'post';
+  const limit = isReply ? WALL_LIMITS.repliesPerWindow : WALL_LIMITS.postsPerWindow;
+  const windowed = takeWallHit(`${reason}\u0000${alias.slug}\u0000${ipHash}`, limit, now);
   if (!windowed.allowed) return wallRateLimited(windowed.retryAfter);
-  const persisted = await wallPostQuota(env, alias.slug, ipHash, now);
+  const persisted = await wallPostQuota(env, alias.slug, ipHash, now, { reply: isReply });
   if (!persisted.allowed) return wallRateLimited(persisted.retryAfter);
-  // 限速通过后才查图片归属，超限请求不额外读 D1。
+  // 只允许回复同 slug 的可见主帖；限速通过后再查，超限请求不额外读 D1。
+  const parent = await resolveWallParent(env.DB, alias.slug, parentId);
   const images = await resolveWallImages(env.DB, alias.slug, imageIds);
 
   const createdAt = new Date(now).toISOString();
   const token = `wt_${randomHex(24)}`;
   const tokenHash = await hashSecret(token);
   const result = await env.DB.prepare(
-    "INSERT INTO wall_posts (slug, name, text, images, created_at, status, author_token_hash, ip_hash) VALUES (?, ?, ?, ?, ?, 'visible', ?, ?)"
-  ).bind(alias.slug, name, text, JSON.stringify(images), createdAt, tokenHash, ipHash).run();
+    "INSERT INTO wall_posts (slug, parent_id, name, text, images, created_at, status, author_token_hash, ip_hash) VALUES (?, ?, ?, ?, ?, ?, 'visible', ?, ?)"
+  ).bind(alias.slug, parent, name, text, JSON.stringify(images), createdAt, tokenHash, ipHash).run();
 
   const post = {
     id: Number(result.meta?.last_row_id),
+    parent_id: parent,
     name,
     text,
     images: images.map(image => ({ id: image.id, filename: image.filename, url: buildFilePath(image.id, image.filename) })),
@@ -459,14 +589,30 @@ async function uploadWallImage(request, env, alias) {
   }, 201);
 }
 
-// 删帖：连带清掉这条帖子引用的图片（R2 对象 + stored_files 记录），避免留下无法回收的孤儿。
-async function deleteWallPostRecord(env, row) {
-  for (const image of parseWallImages(row.images)) {
+// 删一条帖子的图片（R2 对象 + stored_files 记录），避免留下无法回收的孤儿。
+async function deleteWallPostImages(env, images) {
+  for (const image of parseWallImages(images)) {
     const file = await env.DB.prepare('SELECT r2_key FROM stored_files WHERE id=?').bind(image.id).first();
     if (file?.r2_key && env.FILES) await env.FILES.delete(file.r2_key).catch(() => {});
     await env.DB.prepare('DELETE FROM stored_files WHERE id=?').bind(image.id).run();
   }
+}
+
+// 删帖：删主帖时连带删除其全部回复记录与这些回复的图片；删回复只清这一条。
+async function deleteWallPostRecord(env, row) {
+  let deletedReplies = 0;
+  if (Number(row.parent_id) === 0) {
+    const { results } = await env.DB.prepare('SELECT id, images FROM wall_posts WHERE parent_id=? AND slug=?')
+      .bind(row.id, row.slug).all();
+    for (const reply of results || []) {
+      await deleteWallPostImages(env, reply.images);
+      await env.DB.prepare('DELETE FROM wall_posts WHERE id=?').bind(reply.id).run();
+      deletedReplies += 1;
+    }
+  }
+  await deleteWallPostImages(env, row.images);
   await env.DB.prepare('DELETE FROM wall_posts WHERE id=?').bind(row.id).run();
+  return deletedReplies;
 }
 
 async function deleteWallPost(request, env, alias, rawId) {
@@ -487,8 +633,8 @@ async function deleteWallPost(request, env, alias, rawId) {
   const tokenHash = token ? await hashSecret(token) : '';
   if (!canDeletePost(row, { admin, tokenHash })) fail('没有删除权限', 403);
 
-  await deleteWallPostRecord(env, row);
-  return wallJson({ slug: alias.slug, deleted: id });
+  const deletedReplies = await deleteWallPostRecord(env, row);
+  return wallJson({ slug: alias.slug, deleted: id, deleted_replies: deletedReplies });
 }
 
 // 管理员删除走 /api/*（Board 只在这一层转发 wb_session）：/s/* 的 Cookie 隔离保持不变，
@@ -508,8 +654,8 @@ export async function wallAdminRoute(request, env, principal, path) {
     const id = Number(match[1]);
     const row = await env.DB.prepare('SELECT * FROM wall_posts WHERE id=?').bind(id).first();
     if (!row || row.status !== 'visible') fail('帖子不存在或已删除', 404);
-    await deleteWallPostRecord(env, row);
-    return wallJson({ deleted: id });
+    const deletedReplies = await deleteWallPostRecord(env, row);
+    return wallJson({ deleted: id, deleted_replies: deletedReplies });
   } catch (e) {
     if (e instanceof FileError) return wallError(e);
     throw e;
@@ -547,6 +693,8 @@ export async function serveWallRequest(request, env, path, ensureDb = null) {
       return await listWallPosts(request, env, alias);
     }
     if (rest === 'images') return await uploadWallImage(request, env, alias);
+    const repliesMatch = /^posts\/([0-9]{1,15})\/replies$/.exec(rest);
+    if (repliesMatch) return await listWallReplies(request, env, alias, repliesMatch[1]);
     const postMatch = /^posts\/([^/]+)$/.exec(rest);
     if (postMatch) return await deleteWallPost(request, env, alias, postMatch[1]);
     fail('不支持此方法', 405);
