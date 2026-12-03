@@ -1131,6 +1131,56 @@ textarea { resize: vertical; line-height: 1.55; }
 .file-open-btn:hover { text-decoration: none; }
 .file-delete-confirm { flex: 1 1 100%; margin: 4px 0 0; }
 
+/* 固定短链（仅管理员，区域由 files-ui.js 按角色创建） */
+.file-aliases {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--accent-border);
+  border-radius: 12px;
+  background: var(--surface-accent);
+}
+.file-aliases-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 14px;
+}
+.file-aliases-heading { display: grid; gap: 3px; min-width: 0; flex: 1 1 260px; }
+.file-aliases-heading h2 { font-size: 14px; }
+.file-aliases-heading p { font-size: 12.5px; line-height: 1.55; }
+.file-aliases-head .tool-fold { margin-left: auto; }
+.file-aliases-list { display: grid; gap: 10px; }
+.file-aliases-empty { padding: 18px 4px; text-align: center; font-size: 12.5px; }
+.file-aliases-empty .error { margin-bottom: 8px; }
+.file-alias-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.file-alias-main { display: grid; gap: 4px; min-width: 0; flex: 1 1 320px; }
+.file-alias-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+.file-alias-slug { font-size: 14px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
+.file-alias-address, .file-alias-rule, .file-alias-hit { font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; }
+.file-alias-url {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-soft);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.file-alias-rule-text, .file-alias-hit-file { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.file-alias-actions { align-self: center; }
+.file-alias-form .file-alias-check { display: flex; align-items: center; gap: 8px; font-weight: 500; color: var(--ink); }
+.file-alias-form .file-alias-check input { width: 16px; height: 16px; flex: 0 0 16px; accent-color: var(--accent); }
+.file-alias-hint { font-size: 12px; line-height: 1.55; }
+.file-alias-editor, .file-alias-confirm { flex: 1 1 100%; margin: 2px 0 0; }
+
 /* ---- 成果报告操作栏、结构化版本时间线 & 本任务 R2 档案条 ---- */
 .report-action-group { margin-top: 10px; }
 .report-action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -3506,6 +3556,9 @@ a.inline-floor-ref.is-subtask {
   .files-toolbar-right { margin-left: 0; width: 100%; justify-content: space-between; }
   .files-gallery { grid-template-columns: minmax(0, 1fr); }
   .task-files-grid { grid-template-columns: minmax(0, 1fr); }
+  .file-aliases { padding: 12px; }
+  .file-alias-card { padding: 10px 12px; }
+  .file-alias-actions { width: 100%; }
   .preview-modal { padding: 8px; }
   .preview-dialog { height: 92dvh; }
   .agent-modal { padding: 0; place-items: end center; }

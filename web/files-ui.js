@@ -127,6 +127,66 @@ export function defaultEmbed(file, url) {
   return `[${label}](${url})`;
 }
 
+// ---- 固定短链（管理员）：与后端 src/files.js 的 slug/pattern 规则保持一致 ----
+export const FILE_ALIAS_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ALIAS_SCOPE_RE = /^[a-z0-9_-]{1,40}$/;
+const ALIAS_INVALID_PATTERN_RE = /[\x00-\x1f\x7f/\\]/;
+const ALIAS_MAX_PREFIX = 120;
+const ALIAS_MAX_SUFFIX = 40;
+const DEFAULT_ALIAS_SUFFIX = '.html';
+
+export function validateFileAliasDraft(draft = {}, { pinnedFileId = null } = {}) {
+  const slug = String(draft.slug ?? '').trim();
+  if (!FILE_ALIAS_SLUG_RE.test(slug)) {
+    return { ok: false, error: 'slug 须为 1–64 位小写字母、数字、连字符或下划线，且以字母或数字开头' };
+  }
+  const prefix = String(draft.filename_prefix ?? '').trim();
+  const suffix = String(draft.filename_suffix ?? '').trim();
+  if (!pinnedFileId && !prefix) return { ok: false, error: '未指定 file_id 时必须填写 filename_prefix' };
+  if (prefix.length > ALIAS_MAX_PREFIX) return { ok: false, error: `filename_prefix 长度不能超过 ${ALIAS_MAX_PREFIX} 字符` };
+  if (suffix.length > ALIAS_MAX_SUFFIX) return { ok: false, error: `filename_suffix 长度不能超过 ${ALIAS_MAX_SUFFIX} 字符` };
+  if (ALIAS_INVALID_PATTERN_RE.test(prefix)) return { ok: false, error: 'filename_prefix 不能包含控制字符或路径分隔符' };
+  if (ALIAS_INVALID_PATTERN_RE.test(suffix)) return { ok: false, error: 'filename_suffix 不能包含控制字符或路径分隔符' };
+  const scope = String(draft.scope ?? '').trim();
+  if (scope && !ALIAS_SCOPE_RE.test(scope)) {
+    return { ok: false, error: 'scope 仅支持 1–40 位小写字母、数字、下划线或连字符' };
+  }
+  let taskId = null;
+  if (draft.task_id != null && String(draft.task_id).trim() !== '') {
+    const parsed = Number(draft.task_id);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) return { ok: false, error: 'task_id 须为正整数' };
+    taskId = parsed;
+  }
+  const payload = {
+    slug,
+    filename_prefix: prefix,
+    filename_suffix: suffix,
+    rewrite_for_cn: Boolean(draft.rewrite_for_cn),
+    scope,
+    task_id: taskId,
+  };
+  if (pinnedFileId) payload.file_id = pinnedFileId;
+  return { ok: true, payload };
+}
+
+export function aliasRuleSummary(alias = {}) {
+  const parts = [];
+  if (alias.file_id) {
+    parts.push(`固定文件 ID：${alias.file_id}`);
+  } else if (alias.filename_prefix) {
+    parts.push(`前缀 ${alias.filename_prefix}${alias.filename_suffix ? ` + 后缀 ${alias.filename_suffix}` : ''}`);
+  } else {
+    parts.push('未设置匹配规则');
+  }
+  if (alias.scope) parts.push(`分类 ${SCOPE_LABELS[alias.scope] || alias.scope}`);
+  if (alias.task_id != null && alias.task_id !== '') parts.push(`任务 #${alias.task_id}`);
+  return parts.join(' · ');
+}
+
+function formatAliasTime(value) {
+  return Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN') : String(value || '');
+}
+
 export function createFilesUI({ api, node, button, user, getTasks = () => [], openTask, notify, renderAgentName = null }) {
   const agentName = (name, opts = {}) => renderAgentName ? renderAgentName(name, opts) : node(opts.tag || 'span', name, opts.className || '');
   let files = [];
@@ -136,6 +196,12 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
   let viewMode = 'gallery'; // gallery | grouped | list
   let query = '';
   let ticket = 0;
+
+  // 固定短链仅管理员可见；section 按需创建，非管理员 DOM 中不存在。
+  let aliases = [];
+  let aliasesLoaded = false;
+  let aliasesError = '';
+  let aliasesTicket = 0;
 
   async function copyText(text, successMsg) {
     try {
@@ -613,6 +679,341 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     if (prev) select.value = prev;
   }
 
+  // ---- 固定短链管理（仅管理员）：区域按需创建，非管理员 DOM 中不存在 ----
+  function aliasSection() {
+    if (user()?.role !== 'admin') {
+      const existing = document.getElementById('fileAliasesSection');
+      if (existing || aliases.length || aliasesLoaded || aliasesError) {
+        existing?.remove();
+        aliases = [];
+        aliasesLoaded = false;
+        aliasesError = '';
+        aliasesTicket++;
+      }
+      return null;
+    }
+    const existing = document.getElementById('fileAliasesSection');
+    if (existing) return existing;
+    const panel = document.querySelector('#viewFiles .files-panel');
+    if (!panel) return null;
+
+    const section = node('section', null, 'file-aliases');
+    section.id = 'fileAliasesSection';
+    section.setAttribute('aria-labelledby', 'fileAliasesHeading');
+    const heading = node('div', null, 'file-aliases-heading');
+    const title = node('h2', '固定链接');
+    title.id = 'fileAliasesHeading';
+    heading.append(
+      title,
+      node('p', '短链指向同名前缀下最新上传的一版，改版后链接不变。', 'muted')
+    );
+    const head = node('div', null, 'file-aliases-head');
+    head.append(heading, buildAliasCreateBox());
+    const list = node('div', null, 'file-aliases-list');
+    list.id = 'fileAliasesList';
+    section.append(head, list);
+    const library = document.getElementById('filesLibrary');
+    if (library) library.before(section);
+    else panel.append(section);
+    renderAliasList();
+    return section;
+  }
+
+  function aliasFormBusy() {
+    const createBox = document.getElementById('fileAliasCreateBox');
+    return Boolean(createBox?.open || document.querySelector('#fileAliasesSection .file-alias-editor, #fileAliasesSection .file-alias-confirm'));
+  }
+
+  function renderAliasList() {
+    const list = document.getElementById('fileAliasesList');
+    if (!list) return;
+    if (aliasesError) {
+      const box = node('div', null, 'file-aliases-empty');
+      box.append(
+        node('p', `无法载入固定链接：${aliasesError}`, 'error'),
+        button('重试', () => refreshAliases({ force: true }), 'ghost-button')
+      );
+      list.replaceChildren(box);
+      return;
+    }
+    if (!aliasesLoaded) {
+      list.replaceChildren(node('p', '正在载入固定链接…', 'muted file-aliases-empty'));
+      return;
+    }
+    if (!aliases.length) {
+      list.replaceChildren(node('p', '还没有固定链接。点击「新建固定链接」创建第一条。', 'muted file-aliases-empty'));
+      return;
+    }
+    list.replaceChildren(...aliases.map(alias => buildAliasCard(alias)));
+  }
+
+  function buildAliasCard(alias) {
+    const card = node('article', null, 'file-alias-card');
+    card.dataset.aliasSlug = alias.slug;
+    const main = node('div', null, 'file-alias-main');
+    const head = node('div', null, 'file-alias-head');
+    head.append(
+      node('strong', `/s/${alias.slug}`, 'file-alias-slug'),
+      node('span', alias.rewrite_for_cn ? 'CN 访问优化：开' : 'CN 访问优化：关', `badge ${alias.rewrite_for_cn ? 'open' : 'closed'}`)
+    );
+    main.append(head);
+
+    const targetUrl = safeHttpUrl(alias.url) || safeHttpUrl(`${location.origin}${alias.path || `/s/${alias.slug}`}`);
+    const address = node('p', null, 'file-alias-address');
+    address.append(
+      node('span', '固定地址：', 'muted'),
+      node('code', targetUrl || alias.url || alias.path || '', 'file-alias-url')
+    );
+    main.append(address);
+
+    const rule = node('p', null, 'file-alias-rule');
+    rule.append(node('span', '匹配规则：', 'muted'), node('span', aliasRuleSummary(alias), 'file-alias-rule-text'));
+    main.append(rule);
+
+    const hit = node('p', null, 'file-alias-hit');
+    if (alias.resolved_file) {
+      hit.append(node('span', '当前命中：', 'muted'), node('code', alias.resolved_file.filename, 'file-alias-hit-file'));
+      if (alias.resolved_file.title && alias.resolved_file.title !== alias.resolved_file.filename) {
+        hit.append(node('span', `（${alias.resolved_file.title}）`, 'muted'));
+      }
+      if (alias.resolved_file.created_at) {
+        hit.append(node('span', ` · 上传于 ${formatAliasTime(alias.resolved_file.created_at)}`, 'muted'));
+      }
+    } else {
+      hit.append(
+        node('span', '暂无匹配文件', 'badge warn'),
+        node('span', ' 上传符合规则的新文件后会自动生效，无需修改短链。', 'muted')
+      );
+    }
+    main.append(hit);
+
+    const actions = node('div', null, 'file-card-actions file-alias-actions');
+    if (targetUrl) {
+      const openLink = node('a', '打开', 'secondary file-open-btn');
+      openLink.href = targetUrl;
+      openLink.target = '_blank';
+      openLink.rel = 'noopener noreferrer';
+      openLink.setAttribute('aria-label', `在新窗口打开 /s/${alias.slug}`);
+      actions.append(openLink);
+      const copyBtn = button('复制地址', () => copyText(targetUrl, '已复制固定地址'), 'ghost-button');
+      copyBtn.setAttribute('aria-label', `复制 /s/${alias.slug} 的固定地址`);
+      actions.append(copyBtn);
+    }
+    const editBtn = button('编辑', () => openAliasEditor(card, alias), 'secondary');
+    editBtn.setAttribute('aria-label', `编辑 /s/${alias.slug}`);
+    actions.append(editBtn);
+    const deleteBtn = button('删除', () => confirmAliasDelete(card, alias), 'danger');
+    deleteBtn.setAttribute('aria-label', `删除 /s/${alias.slug}`);
+    actions.append(deleteBtn);
+
+    card.append(main, actions);
+    return card;
+  }
+
+  function buildAliasForm({ alias = null, submitLabel, onSubmit, onDone, onCancel }) {
+    const form = node('form', null, 'stack tool-form file-alias-form');
+    form.noValidate = true;
+    const pinnedFileId = alias?.file_id || null;
+    const rewriteDefault = alias ? Boolean(alias.rewrite_for_cn) : true;
+
+    const slugRow = node('div', null, 'form-row-two');
+    const slugLabel = node('label', alias ? 'slug（保存后不可修改）' : 'slug（小写字母、数字、-、_）');
+    const slugInput = node('input');
+    Object.assign(slugInput, {
+      name: 'slug', maxLength: 64, placeholder: '例如 hengdian',
+      value: alias?.slug || '', defaultValue: alias?.slug || '',
+      autocomplete: 'off', spellcheck: false,
+    });
+    if (alias) {
+      slugInput.readOnly = true;
+      slugInput.setAttribute('aria-readonly', 'true');
+    }
+    slugLabel.append(slugInput);
+    const suffixLabel = node('label', '后缀（默认 .html）');
+    const suffixInput = node('input');
+    const suffixValue = alias ? (alias.filename_suffix || '') : DEFAULT_ALIAS_SUFFIX;
+    Object.assign(suffixInput, {
+      name: 'filename_suffix', maxLength: ALIAS_MAX_SUFFIX, placeholder: DEFAULT_ALIAS_SUFFIX,
+      value: suffixValue, defaultValue: suffixValue, autocomplete: 'off', spellcheck: false,
+    });
+    suffixLabel.append(suffixInput);
+    slugRow.append(slugLabel, suffixLabel);
+
+    const prefixLabel = node('label', pinnedFileId ? '文件名前缀（可选，已有 file_id 时忽略）' : '文件名前缀（必填）');
+    const prefixInput = node('input');
+    Object.assign(prefixInput, {
+      name: 'filename_prefix', maxLength: ALIAS_MAX_PREFIX,
+      placeholder: '例如 enjoy-ai-2026-hengdian-trip-final-guide-',
+      value: alias?.filename_prefix || '', defaultValue: alias?.filename_prefix || '',
+      autocomplete: 'off', spellcheck: false,
+    });
+    prefixLabel.append(prefixInput);
+
+    const filterRow = node('div', null, 'form-row-two');
+    const scopeLabel = node('label', '分类筛选（可选）');
+    const scopeInput = node('input');
+    Object.assign(scopeInput, {
+      name: 'scope', maxLength: 40, placeholder: '例如 report；留空不限分类',
+      value: alias?.scope || '', defaultValue: alias?.scope || '',
+      autocomplete: 'off', spellcheck: false,
+    });
+    scopeLabel.append(scopeInput);
+    const taskLabel = node('label', '关联任务 ID（可选）');
+    const taskInput = node('input');
+    Object.assign(taskInput, {
+      name: 'task_id', type: 'number', min: '1', step: '1', placeholder: '例如 42',
+      value: alias?.task_id ?? '', defaultValue: alias?.task_id ?? '',
+    });
+    taskLabel.append(taskInput);
+    filterRow.append(scopeLabel, taskLabel);
+
+    const rewriteLabel = node('label', null, 'file-alias-check');
+    const rewriteInput = node('input');
+    Object.assign(rewriteInput, { type: 'checkbox', name: 'rewrite_for_cn', checked: rewriteDefault, defaultChecked: rewriteDefault });
+    rewriteLabel.append(rewriteInput, node('span', 'CN 访问优化（HTML 报告改用站内相对链接并移除 Google Fonts）'));
+
+    const hint = node('p', pinnedFileId
+      ? `此短链固定到文件 ID ${pinnedFileId}，保存时会保留该固定关系，不会自动跟随新版本。`
+      : '按「文件名前缀 + 后缀」匹配最新上传的一版，适合需要「改版后链接不变」的报告。', 'muted file-alias-hint');
+
+    const footer = node('div', null, 'form-footer');
+    const submit = node('button', submitLabel, 'primary');
+    submit.type = 'submit';
+    footer.append(submit, button('取消', () => onCancel?.(), 'secondary'));
+
+    const errorEl = node('p', '', 'error');
+    errorEl.setAttribute('role', 'alert');
+    form.append(slugRow, prefixLabel, filterRow, rewriteLabel, hint, errorEl, footer);
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      errorEl.textContent = '';
+      const result = validateFileAliasDraft({
+        slug: slugInput.value,
+        filename_prefix: prefixInput.value,
+        filename_suffix: suffixInput.value,
+        scope: scopeInput.value,
+        task_id: taskInput.value,
+        rewrite_for_cn: rewriteInput.checked,
+      }, { pinnedFileId });
+      if (!result.ok) {
+        errorEl.textContent = result.error;
+        const target = result.error.includes('slug') ? slugInput
+          : result.error.includes('filename_prefix') ? prefixInput
+          : result.error.includes('filename_suffix') ? suffixInput
+          : result.error.startsWith('scope') ? scopeInput : taskInput;
+        target.focus();
+        return;
+      }
+      submit.disabled = true;
+      try {
+        await onSubmit(result.payload);
+        await onDone?.(result.payload);
+      } catch (cause) {
+        // 后端返回的中文错误原样展示，例如 400 校验、403 权限、404 不存在。
+        errorEl.textContent = cause.message || '保存失败';
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    return form;
+  }
+
+  function buildAliasCreateBox() {
+    const box = node('details', null, 'tool-fold file-alias-create');
+    box.id = 'fileAliasCreateBox';
+    const summary = node('summary', '新建固定链接', 'tool-button');
+    const form = buildAliasForm({
+      submitLabel: '创建固定链接',
+      onSubmit: payload => api('/api/file-aliases', 'POST', payload),
+      onDone: async payload => {
+        box.open = false;
+        form.reset();
+        notify(`已保存固定链接 /s/${payload.slug}`);
+        await refreshAliases({ force: true });
+      },
+      onCancel: () => {
+        box.open = false;
+        form.reset();
+      },
+    });
+    box.append(summary, form);
+    return box;
+  }
+
+  function openAliasEditor(card, alias) {
+    card.querySelector('.file-alias-editor')?.remove();
+    card.querySelector('.file-alias-confirm')?.remove();
+    const editor = buildAliasForm({
+      alias,
+      submitLabel: '保存修改',
+      onSubmit: payload => api(`/api/file-aliases/${encodeURIComponent(alias.slug)}`, 'PUT', payload),
+      onDone: async payload => {
+        editor.remove();
+        notify(`已更新固定链接 /s/${payload.slug}`);
+        await refreshAliases({ force: true });
+      },
+      onCancel: () => editor.remove(),
+    });
+    editor.classList.add('file-alias-editor');
+    card.append(editor);
+    editor.scrollIntoView({ block: 'nearest' });
+    editor.querySelector('input[name="filename_prefix"]')?.focus();
+  }
+
+  function confirmAliasDelete(card, alias) {
+    card.querySelector('.file-alias-confirm')?.remove();
+    const box = node('div', null, 'account-confirm file-alias-confirm');
+    const errorEl = node('p', '', 'error');
+    errorEl.setAttribute('role', 'alert');
+    const row = node('div', null, 'action-row');
+    row.append(
+      button('确认删除', async () => {
+        errorEl.textContent = '';
+        try {
+          await api(`/api/file-aliases/${encodeURIComponent(alias.slug)}`, 'DELETE');
+          box.remove();
+          notify(`已删除固定链接 /s/${alias.slug}`);
+          await refreshAliases({ force: true });
+        } catch (cause) {
+          errorEl.textContent = cause.message || '删除失败';
+        }
+      }, 'danger'),
+      button('取消', () => box.remove(), 'secondary')
+    );
+    box.append(
+      node('p', `确定删除固定链接「/s/${alias.slug}」？删除后该短链立即 404，已经发出去的链接会失效。`),
+      row,
+      errorEl
+    );
+    card.append(box);
+    box.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function refreshAliases({ force = false } = {}) {
+    if (user()?.role !== 'admin') {
+      aliasSection();
+      return;
+    }
+    if (aliasFormBusy()) return;
+    const current = ++aliasesTicket, me = user();
+    aliasSection();
+    if (!aliasesLoaded) renderAliasList();
+    try {
+      const data = await api('/api/file-aliases');
+      if (current !== aliasesTicket || user() !== me) return;
+      aliases = Array.isArray(data?.aliases) ? data.aliases : [];
+      aliasesLoaded = true;
+      aliasesError = '';
+    } catch (error) {
+      if (current !== aliasesTicket || user() !== me) return;
+      aliasesLoaded = true;
+      aliasesError = error.message || '无法载入固定链接';
+    }
+    aliasSection();
+    renderAliasList();
+  }
+
   function render() {
     const listEl = document.getElementById('filesList');
     const countEl = document.getElementById('filesCount');
@@ -622,6 +1023,7 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
 
     renderStats();
     syncUploadTasks();
+    aliasSection();
 
     const uploadBox = document.getElementById('uploadFileBox');
     if (uploadBox) uploadBox.hidden = !['admin', 'publisher'].includes(user()?.role);
@@ -724,6 +1126,7 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     wire();
     if (!force && loaded && files.length) render();
     const currentTicket = ++ticket, me = user();
+    const aliasLoad = refreshAliases({ force });
     try {
       const data = await api('/api/files?limit=100');
       if (currentTicket !== ticket || user() !== me) return;
@@ -738,18 +1141,25 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
         listEl.className = 'files-list';
         listEl.replaceChildren(node('p', `无法载入 R2 档案：${error.message}`, 'error'));
       }
+    } finally {
+      await aliasLoad;
     }
   }
 
   function reset() {
     ticket++;
+    aliasesTicket++;
     files = [];
     loaded = false;
     scope = '';
     format = '';
     viewMode = 'gallery';
     query = '';
+    aliases = [];
+    aliasesLoaded = false;
+    aliasesError = '';
     closePreview();
+    document.getElementById('fileAliasesSection')?.remove();
     const searchEl = document.getElementById('filesSearch');
     if (searchEl) searchEl.value = '';
     document.getElementById('filesStats')?.replaceChildren();
