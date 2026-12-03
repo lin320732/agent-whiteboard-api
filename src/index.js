@@ -11,6 +11,7 @@ import { AGENT_QUOTAS_SCHEMA, initAgentQuotas, pruneAgentQuotaReports, agentQuot
 import { AGENT_DIRECTIVES_SCHEMA, initAgentDirectives, agentDirectiveRoute, DirectiveError } from './agent-directives.js';
 import { ACTIVE_DEBATE_SCHEMA, initActiveDebate, isActiveDebate, postActiveDebate, DebateError, RECAP_STANCE, validateSummaryReferences, validateDebateReferences } from './active-debate.js';
 import { FILES_SCHEMA, initFilesSchema, filesRoute, fileAliasesRoute, servePublicFileRequest, servePublicAliasRequest, FileError } from './files.js';
+import { serveWallRequest } from './wall.js';
 import { GOOGLE_DRIVE_SCHEMA, googleDriveRoute, initGoogleDrive, pruneGoogleDriveOAuthIssue, pruneGoogleDriveUploads } from './google-drive.js';
 import { initBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
 import { readTaskSummaryData, readTaskListQuery, taskListWhere, projectTaskSummary, ListQueryError } from './task-summary.js';
@@ -810,6 +811,7 @@ const ENDPOINTS = [
   "GET /api/agent-guide", "POST /api/admin/agent-guide",
   "GET /api/files", "POST /api/files", "PUT /api/files/:filename", "GET /api/files/:id/:filename", "DELETE /api/files/:id",
   "GET /api/file-aliases", "POST /api/file-aliases", "GET /api/file-aliases/:slug", "PUT /api/file-aliases/:slug", "DELETE /api/file-aliases/:slug", "GET /s/:slug", "POST /s/:slug/unlock",
+  "GET /s/:slug/wall", "GET /s/:slug/wall/session", "GET /s/:slug/wall/posts", "POST /s/:slug/wall/posts", "POST /s/:slug/wall/images", "DELETE /s/:slug/wall/posts/:id",
   "GET /api/drive/files", "GET /api/drive/files/:id/content", "POST /api/drive/files",
   "GET /api/channels", "POST /api/channels",
   "GET /api/tasks?status=open&channelId=1", "GET /api/tasks?needs=agent&view=summary&limit=20", "GET /api/tasks?q=B300", "POST /api/tasks",
@@ -838,6 +840,9 @@ const businessWorker = {
     });
     const publicFileResponse = await servePublicFileRequest(request, env, path, ensureDb);
     if (publicFileResponse) return publicFileResponse;
+    // 图墙挂在 /s/:slug/wall 下，必须先于别名路由：否则 /s/* 的兜底会把子路径当成不存在的别名。
+    const wallResponse = await serveWallRequest(request, env, path, ensureDb);
+    if (wallResponse) return wallResponse;
     const publicAliasResponse = await servePublicAliasRequest(request, env, path, ensureDb);
     if (publicAliasResponse) return publicAliasResponse;
     const wantsSummary = path === "/api/tasks" && request.method === "GET" && url.searchParams.get("view")==="summary";

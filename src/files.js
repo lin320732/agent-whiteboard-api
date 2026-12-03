@@ -15,6 +15,8 @@ CREATE INDEX IF NOT EXISTS stored_files_uploader ON stored_files(uploader_id, cr
 CREATE INDEX IF NOT EXISTS stored_files_created ON stored_files(created_at DESC);
 CREATE TABLE IF NOT EXISTS file_aliases (slug TEXT PRIMARY KEY, file_id TEXT, filename_prefix TEXT NOT NULL DEFAULT '', filename_suffix TEXT NOT NULL DEFAULT '', task_id INTEGER, scope TEXT NOT NULL DEFAULT '', rewrite_for_cn INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, password_hash TEXT NOT NULL DEFAULT '', password_salt TEXT NOT NULL DEFAULT '', password_iterations INTEGER NOT NULL DEFAULT 0, password_updated_at TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS file_aliases_updated ON file_aliases(updated_at DESC, slug ASC);
+CREATE TABLE IF NOT EXISTS wall_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', images TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'visible', author_token_hash TEXT NOT NULL DEFAULT '', ip_hash TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS wall_posts_slug_created ON wall_posts(slug, created_at DESC, id DESC);
 `;
 
 export async function initFilesSchema(db) {
@@ -174,7 +176,7 @@ function truncateWithExtension(stem, ext) {
   return `${safeStem}${suffix}`;
 }
 
-function sanitizeFilename(raw, fallbackMime = '') {
+export function sanitizeFilename(raw, fallbackMime = '') {
   const cleaned = cleanBasename(raw);
   if (!fallbackMime) return cleaned;
   const base = baseMime(fallbackMime);
@@ -251,7 +253,7 @@ function parseScope(raw, hasTask) {
   return s;
 }
 
-const DEFAULT_PUBLIC_API_ORIGIN = 'https://agent-whiteboard-api.penzibdc.workers.dev';
+export const DEFAULT_PUBLIC_API_ORIGIN = 'https://agent-whiteboard-api.penzibdc.workers.dev';
 
 export function buildFilePath(id, filename) {
   return `/api/files/${id}/${encodeURIComponent(filename)}`;
@@ -658,7 +660,34 @@ function rewriteAnchorTagForApiFiles(tag) {
   return `${tag.slice(0, 2)}${parts.join('')}${tag.endsWith('/>') ? '/>' : '>'}`;
 }
 
-export function rewriteHtmlForCn(html, env = null) {
+// 报告页右下角的「图墙 · 足迹」悬浮入口：固定定位、纯内联样式 + 普通 <a>，
+// 不用脚本；折叠靠原生 <details>，所以沙盒 CSP 不需要放行任何脚本或外部资源。
+const WALL_ENTRY_MARKER = 'data-wall-entry';
+const WALL_ENTRY_RE = new RegExp(`\\s${WALL_ENTRY_MARKER}(?=[\\s=>/])`, 'i');
+
+function wallEntryBlock(slug) {
+  const href = `/s/${encodeURIComponent(slug)}/wall`;
+  const shell = "position:fixed;right:16px;bottom:16px;z-index:2147483000;margin:0;padding:0;text-align:right;font:13px/1.4 -apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif";
+  const closer = "list-style:none;display:flex;align-items:center;justify-content:center;width:22px;height:22px;margin:0 0 4px auto;padding:0;border:0;border-radius:999px;background:rgba(17,24,39,.55);color:#fff;cursor:pointer;font-size:14px;line-height:1";
+  const button = "display:inline-flex;align-items:center;gap:6px;padding:10px 14px;border-radius:999px;background:#0d7a6b;color:#fff;font-weight:600;text-decoration:none;box-shadow:0 6px 18px rgba(15,23,42,.22)";
+  return `<details ${WALL_ENTRY_MARKER} open style="${shell}">`
+    + `<summary style="${closer}" title="收起图墙入口" aria-label="收起图墙入口">×</summary>`
+    + `<a href="${href}" target="_blank" rel="noopener" style="${button}">图墙 · 足迹</a>`
+    + '</details>';
+}
+
+// 插在 </body> 之前的最后一个完整标签处；没有 body 就追加到末尾，绝不重排原文。
+function appendWallEntry(html, slug) {
+  const lower = html.toLowerCase();
+  const closeAt = lower.lastIndexOf('</body');
+  if (closeAt >= 0) {
+    const tagEnd = html.indexOf('>', closeAt);
+    if (tagEnd >= 0) return `${html.slice(0, tagEnd + 1)}${wallEntryBlock(slug)}${html.slice(tagEnd + 1)}`;
+  }
+  return `${html}${wallEntryBlock(slug)}`;
+}
+
+export function rewriteHtmlForCn(html, env = null, { slug = '' } = {}) {
   let out = String(html ?? '');
 
   // 1. Rewrite R2 file links from workers.dev / PUBLIC_API_ORIGIN to relative /api/files/
@@ -699,6 +728,11 @@ export function rewriteHtmlForCn(html, env = null) {
     return `${openTag}${cleanedCss}${closeTag}`;
   });
 
+  // 4. 追加图墙入口（仅别名报告；报告正文一个字都不改，已有入口时不重复插入）
+  if (slug && FILE_ALIAS_SLUG_RE.test(slug) && !WALL_ENTRY_RE.test(out)) {
+    out = appendWallEntry(out, slug);
+  }
+
   return out;
 }
 
@@ -709,14 +743,15 @@ async function sha256Hex(text) {
 
 async function buildAliasEtag(row, object, rewriteEnabled, env = null) {
   const originSig = rewriteEnabled ? cnRewriteOrigins(env).map(o => o.toLowerCase()).join('|') : '';
-  // alias-v2 / cn2: CSP sandbox changed (allow-downloads, allow-popups-to-escape-sandbox) and
-  // rewritten HTML no longer carries download flags. 304 responses never resend CSP, so the
-  // validator must change to force every cached client back onto a fresh 200.
+  // alias-v2 / cn3: CSP sandbox changed (allow-downloads, allow-popups-to-escape-sandbox),
+  // rewritten HTML no longer carries download flags, and it now carries the wall entry link.
+  // 304 responses never resend CSP or the rewritten body, so the validator must change to force
+  // every cached client back onto a fresh 200.
   const seed = [
     'alias-v2',
     row.id,
     object.httpEtag || `${row.r2_key}:${object.size ?? row.size ?? 0}`,
-    rewriteEnabled ? 'cn2' : 'cn0',
+    rewriteEnabled ? 'cn3' : 'cn0',
     originSig,
   ].join('\0');
   const hex16 = (await sha256Hex(seed)).slice(0, 16);
@@ -727,7 +762,7 @@ function escapeLike(value) {
   return String(value).replace(/[\\%_]/g, '\\$&');
 }
 
-async function resolveAliasFile(db, alias) {
+export async function resolveAliasFile(db, alias) {
   if (alias.file_id) {
     return db.prepare('SELECT * FROM stored_files WHERE id=?').bind(alias.file_id).first();
   }
@@ -894,6 +929,20 @@ async function aliasGateCookieValid(request, alias, secret) {
   return constantTimeEqualHex(raw, await aliasGateCookieValue(secret, alias.slug, alias.password_hash));
 }
 
+// /s/:slug 下的其它子路径（图墙）复用同一把锁：同一 wba_<slug> Cookie、同一密钥、同一失效规则。
+// 受密码保护但服务端未配置密钥时抛 503，宁可失败关闭也不静默放行。
+export async function requireAliasAccess(request, env, alias) {
+  if (!alias.password_hash) return true;
+  const secret = aliasGateSecret(env);
+  if (!secret) fail('服务器未配置访问密码密钥（ALIAS_GATE_SECRET），暂时不能访问这个短链', 503);
+  return aliasGateCookieValid(request, alias, secret);
+}
+
+// 图墙页面本身由 Board 静态资源提供，但直接打到 API 域名且未解锁时仍要给出同一张密码页。
+export function aliasGatePageResponse(slug, options = {}) {
+  return aliasGatePage(slug, options);
+}
+
 function aliasGateCookieHeader(slug, value) {
   return `${ALIAS_GATE_COOKIE_PREFIX}${slug}=${value}; Path=/s/${slug}; Max-Age=${ALIAS_GATE_COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=Lax`;
 }
@@ -902,10 +951,24 @@ function escapeHtmlText(value) {
   return String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 }
 
+// 解锁后回跳的目标只接受本别名自己的子路径（例如图墙 /s/<slug>/wall），
+// 不许带查询、协议相对地址或任何跨域值，避免密码页变成开放重定向。
+function sanitizeAliasNext(slug, raw) {
+  const value = String(raw || '').trim();
+  if (!value || value.length > 200 || /[\x00-\x1f\x7f\\?#]/.test(value) || value.includes('//')) return '';
+  const base = `/s/${slug}`;
+  return value === base || value.startsWith(`${base}/`) ? value : '';
+}
+
 // 密码页只有标题、一个密码输入框和提交按钮：不引用报告资源、不夹带任何正文片段。
-function aliasGatePage(slug, { status = 200, message = '' } = {}) {
+function aliasGatePage(slug, { status = 200, message = '', next = '' } = {}) {
   const action = `/s/${encodeURIComponent(slug)}/unlock`;
   const errorBlock = message ? `<p class="error" role="alert">${escapeHtmlText(message)}</p>` : '';
+  const nextInput = next ? `<input type="hidden" name="next" value="${escapeHtmlText(next)}">` : '';
+  // 图墙入口过来时换一套文案，别让人以为输完密码会进报告。
+  const wallTarget = /\/wall$/.test(next);
+  const heading = wallTarget ? '此图墙需要访问密码' : '此报告需要访问密码';
+  const submitLabel = wallTarget ? '进入图墙' : '进入报告';
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -929,12 +992,13 @@ button:hover { background: #255bd0; }
 </head>
 <body>
 <main>
-<h1>此报告需要访问密码</h1>
+<h1>${heading}</h1>
 ${errorBlock}
 <form method="post" action="${action}">
 <label for="aliasPassword">访问密码</label>
 <input id="aliasPassword" name="password" type="password" autocomplete="current-password" maxlength="${ALIAS_PASSWORD_MAX_CHARS}" required autofocus>
-<button type="submit">进入报告</button>
+${nextInput}
+<button type="submit">${submitLabel}</button>
 </form>
 </main>
 </body>
@@ -1001,10 +1065,10 @@ function parseAliasUnlockPath(path) {
   return parsePublicAliasPath(`/s/${match[1]}`);
 }
 
-function aliasRedirectResponse(slug) {
+function aliasRedirectResponse(slug, next = '') {
   return new Response(null, {
     status: 303,
-    headers: { Location: `/s/${slug}`, 'Cache-Control': 'no-store' },
+    headers: { Location: next || `/s/${slug}`, 'Cache-Control': 'no-store' },
   });
 }
 
@@ -1023,7 +1087,19 @@ async function serveAliasUnlock(request, env, slug, ensureDb = null) {
 
   const alias = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
   if (!alias) fail('短链别名不存在', 404);
-  if (!alias.password_hash) return aliasRedirectResponse(slug);
+
+  const contentType = String(request.headers.get('Content-Type') || '').toLowerCase();
+  if (contentType && !contentType.startsWith('application/x-www-form-urlencoded')) {
+    fail('解锁请求须使用表单提交', 415);
+  }
+  const rawBody = await request.text();
+  if (new TextEncoder().encode(rawBody).byteLength > ALIAS_GATE_BODY_MAX_BYTES) fail('请求内容过大', 413);
+  const fields = new URLSearchParams(rawBody);
+  const password = fields.get('password') || '';
+  // 解锁后回跳目标（例如 /s/<slug>/wall）：只接受本别名自己的子路径。
+  const next = sanitizeAliasNext(slug, fields.get('next'));
+
+  if (!alias.password_hash) return aliasRedirectResponse(slug, next);
 
   const secret = aliasGateSecret(env);
   if (!secret) fail('服务器未配置访问密码密钥（ALIAS_GATE_SECRET），暂时不能访问这个短链', 503);
@@ -1034,18 +1110,10 @@ async function serveAliasUnlock(request, env, slug, ensureDb = null) {
     fail('短链访问密码配置异常，请联系管理员', 503);
   }
 
-  const contentType = String(request.headers.get('Content-Type') || '').toLowerCase();
-  if (contentType && !contentType.startsWith('application/x-www-form-urlencoded')) {
-    fail('解锁请求须使用表单提交', 415);
-  }
-  const rawBody = await request.text();
-  if (new TextEncoder().encode(rawBody).byteLength > ALIAS_GATE_BODY_MAX_BYTES) fail('请求内容过大', 413);
-  const password = new URLSearchParams(rawBody).get('password') || '';
-
   const actual = await deriveAliasPasswordHash(password, salt, iterations);
   if (!constantTimeEqualHex(actual, String(alias.password_hash))) {
     recordAliasGateFailure(failureKey);
-    return aliasGatePage(slug, { status: 401, message: '密码不正确，请重试' });
+    return aliasGatePage(slug, { status: 401, message: '密码不正确，请重试', next });
   }
 
   gateFailures.delete(failureKey);
@@ -1053,7 +1121,7 @@ async function serveAliasUnlock(request, env, slug, ensureDb = null) {
   return new Response(null, {
     status: 303,
     headers: {
-      Location: `/s/${slug}`,
+      Location: next || `/s/${slug}`,
       'Cache-Control': 'no-store',
       'Set-Cookie': aliasGateCookieHeader(slug, cookieValue),
     },
@@ -1346,7 +1414,9 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
       const secret = aliasGateSecret(env);
       if (!secret) fail('服务器未配置访问密码密钥（ALIAS_GATE_SECRET），暂时不能访问这个短链', 503);
       if (!await aliasGateCookieValid(request, alias, secret)) {
-        return request.method === 'HEAD' ? aliasGateHeadResponse() : aliasGatePage(alias.slug);
+        return request.method === 'HEAD'
+          ? aliasGateHeadResponse()
+          : aliasGatePage(alias.slug, { next: sanitizeAliasNext(alias.slug, url.searchParams.get('next')) });
       }
     }
 
@@ -1361,7 +1431,7 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
     const serveRewrittenHtml = async (fullObj, contentType, etag) => {
       const filename = fullObj.customMetadata?.filename || row.filename;
       const rawHtml = new TextDecoder().decode(await fullObj.arrayBuffer());
-      const rewrittenHtml = rewriteHtmlForCn(rawHtml, env);
+      const rewrittenHtml = rewriteHtmlForCn(rawHtml, env, { slug: alias.slug });
       const rewrittenBytes = new TextEncoder().encode(rewrittenHtml);
       const headers = buildCommonFileHeaders({
         contentType,

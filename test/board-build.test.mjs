@@ -32,8 +32,20 @@ test('production home preloads exclude optional features and deploys invalidate 
   }
   const metadata = await readFile(path.join(outDir, 'bilibili-metadata.html'), 'utf8');
   assert.ok(asset(metadata, 'bilibili-metadata'));
+
+  // 图墙是独立页面：脚本/样式都换成带 hash 的资源，且不把首页的懒加载模块塞进来。
+  const wallHtml = await readFile(path.join(outDir, 'wall.html'), 'utf8');
+  assert.ok(asset(wallHtml, 'wall'), 'wall page script is fingerprinted');
+  assert.ok(asset(wallHtml, 'wall-styles', 'css'), 'wall page styles are fingerprinted');
+  assert.ok(asset(wallHtml, 'style', 'css'), 'wall page reuses the shared design tokens');
+  assert.ok(first.wallPreloads.length >= 1);
+  for (const url of first.wallPreloads) {
+    assert.match(url, /^\/assets\//);
+    assert.doesNotMatch(url, /(?:reading|files-ui|agent-guide|collaboration|outcome-view)\.js/);
+  }
   await buildBoard({ sourceDir, outDir });
   assert.equal(await readFile(path.join(outDir, 'index.html'), 'utf8'), html, 'unchanged builds keep identical asset URLs');
+  assert.equal(await readFile(path.join(outDir, 'wall.html'), 'utf8'), wallHtml, 'unchanged builds keep identical wall asset URLs');
 
   await appendFile(path.join(sourceDir, 'reading.js'), '\nconsole.info("new-feature-version");\n');
   await buildBoard({ sourceDir, outDir });

@@ -1,5 +1,5 @@
 // The dashboard uses a same-origin API proxy; the API Worker enforces every role.
-import { parsePublicAliasPath, parsePublicFilePath } from "./public-file-path.js";
+import { FILE_ALIAS_SLUG_RE, parsePublicAliasPath, parsePublicFilePath } from "./public-file-path.js";
 
 const SECURITY = {
   "Content-Security-Policy": "default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: https:; media-src 'self' https:; frame-src 'self' https://www.youtube-nocookie.com https://player.bilibili.com https://www.bilibili.com",
@@ -16,6 +16,59 @@ function aliasGateCookies(header) {
     .map(part => part.trim())
     .filter(part => ALIAS_GATE_COOKIE_RE.test(part))
     .join("; ");
+}
+
+// 图墙页面是 Board 的静态构建产物（/wall.html），本身不含任何帖子内容。
+// 进页面前先用同一个 wba_<slug> Cookie 向 API 确认别名已解锁；未解锁就 302 到
+// /s/<slug>?next=... 的密码页，解锁后回到图墙。密码页与接口的门禁仍由 API 决定。
+const WALL_PAGE_RE = /^\/s\/([^/]+)\/wall\/?$/;
+
+async function serveWallPage(request, env, rawSlug, url) {
+  let slug;
+  try {
+    slug = decodeURIComponent(rawSlug);
+  } catch {
+    return null;
+  }
+  if (!FILE_ALIAS_SLUG_RE.test(slug)) return null;
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response(null, { status: 405, headers: { Allow: "GET, HEAD", "Cache-Control": "no-store" } });
+  }
+
+  const target = new URL(`/s/${slug}/wall/session`, url);
+  target.hostname = "api.internal";
+  target.protocol = "https:";
+  const gateRequest = new Request(target, { method: "GET", headers: { Accept: "application/json" } });
+  const gateCookies = aliasGateCookies(request.headers.get("Cookie"));
+  if (gateCookies) gateRequest.headers.set("Cookie", gateCookies);
+  gateRequest.headers.set("X-Whiteboard-Require-Auth", "1");
+  const gate = await env.API.fetch(gateRequest);
+
+  if (gate.status === 401) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: `/s/${slug}?next=/s/${slug}/wall`,
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+  if (gate.status !== 200) {
+    const headers = new Headers(gate.headers);
+    headers.set("Cache-Control", "no-store");
+    return new Response(gate.status === 204 ? null : gate.body, { status: gate.status, headers });
+  }
+
+  const assetRequest = new Request(new URL("/wall.html", url), {
+    method: request.method,
+    headers: { Accept: "text/html" },
+  });
+  const res = await env.ASSETS.fetch(assetRequest);
+  const headers = new Headers(res.headers);
+  for (const [name, value] of Object.entries(SECURITY)) headers.set(name, value);
+  headers.set("Cache-Control", "no-store");
+  return new Response(request.method === "HEAD" ? null : res.body, { status: res.status, headers });
 }
 
 export default {
@@ -36,6 +89,11 @@ export default {
         && url.searchParams.get("format") !== "json";
       if (!isImmutableFile) headers.set("Cache-Control", "no-store");
       return new Response(res.status === 204 || res.status === 304 ? null : res.body, { status: res.status, headers });
+    }
+    const wallPage = WALL_PAGE_RE.exec(url.pathname);
+    if (wallPage) {
+      const page = await serveWallPage(request, env, wallPage[1], url);
+      if (page) return page;
     }
     if (url.pathname === "/s" || url.pathname.startsWith("/s/")) {
       const target = new URL(request.url);

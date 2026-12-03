@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="robots" content="noindex">
+  <title>图墙 · 足迹</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/wall.css">
+  <script type="module" src="/wall.js"></script>
+</head>
+<body class="wall-body">
+  <div class="wall-shell">
+    <header class="wall-header">
+      <div class="wall-heading">
+        <span class="wall-eyebrow">图墙 · 足迹</span>
+        <h1 id="wallTitle">足迹</h1>
+      </div>
+      <button id="wallNameButton" class="wall-name-button" type="button" aria-haspopup="dialog" aria-label="修改昵称">
+        <span id="wallNameLabel" class="wall-name-label">匿名</span>
+        <span class="wall-name-edit" aria-hidden="true">修改</span>
+      </button>
+    </header>
+
+    <section id="wallGate" class="wall-gate" hidden aria-labelledby="wallGateTitle">
+      <h2 id="wallGateTitle">这个图墙需要访问密码</h2>
+      <p>输入短链密码后，就能查看和发布图文。</p>
+      <a id="wallGateLink" class="wall-primary" href="#">去输入密码</a>
+    </section>
+
+    <section id="wallComposer" class="wall-composer" aria-label="发布图文" hidden>
+      <label class="sr-only" for="wallText">写点什么</label>
+      <textarea id="wallText" class="wall-textarea" rows="3" maxlength="2000" placeholder="记录这一刻…"></textarea>
+      <div id="wallThumbs" class="wall-editor-thumbs" hidden></div>
+      <div class="wall-composer-actions">
+        <label class="wall-attach">
+          <input id="wallImageInput" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple hidden>
+          <span>添加图片</span>
+        </label>
+        <span id="wallTextCount" class="wall-count">0 / 2000</span>
+        <button id="wallPublish" class="wall-primary" type="button">发布</button>
+      </div>
+      <p id="wallComposerError" class="wall-error" role="alert" hidden></p>
+    </section>
+
+    <p id="wallStatus" class="wall-status" role="status"></p>
+    <div id="wallList" class="wall-list"></div>
+    <p id="wallEmpty" class="wall-empty" hidden>还没有人留下足迹，来发第一条吧。</p>
+    <button id="wallMore" class="wall-more" type="button" hidden>加载更多</button>
+  </div>
+
+  <div id="wallNameDialog" class="wall-dialog" role="dialog" aria-modal="true" aria-labelledby="wallNameTitle" hidden>
+    <form id="wallNameForm" class="wall-dialog-card">
+      <h2 id="wallNameTitle">留个昵称</h2>
+      <p class="wall-dialog-hint">留空就是「匿名」。昵称只保存在这台设备上，随时可以改。</p>
+      <label class="sr-only" for="wallNameInput">昵称</label>
+      <input id="wallNameInput" class="wall-textarea" type="text" maxlength="20" autocomplete="nickname" placeholder="例如：小满">
+      <div class="wall-dialog-actions">
+        <button id="wallNameAnon" class="wall-ghost" type="button">用匿名</button>
+        <button id="wallNameCancel" class="wall-ghost" type="button">稍后</button>
+        <button id="wallNameSave" class="wall-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="wallLightbox" class="wall-lightbox" role="dialog" aria-modal="true" aria-label="查看大图" hidden>
+    <button id="wallLightboxClose" class="wall-lightbox-close" type="button" aria-label="关闭大图">×</button>
+    <img id="wallLightboxImage" alt="图片">
+  </div>
+</body>
+</html>

@@ -24,10 +24,18 @@ export async function buildBoard({ sourceDir = path.join(root, 'web'), outDir = 
     metafile: true,
     legalComments: 'eof',
   };
+  const entries = {
+    'bootstrap.js': 'bootstrap',
+    'app.js': 'app',
+    'style.css': 'style',
+    // 图墙是独立页面（/s/:slug/wall），自己的脚本与样式单独打包，不影响首页首屏。
+    'wall.js': 'wall',
+    'wall.css': 'wall-styles',
+  };
   const result = await build({
     ...options,
-    entryPoints: Object.fromEntries(['bootstrap.js', 'app.js', 'style.css']
-      .map(name => [path.parse(name).name, path.join(sourceDir, name)])),
+    entryPoints: Object.fromEntries(Object.entries(entries)
+      .map(([name, out]) => [out, path.join(sourceDir, name)])),
   });
   // This helper executes as a classic script inside an opaque sandbox, where
   // ES modules would require CORS. Keep it self-contained.
@@ -41,26 +49,39 @@ export async function buildBoard({ sourceDir = path.join(root, 'web'), outDir = 
   const entry = name => Object.keys(outputs).find(output => outputs[output].entryPoint
     && path.resolve(root, outputs[output].entryPoint) === path.join(sourceDir, name));
   const assetURL = output => '/' + path.relative(outDir, path.resolve(root, output)).split(path.sep).join('/');
-  const preloads = new Set();
-  const preload = output => {
-    if (preloads.has(output)) return;
-    preloads.add(output);
-    for (const imported of outputs[output].imports) {
-      if (!imported.external && imported.kind === 'import-statement') preload(imported.path);
-    }
+  const preloadsFor = entryName => {
+    const seen = new Set();
+    const walk = output => {
+      if (seen.has(output)) return;
+      seen.add(output);
+      for (const imported of outputs[output].imports) {
+        if (!imported.external && imported.kind === 'import-statement') walk(imported.path);
+      }
+    };
+    walk(entry(entryName));
+    return [...seen];
   };
+  const preloadTags = entryName => preloadsFor(entryName)
+    .map(output => `  <link rel="modulepreload" href="${assetURL(output)}">`).join('\n');
   // Discover the home bundle and its shared imports immediately, without
   // preloading any optional feature or Markdown parser.
-  preload(entry('app.js'));
+  const preloads = preloadsFor('app.js').map(assetURL);
   const html = (await readFile(path.join(sourceDir, 'index.html'), 'utf8'))
     .replace('href="/style.css"', `href="${assetURL(entry('style.css'))}"`)
     .replace('src="/bootstrap.js"', `src="${assetURL(entry('bootstrap.js'))}"`)
-    .replace('</head>', [...preloads].map(output => `  <link rel="modulepreload" href="${assetURL(output)}">`).join('\n') + '\n</head>');
+    .replace('</head>', `${preloadTags('app.js')}\n</head>`);
   await writeFile(path.join(outDir, 'index.html'), html);
+  // 图墙页同样换成带 hash 的静态资源，构建之间可以直接长期缓存。
+  const wallHtml = (await readFile(path.join(sourceDir, 'wall.html'), 'utf8'))
+    .replace('href="/style.css"', `href="${assetURL(entry('style.css'))}"`)
+    .replace('href="/wall.css"', `href="${assetURL(entry('wall.css'))}"`)
+    .replace('src="/wall.js"', `src="${assetURL(entry('wall.js'))}"`)
+    .replace('</head>', `${preloadTags('wall.js')}\n</head>`);
+  await writeFile(path.join(outDir, 'wall.html'), wallHtml);
   const metadata = (await readFile(path.join(sourceDir, 'bilibili-metadata.html'), 'utf8'))
     .replace('src="/bilibili-metadata.js"', `src="${assetURL(entry('bilibili-metadata.js'))}"`);
   await writeFile(path.join(outDir, 'bilibili-metadata.html'), metadata);
-  return { metafile: result.metafile, preloads: [...preloads].map(assetURL) };
+  return { metafile: result.metafile, preloads, wallPreloads: preloadsFor('wall.js').map(assetURL) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

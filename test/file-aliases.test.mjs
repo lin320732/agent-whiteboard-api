@@ -11,6 +11,8 @@ import { fixture } from './helpers.mjs';
 const REPORT_HTML_CSP = "default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-popups allow-downloads allow-popups-to-escape-sandbox; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src * data: blob:; font-src * data:; media-src * data: blob:; connect-src https:; frame-src https:;";
 const SANDBOX_KEYWORDS = ['allow-scripts', 'allow-forms', 'allow-popups', 'allow-downloads', 'allow-popups-to-escape-sandbox'];
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
+// 报告页现在会追加「图墙 · 足迹」入口；本文件关注别名解析本身，比较正文时先去掉这个固定块。
+const withoutWallEntry = html => String(html).replace(/<details data-wall-entry[\s\S]*?<\/details>/, '');
 
 // 新库 schema 可以比历史迁移多列（0025 给 file_aliases 加了密码列），其余 DDL 必须原样存在。
 function schemaIncludes(schemaSql, statement) {
@@ -395,7 +397,11 @@ test('latest version resolution handles v18->v19 across/same timestamps, LIKE es
   // Resolves to v18
   let res = await worker.fetch(new Request('https://board.test/s/hengdian'), f.env, {});
   assert.equal(res.status, 200);
-  assert.equal(await res.text(), '<h1>V18</h1>');
+  assert.equal(withoutWallEntry(await res.text()), '<h1>V18</h1>');
+
+  const v18Html = await worker.fetch(new Request('https://board.test/s/hengdian'), f.env, {}).then(r => r.text());
+  assert.match(v18Html, /<a href="\/s\/hengdian\/wall" target="_blank" rel="noopener"/);
+  assert.match(v18Html, /图墙 · 足迹/);
 
   // Upload v19 and force identical created_at timestamp as v18 to verify rowid DESC ordering
   const v19 = await upload('enjoy-ai-2026-hengdian-trip-final-guide-v19.html', '<h1>V19</h1>', { scope: 'standalone', task_id: 1 });
@@ -403,14 +409,14 @@ test('latest version resolution handles v18->v19 across/same timestamps, LIKE es
 
   res = await worker.fetch(new Request('https://board.test/s/hengdian'), f.env, {});
   assert.equal(res.status, 200);
-  assert.equal(await res.text(), '<h1>V19</h1>');
+  assert.equal(withoutWallEntry(await res.text()), '<h1>V19</h1>');
   assert.ok(res.headers.get('ETag').includes(v19.id));
 
   // Upload v20 with a later timestamp
   const v20 = await upload('enjoy-ai-2026-hengdian-trip-final-guide-v20.html', '<h1>V20</h1>', { scope: 'standalone', task_id: 1 });
   f.DB.sqlite.prepare('UPDATE stored_files SET created_at=? WHERE id=?').run('2099-01-01T00:00:00.000Z', v20.id);
   res = await worker.fetch(new Request('https://board.test/s/hengdian'), f.env, {});
-  assert.equal(await res.text(), '<h1>V20</h1>');
+  assert.equal(withoutWallEntry(await res.text()), '<h1>V20</h1>');
 
   // LIKE wildcard escaping (_ and %) + prefix/suffix overlap rejection
   const wildOverlap = await upload('a_b_c.html', '<h1>OVERLAP</h1>');
@@ -427,7 +433,7 @@ test('latest version resolution handles v18->v19 across/same timestamps, LIKE es
   f.DB.sqlite.prepare('UPDATE stored_files SET created_at=? WHERE id IN (?, ?)').run('2099-12-31T00:00:00.000Z', wildOverlap.id, wildWrong.id);
   const wildRes = await worker.fetch(new Request('https://board.test/s/wild'), f.env, {});
   assert.equal(wildRes.status, 200);
-  assert.equal(await wildRes.text(), '<h1>EXACT-WILD</h1>');
+  assert.equal(withoutWallEntry(await wildRes.text()), '<h1>EXACT-WILD</h1>');
 
   // Also test % character escaping in prefix directly in DB (sanitizeFilename strips % on upload, so test LIKE guard against literal % in DB)
   const pctRow = await upload('pct-placeholder.html', '<h1>PCT-BASE</h1>');
@@ -442,7 +448,7 @@ test('latest version resolution handles v18->v19 across/same timestamps, LIKE es
   assert.equal(pctAlias.status, 201);
   const pctRes = await worker.fetch(new Request('https://board.test/s/pct'), f.env, {});
   assert.equal(pctRes.status, 200);
-  assert.equal(await pctRes.text(), '<h1>PCT-BASE</h1>');
+  assert.equal(withoutWallEntry(await pctRes.text()), '<h1>PCT-BASE</h1>');
 
   // Pinning file_id overrides dynamic prefix matching
   const pinRes = await f.request('PUT', '/api/file-aliases/hengdian', {
@@ -454,7 +460,7 @@ test('latest version resolution handles v18->v19 across/same timestamps, LIKE es
   }, f.admin);
   assert.equal(pinRes.status, 200);
   res = await worker.fetch(new Request('https://board.test/s/hengdian'), f.env, {});
-  assert.equal(await res.text(), '<h1>V18</h1>');
+  assert.equal(withoutWallEntry(await res.text()), '<h1>V18</h1>');
 
   // Deleting pinned file returns 404 (no silent fallback to v20)
   assert.equal((await f.request('DELETE', `/api/files/${v18.id}`, undefined, f.admin)).status, 200);
@@ -473,7 +479,7 @@ test('latest version resolution handles v18->v19 across/same timestamps, LIKE es
   assert.equal(unpinRes.status, 200);
   res = await worker.fetch(new Request('https://board.test/s/hengdian'), f.env, {});
   assert.equal(res.status, 200);
-  assert.equal(await res.text(), '<h1>V20</h1>');
+  assert.equal(withoutWallEntry(await res.text()), '<h1>V20</h1>');
 });
 
 test('rewriteHtmlForCn rewrites workers.dev and PUBLIC_API_ORIGIN file links and removes Google Fonts without harming other tags', () => {
