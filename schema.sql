@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS stored_files (id TEXT PRIMARY KEY, r2_key TEXT NOT NU
 CREATE INDEX IF NOT EXISTS stored_files_task ON stored_files(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS stored_files_uploader ON stored_files(uploader_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS stored_files_created ON stored_files(created_at DESC);
-CREATE TABLE IF NOT EXISTS file_aliases (slug TEXT PRIMARY KEY, file_id TEXT, filename_prefix TEXT NOT NULL DEFAULT '', filename_suffix TEXT NOT NULL DEFAULT '', task_id INTEGER, scope TEXT NOT NULL DEFAULT '', rewrite_for_cn INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS file_aliases (slug TEXT PRIMARY KEY, file_id TEXT, filename_prefix TEXT NOT NULL DEFAULT '', filename_suffix TEXT NOT NULL DEFAULT '', task_id INTEGER, scope TEXT NOT NULL DEFAULT '', rewrite_for_cn INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, password_hash TEXT NOT NULL DEFAULT '', password_salt TEXT NOT NULL DEFAULT '', password_iterations INTEGER NOT NULL DEFAULT 0, password_updated_at TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS file_aliases_updated ON file_aliases(updated_at DESC, slug ASC);
 
 -- Agent 免费与永久额度上报：agent_quotas 存每位 Agent 最新状态，agent_quota_reports 保留近 30 天上报记录。

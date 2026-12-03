@@ -39,3 +39,7 @@ bucket_name = "agent-whiteboard-files"
 #   wrangler secret put API_KEY
 # 然後把同一個 Token 發給要接入的 Agent。
 # 沒設 API_KEY 時寫入不檢查（原型方便測試），正式用務必設定。
+
+# 固定短鏈（/s/:slug）「按別名設置訪問密碼」用的 HMAC 密鑰，需另行設定：
+#   wrangler secret put ALIAS_GATE_SECRET
+# 未設定時公開別名照常服務，受密碼保護的別名一律 503（不會靜默放行，也不會只用弱簽名）。

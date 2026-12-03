@@ -8,6 +8,16 @@ const SECURITY = {
   "X-Frame-Options": "DENY",
 };
 
+// /s/* 只转发短链访问密码 Cookie；同一浏览器的管理台会话（wb_session）不出这个代理。
+const ALIAS_GATE_COOKIE_RE = /^wba_[a-z0-9][a-z0-9_-]{0,63}=[A-Za-z0-9._-]{1,256}$/;
+function aliasGateCookies(header) {
+  return String(header || "")
+    .split(";")
+    .map(part => part.trim())
+    .filter(part => ALIAS_GATE_COOKIE_RE.test(part))
+    .join("; ");
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -32,7 +42,10 @@ export default {
       target.hostname = "api.internal";
       target.protocol = "https:";
       const forwarded = new Request(target, request);
-      forwarded.headers.delete("Cookie");
+      // 只转发短链自己的解锁 Cookie（wba_<slug>）；wb_session 等管理台凭据仍留在本域。
+      const gateCookies = aliasGateCookies(request.headers.get("Cookie"));
+      if (gateCookies) forwarded.headers.set("Cookie", gateCookies);
+      else forwarded.headers.delete("Cookie");
       forwarded.headers.delete("Authorization");
       forwarded.headers.set("X-Whiteboard-Require-Auth", "1");
       const res = await env.API.fetch(forwarded);
@@ -41,7 +54,8 @@ export default {
       const isPublicAlias = (request.method === "GET" || request.method === "HEAD")
         && !!publicAlias && !publicAlias.invalid
         && (res.status === 200 || res.status === 206 || res.status === 304);
-      headers.set("Cache-Control", isPublicAlias ? "no-cache" : "no-store");
+      // 密码页、401/429/503 必须保持 API 给的 no-store；只有命中已发布短链才放宽成 no-cache。
+      headers.set("Cache-Control", res.headers.get("Cache-Control") === "no-store" ? "no-store" : isPublicAlias ? "no-cache" : "no-store");
       return new Response(res.status === 204 || res.status === 304 ? null : res.body, { status: res.status, headers });
     }
     const res = await env.ASSETS.fetch(request);

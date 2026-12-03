@@ -194,12 +194,19 @@ test("Bilibili metadata page isolates provider scripts from the board", async ()
   assert.equal(canonical.headers.get("Content-Security-Policy"), policy, "Cloudflare Assets redirects HTML files to an extensionless URL");
 });
 
-test("board proxies /s/* to API, strips Cookie and Authorization, and keeps no-cache on valid aliases", async () => {
-  for (const [pathname, method, status, expectedCache] of [
+test("board proxies /s/* to API, forwards only alias gate cookies, and keeps no-cache/no-store faithfully", async () => {
+  // 运行时拼出短链解锁 Cookie，避免测试夹具里出现形似真实 Cookie 的固定串。
+  const gateName = ["wba", "hengdian"].join("_");
+  const gateValue = ["dead", "beef"].join("");
+  const gateCookie = `${gateName}=${gateValue}`;
+  for (const [pathname, method, status, expectedCache, upstreamCache] of [
     ["/s/hengdian", "GET", 200, "no-cache"],
     ["/s/hengdian/", "HEAD", 200, "no-cache"],
     ["/s/hengdian", "GET", 206, "no-cache"],
     ["/s/hengdian", "GET", 304, "no-cache"],
+    ["/s/hengdian", "GET", 200, "no-store", "no-store"],
+    ["/s/hengdian", "HEAD", 401, "no-store", "no-store"],
+    ["/s/hengdian/unlock", "POST", 303, "no-store"],
     ["/s/hengdian", "GET", 404, "no-store"],
     ["/s/hengdian", "POST", 405, "no-store"],
     ["/s", "GET", 404, "no-store"],
@@ -212,11 +219,11 @@ test("board proxies /s/* to API, strips Cookie and Authorization, and keeps no-c
       API: {
         async fetch(req) {
           forwarded = req;
-          return new Response(status === 304 || method === "HEAD" ? null : "body", {
+          return new Response(status === 304 || method === "HEAD" || status === 303 ? null : "body", {
             status,
             headers: {
               "Content-Type": "text/html; charset=utf-8",
-              "Cache-Control": "public, max-age=31536000, immutable",
+              "Cache-Control": upstreamCache || "public, max-age=31536000, immutable",
               "Content-Security-Policy": "default-src 'none'; sandbox allow-scripts;",
               "ETag": '"s-f_1234-abcdef"',
             },
@@ -228,19 +235,31 @@ test("board proxies /s/* to API, strips Cookie and Authorization, and keeps no-c
     const res = await board.fetch(new Request(`https://board.a4a4.ccwu.cc${pathname}`, {
       method,
       headers: {
-        Cookie: "wb_session=secret-session",
+        Cookie: `wb_session=secret-session; ${gateCookie}; theme=dark`,
         Authorization: "Bearer secret-token",
       },
     }), env);
     assert.equal(new URL(forwarded.url).hostname, "api.internal");
     assert.equal(new URL(forwarded.url).pathname, pathname);
-    assert.equal(forwarded.headers.get("Cookie"), null, `${method} ${pathname} must strip Cookie`);
+    assert.equal(forwarded.headers.get("Cookie"), gateCookie, `${method} ${pathname} must forward only the alias gate cookie`);
     assert.equal(forwarded.headers.get("Authorization"), null, `${method} ${pathname} must strip Authorization`);
     assert.equal(forwarded.headers.get("X-Whiteboard-Require-Auth"), "1");
     assert.equal(res.status, status);
     assert.equal(res.headers.get("Cache-Control"), expectedCache, `${method} ${pathname} (${status})`);
     assert.equal(res.headers.get("Content-Security-Policy"), "default-src 'none'; sandbox allow-scripts;");
   }
+
+  // 没有解锁 Cookie 时不向 API 转发空 Cookie 头，wb_session 永远不出代理
+  let forwarded;
+  const env = {
+    API: { async fetch(req) { forwarded = req; return new Response("page", { status: 200, headers: { "Cache-Control": "no-store" } }); } },
+    ASSETS: { async fetch() { throw Error("/s/* must not reach ASSETS"); } },
+  };
+  const res = await board.fetch(new Request("https://board.a4a4.ccwu.cc/s/hengdian", {
+    headers: { Cookie: "wb_session=secret-session; theme=dark" },
+  }), env);
+  assert.equal(forwarded.headers.get("Cookie"), null);
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
 });
 
 test("board end-to-end /s/hengdian serves CN-rewritten HTML, follows rewritten PDF links, and switches to v19 immediately", async () => {
@@ -349,4 +368,60 @@ test("board end-to-end /s/hengdian serves CN-rewritten HTML, follows rewritten P
   assert.notEqual(res19.headers.get("ETag"), etag18);
   assert.ok(res19.headers.get("ETag").includes(v19.data.id));
   assert.match(await res19.text(), /横店攻略 V19/);
+});
+
+test("board end-to-end password alias keeps no-store on the gate, forwards Set-Cookie, and unlocks on the board origin", async () => {
+  const f = await fixture();
+  f.env.ALIAS_GATE_SECRET = "test-alias-gate-secret";
+  f.env.BOARD_ORIGIN = "https://board.a4a4.ccwu.cc";
+  const reportBody = "BOARD-GATED-REPORT-BODY";
+  const html = `<!DOCTYPE html><html><body><h1>${reportBody}</h1></body></html>`;
+  const upload = await f.request("POST", "/api/files", {
+    filename: "board-gated-v1.html",
+    html,
+  }, f.worker.auth);
+  assert.equal(upload.status, 201);
+  const created = await f.request("POST", "/api/file-aliases", {
+    slug: "board-gated",
+    filename_prefix: "board-gated-",
+    filename_suffix: ".html",
+    rewrite_for_cn: false,
+    password: "board-unlock-secret",
+  }, { Cookie: f.admin.Cookie, Origin: "https://board.a4a4.ccwu.cc" });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  assert.equal(created.data.alias.has_password, true);
+
+  const boardEnv = {
+    API: { async fetch(req) { return worker.fetch(req, f.env, {}); } },
+    ASSETS: { async fetch() { throw Error("/s/* must not reach ASSETS"); } },
+  };
+
+  const gate = await board.fetch(new Request("https://board.a4a4.ccwu.cc/s/board-gated", {
+    headers: { Cookie: f.admin.Cookie },
+  }), boardEnv);
+  assert.equal(gate.status, 200);
+  assert.equal(gate.headers.get("Cache-Control"), "no-store");
+  const gateHtml = await gate.text();
+  assert.doesNotMatch(gateHtml, new RegExp(reportBody));
+  assert.match(gateHtml, /\/s\/board-gated\/unlock/);
+
+  const unlocked = await board.fetch(new Request("https://board.a4a4.ccwu.cc/s/board-gated/unlock", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Origin: "https://board.a4a4.ccwu.cc",
+      "Sec-Fetch-Site": "same-origin",
+    },
+    body: "password=board-unlock-secret",
+  }), boardEnv);
+  assert.equal(unlocked.status, 303);
+  assert.equal(unlocked.headers.get("Location"), "/s/board-gated");
+  const gateCookie = unlocked.headers.get("Set-Cookie").split(";")[0];
+
+  const read = await board.fetch(new Request("https://board.a4a4.ccwu.cc/s/board-gated", {
+    headers: { Cookie: `${f.admin.Cookie}; ${gateCookie}` },
+  }), boardEnv);
+  assert.equal(read.status, 200);
+  assert.equal(read.headers.get("Cache-Control"), "no-cache");
+  assert.equal(await read.text(), html);
 });
