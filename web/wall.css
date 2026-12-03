@@ -170,9 +170,13 @@
 
 .wall-editor-thumbs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
+
+/* 与帖子同一套列数：1 张大图、2 张两列、3 张一行、4 张 2×2、5–9 张三列。 */
+.wall-editor-cols-1 { grid-template-columns: 1fr; }
+.wall-editor-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.wall-editor-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 .wall-editor-thumb {
   position: relative;
@@ -189,6 +193,25 @@
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+/* 单张时按大图预览：占满整行、高度限幅、完整显示不裁切。 */
+.wall-editor-cols-1 .wall-editor-thumb {
+  aspect-ratio: auto;
+  min-height: 160px;
+  max-height: 240px;
+}
+
+.wall-editor-cols-1 .wall-editor-thumb img {
+  height: auto;
+  max-height: 240px;
+  object-fit: contain;
+  background: var(--surface-soft);
+}
+
+.wall-editor-cols-1 .wall-thumb-placeholder {
+  position: absolute;
+  inset: 0;
 }
 
 .wall-editor-thumb.is-error { border-color: var(--danger-border); background: var(--danger-soft); }

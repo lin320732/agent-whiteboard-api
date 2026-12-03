@@ -50,11 +50,20 @@ export function normalizeNickname(value, max = WALL_MAX_NAME) {
 
 // 朋友圈式九宫格：1 张大图、2 张两列、3 张一行、4 张 2×2、5–9 张铺满三列。
 // 每格在 wall.css 里固定 1:1，因此最后一行的孤图（5、7、8 张）仍保持正方形，不会被拉宽变形。
-export function imageGridClass(count) {
+function imageColumns(count) {
   const total = Math.max(0, Number(count) || 0);
-  if (total <= 1) return 'wall-grid wall-grid-1';
-  if (total === 2 || total === 4) return 'wall-grid wall-grid-2';
-  return 'wall-grid wall-grid-3';
+  if (total <= 1) return 1;
+  if (total === 2 || total === 4) return 2;
+  return 3;
+}
+
+export function imageGridClass(count) {
+  return `wall-grid wall-grid-${imageColumns(count)}`;
+}
+
+// 编辑器预览沿用同一套列数，1 张时也按大图占位，和帖子里的排版保持一致。
+export function editorGridClass(count) {
+  return `wall-editor-thumbs wall-editor-cols-${imageColumns(count)}`;
 }
 
 // 选图时按剩余名额裁剪：超出上限的文件直接不进入编辑器，并给出一句明确提示。
@@ -81,6 +90,22 @@ function renderImages(images) {
     + '</button>'
   )).join('');
   return `<div class="${imageGridClass(safe.length)}">${items}</div>`;
+}
+
+// 编辑器缩略图：列数与帖子同一套（见 editorGridClass），1 张时按大图预览。
+// 不做 blob: 本地预览：Board 的 CSP 只放行 'self'、data: 与 https:；
+// 上传成功后直接用 /api/files 的能力地址当缩略图。
+export function renderEditorThumbs(pending, labelFor = () => '') {
+  return (Array.isArray(pending) ? pending : []).map((item, index) => {
+    const thumb = safeImageUrl(item?.url);
+    const preview = thumb
+      ? `<img src="${thumb}" alt=""${item?.uploading ? ' class="wall-thumb-loading"' : ''}>`
+      : '<span class="wall-thumb-placeholder" aria-hidden="true"></span>';
+    return `<div class="wall-editor-thumb${item?.error ? ' is-error' : ''}">`
+      + `${preview}<span class="wall-thumb-state">${escapeHtml(labelFor(item, index))}</span>`
+      + `<button type="button" class="wall-thumb-remove" data-remove-image="${index}" aria-label="移除这张图片">×</button>`
+      + '</div>';
+  }).join('');
 }
 
 // 谁能删：帖子自带的 can_delete（服务端按作者令牌或管理员会话判断）、本机存着的作者令牌，

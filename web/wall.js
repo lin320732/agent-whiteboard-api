@@ -7,8 +7,10 @@ import {
   canDeletePost,
   clampText,
   displayName,
+  editorGridClass,
   normalizeNickname,
   planImageSelection,
+  renderEditorThumbs,
   renderPost,
   safeImageUrl,
 } from './wall-view.js';
@@ -271,19 +273,11 @@ export function startWallPage() {
 
   function renderPending() {
     els.thumbs.hidden = state.pending.length === 0;
-    els.thumbs.innerHTML = state.pending.map((item, index) => {
-      const label = item.uploading ? '上传中…' : item.error ? '上传失败' : formatBytes(item.size);
-      // 不做 blob: 本地预览：Board 的 CSP 只放行 'self'、data: 与 https:；
-      // 上传成功后直接用 /api/files 的能力地址当缩略图。
-      const thumb = safeImageUrl(item.url);
-      const preview = thumb
-        ? `<img src="${thumb}" alt="" ${item.uploading ? 'class="wall-thumb-loading"' : ''}>`
-        : '<span class="wall-thumb-placeholder" aria-hidden="true"></span>';
-      return `<div class="wall-editor-thumb${item.error ? ' is-error' : ''}">`
-        + `${preview}<span class="wall-thumb-state">${label}</span>`
-        + `<button type="button" class="wall-thumb-remove" data-remove-image="${index}" aria-label="移除这张图片">×</button>`
-        + '</div>';
-    }).join('');
+    // 缩略图与帖子同一套列数：1 张是大图，2 张两列，4 张 2×2，其余三列。
+    els.thumbs.className = editorGridClass(state.pending.length);
+    els.thumbs.innerHTML = renderEditorThumbs(state.pending, item => (
+      item.uploading ? '上传中…' : item.error ? '上传失败' : formatBytes(item.size)
+    ));
     syncAttachState();
   }
 

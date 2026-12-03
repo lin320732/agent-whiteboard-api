@@ -6,11 +6,13 @@ import {
   canDeletePost,
   clampText,
   displayName,
+  editorGridClass,
   escapeHtml,
   imageGridClass,
   normalizeNickname,
   planImageSelection,
   relativeTime,
+  renderEditorThumbs,
   renderPost,
   renderPosts,
   safeImageUrl,
@@ -128,6 +130,34 @@ test('nine-grid renders 1 big image, 4 in 2×2 and 9 filling three columns', () 
   assert.equal((nine.match(/loading="lazy"/g) || []).length, 9);
 });
 
+test('editor preview mirrors the post grid: one big image and four as 2×2', () => {
+  const pending = count => Array.from({ length: count }, (_, index) => {
+    const id = `f_${String(index).padStart(16, '0')}`;
+    return { uploading: false, error: false, size: 2048, name: `p${index}.png`, url: `/api/files/${id}/p${index}.png` };
+  });
+  const label = () => '2 KB';
+
+  assert.equal(editorGridClass(0), 'wall-editor-thumbs wall-editor-cols-1');
+  assert.equal(editorGridClass(1), 'wall-editor-thumbs wall-editor-cols-1', '1 张走大图占位');
+  assert.equal(editorGridClass(4), 'wall-editor-thumbs wall-editor-cols-2', '4 张排成 2×2');
+  assert.equal(editorGridClass(9), 'wall-editor-thumbs wall-editor-cols-3');
+
+  const one = renderEditorThumbs(pending(1), label);
+  assert.equal((one.match(/class="wall-editor-thumb"/g) || []).length, 1);
+  assert.match(one, /data-remove-image="0"/);
+  assert.match(one, /wall-thumb-state">2 KB</);
+
+  const four = renderEditorThumbs(pending(4), label);
+  assert.equal((four.match(/class="wall-editor-thumb"/g) || []).length, 4);
+  assert.deepEqual([...four.matchAll(/data-remove-image="(\d+)"/g)].map(match => match[1]), ['0', '1', '2', '3']);
+
+  // 还在上传的图没有能力地址：只出占位块，不把非法地址塞进 src
+  const uploading = renderEditorThumbs([{ uploading: true, size: 1, url: 'blob:http://localhost/x' }], () => '上传中…');
+  assert.doesNotMatch(uploading, /<img/);
+  assert.match(uploading, /wall-thumb-placeholder/);
+  assert.match(uploading, /wall-thumb-state">上传中…</);
+});
+
 test('wall CSS keeps every grid cell square and inside a 390px viewport', () => {
   const css = readFileSync(new URL('../web/wall.css', import.meta.url), 'utf8');
   assert.match(css, /\.wall-grid-2 \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
@@ -137,6 +167,15 @@ test('wall CSS keeps every grid cell square and inside a 390px viewport', () => 
   assert.match(thumb, /min-width: 0/, '窄屏下不撑出横向滚动');
   const editor = (css.match(/(?:^|\n)\.wall-editor-thumb \{[^}]*\}/) || [''])[0];
   assert.match(editor, /aspect-ratio: 1/, '编辑器缩略图同样方正');
+
+  // 编辑器不再写死三列：列数由 editorGridClass 决定，1 张不压成正方形小图
+  const editorBase = (css.match(/(?:^|\n)\.wall-editor-thumbs \{[^}]*\}/) || [''])[0];
+  assert.doesNotMatch(editorBase, /grid-template-columns/);
+  assert.match(css, /\.wall-editor-cols-2 \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
+  assert.match(css, /\.wall-editor-cols-3 \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); \}/);
+  const editorSingle = (css.match(/(?:^|\n)\.wall-editor-cols-1 \.wall-editor-thumb \{[^}]*\}/) || [''])[0];
+  assert.match(editorSingle, /aspect-ratio: auto/, '1 张时按大图展示，不裁成 1:1');
+  assert.match(editorSingle, /min-height: 160px/);
 });
 
 test('image selection stops at 9 and explains why', () => {
