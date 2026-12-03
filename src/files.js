@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS stored_files (id TEXT PRIMARY KEY, r2_key TEXT NOT NU
 CREATE INDEX IF NOT EXISTS stored_files_task ON stored_files(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS stored_files_uploader ON stored_files(uploader_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS stored_files_created ON stored_files(created_at DESC);
-CREATE TABLE IF NOT EXISTS file_aliases (slug TEXT PRIMARY KEY, file_id TEXT, filename_prefix TEXT NOT NULL DEFAULT '', filename_suffix TEXT NOT NULL DEFAULT '', task_id INTEGER, scope TEXT NOT NULL DEFAULT '', rewrite_for_cn INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS file_aliases (slug TEXT PRIMARY KEY, file_id TEXT, filename_prefix TEXT NOT NULL DEFAULT '', filename_suffix TEXT NOT NULL DEFAULT '', task_id INTEGER, scope TEXT NOT NULL DEFAULT '', rewrite_for_cn INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, password_hash TEXT NOT NULL DEFAULT '', password_salt TEXT NOT NULL DEFAULT '', password_iterations INTEGER NOT NULL DEFAULT 0, password_updated_at TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS file_aliases_updated ON file_aliases(updated_at DESC, slug ASC);
 `;
 
@@ -771,6 +771,8 @@ function formatAlias(row, requestUrl, env, resolved = null) {
     task_id: row.task_id ?? null,
     scope: row.scope || '',
     rewrite_for_cn: Boolean(row.rewrite_for_cn),
+    // 只回「是否已设密码」；password_hash / password_salt / 迭代次数一律不出管理接口。
+    has_password: Boolean(row.password_hash),
     created_by: row.created_by,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -785,6 +787,283 @@ function formatAlias(row, requestUrl, env, resolved = null) {
       url: buildFileUrl(requestUrl, resolved.id, resolved.filename, env),
     } : null,
   };
+}
+
+// ---- 固定短链访问密码（/s/:slug 门禁） ----
+// 密码只保存 PBKDF2-SHA256 验证值（每别名随机盐、150000 次迭代）；明文密码不进数据库、
+// 不进日志、不进错误信息，也不由任何管理接口回传。解锁 Cookie 是用 ALIAS_GATE_SECRET 作
+// 密钥的 HMAC-SHA256（消息 = slug + 当前密码验证值），因此改密码后旧 Cookie 自动失效。
+const ALIAS_PASSWORD_MIN_CHARS = 6;
+const ALIAS_PASSWORD_MAX_CHARS = 256;
+const ALIAS_PASSWORD_ITERATIONS = 150000;
+const ALIAS_GATE_COOKIE_PREFIX = 'wba_';
+const ALIAS_GATE_COOKIE_MAX_AGE = 2592000;
+const ALIAS_GATE_FAIL_LIMIT = 5;
+const ALIAS_GATE_LOCK_MS = 60 * 1000;
+const ALIAS_GATE_BODY_MAX_BYTES = 4096;
+const ALIAS_GATE_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'";
+const ALIAS_UNLOCK_PATH_RE = /^\/s\/([^/]+)\/unlock\/?$/;
+// best-effort 限速：isolate 内存级，重启即清零，只用来挡住同一 IP 对同一 slug 的连续试密码。
+const gateFailures = new Map();
+
+function bytesToHex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+function constantTimeEqualHex(left, right) {
+  const a = String(left || '');
+  const b = String(right || '');
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function deriveAliasPasswordHash(password, saltHex, iterations) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: hexToBytes(saltHex), iterations },
+    key,
+    256,
+  );
+  return bytesToHex(new Uint8Array(bits));
+}
+
+function aliasGateSecret(env) {
+  return String(env?.ALIAS_GATE_SECRET || '').trim();
+}
+
+function parseAliasPasswordChange(body) {
+  const clearFlag = body.clear_password;
+  if (clearFlag !== undefined && clearFlag !== true && clearFlag !== false) fail('clear_password 须为布尔值', 400);
+  const wantsClear = clearFlag === true;
+  if (body.password === undefined) return wantsClear ? { mode: 'clear' } : { mode: 'keep' };
+  if (typeof body.password !== 'string') fail('password 须为字符串', 400);
+  if (wantsClear) fail('password 与 clear_password 不能同时设置', 400);
+  if (body.password === '') return { mode: 'clear' };
+  if (body.password.includes('\u0000')) fail('password 不能包含空字符', 400);
+  const length = [...body.password].length;
+  if (length < ALIAS_PASSWORD_MIN_CHARS) fail(`password 至少 ${ALIAS_PASSWORD_MIN_CHARS} 个字符`, 400);
+  if (length > ALIAS_PASSWORD_MAX_CHARS) fail(`password 不能超过 ${ALIAS_PASSWORD_MAX_CHARS} 个字符`, 400);
+  return { mode: 'set', password: body.password };
+}
+
+// 校验通过后才做 PBKDF2，避免无效请求白跑 150000 次迭代；返回值不含明文密码。
+async function resolveAliasPasswordChange(env, change, now) {
+  if (change.mode !== 'set') return change;
+  if (!aliasGateSecret(env)) fail('服务器未配置访问密码密钥（ALIAS_GATE_SECRET），暂时不能设置访问密码', 503);
+  const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  return {
+    mode: 'set',
+    record: {
+      password_hash: await deriveAliasPasswordHash(change.password, salt, ALIAS_PASSWORD_ITERATIONS),
+      password_salt: salt,
+      password_iterations: ALIAS_PASSWORD_ITERATIONS,
+      password_updated_at: now,
+    },
+  };
+}
+
+function readCookieValue(request, name) {
+  for (const part of String(request.headers.get('Cookie') || '').split(';')) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq > 0 && trimmed.slice(0, eq) === name) return trimmed.slice(eq + 1);
+  }
+  return null;
+}
+
+async function aliasGateCookieValue(secret, slug, passwordHash) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${slug}\u0000${passwordHash}`));
+  return bytesToHex(new Uint8Array(signature));
+}
+
+async function aliasGateCookieValid(request, alias, secret) {
+  if (!alias.password_hash) return true;
+  const raw = readCookieValue(request, `${ALIAS_GATE_COOKIE_PREFIX}${alias.slug}`);
+  if (!raw || !/^[a-f0-9]{64}$/.test(raw)) return false;
+  return constantTimeEqualHex(raw, await aliasGateCookieValue(secret, alias.slug, alias.password_hash));
+}
+
+function aliasGateCookieHeader(slug, value) {
+  return `${ALIAS_GATE_COOKIE_PREFIX}${slug}=${value}; Path=/s/${slug}; Max-Age=${ALIAS_GATE_COOKIE_MAX_AGE}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function escapeHtmlText(value) {
+  return String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+}
+
+// 密码页只有标题、一个密码输入框和提交按钮：不引用报告资源、不夹带任何正文片段。
+function aliasGatePage(slug, { status = 200, message = '' } = {}) {
+  const action = `/s/${encodeURIComponent(slug)}/unlock`;
+  const errorBlock = message ? `<p class="error" role="alert">${escapeHtmlText(message)}</p>` : '';
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>需要访问密码</title>
+<style>
+:root { color-scheme: light; }
+body { margin: 0; min-height: 100vh; box-sizing: border-box; display: flex; align-items: center; justify-content: center; padding: 24px; font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; background: #f6f7f9; color: #1f2329; }
+main { box-sizing: border-box; width: 100%; max-width: 360px; display: grid; gap: 14px; padding: 24px; border-radius: 12px; background: #fff; box-shadow: 0 6px 24px rgba(21, 25, 34, .08); }
+h1 { margin: 0; font-size: 17px; }
+form { display: grid; gap: 10px; }
+label { font-size: 13px; color: #5a6472; }
+input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #d5d9e0; border-radius: 8px; font: inherit; }
+input:focus { outline: 2px solid #2f6fed; outline-offset: 1px; }
+button { padding: 10px 14px; border: 0; border-radius: 8px; background: #2f6fed; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+button:hover { background: #255bd0; }
+.error { margin: 0; color: #c0262d; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+<h1>此报告需要访问密码</h1>
+${errorBlock}
+<form method="post" action="${action}">
+<label for="aliasPassword">访问密码</label>
+<input id="aliasPassword" name="password" type="password" autocomplete="current-password" maxlength="${ALIAS_PASSWORD_MAX_CHARS}" required autofocus>
+<button type="submit">进入报告</button>
+</form>
+</main>
+</body>
+</html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': ALIAS_GATE_PAGE_CSP,
+    },
+  });
+}
+
+// HEAD 无法呈现密码表单：用 401 表明「需要凭据」，并且不返回 Content-Type / Content-Length /
+// ETag，连受保护报告的正文长度也不透露，避免它看起来像可匿名 HEAD 的资源。
+function aliasGateHeadResponse() {
+  return new Response(null, {
+    status: 401,
+    headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+  });
+}
+
+function aliasGateFailureKey(request, slug) {
+  const ip = String(request.headers.get('CF-Connecting-IP') || '').trim() || 'unknown';
+  return `${ip}\n${slug}`;
+}
+
+function aliasGateRetryAfter(key, now = Date.now()) {
+  const entry = gateFailures.get(key);
+  if (!entry?.lockedUntil) return 0;
+  if (now >= entry.lockedUntil) {
+    gateFailures.delete(key);
+    return 0;
+  }
+  return Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000));
+}
+
+function recordAliasGateFailure(key, now = Date.now()) {
+  if (gateFailures.size > 2000) gateFailures.clear();
+  let entry = gateFailures.get(key);
+  if (!entry || (entry.lockedUntil && now >= entry.lockedUntil)) entry = { failures: 0, lockedUntil: 0 };
+  entry.failures += 1;
+  if (entry.failures >= ALIAS_GATE_FAIL_LIMIT) entry.lockedUntil = now + ALIAS_GATE_LOCK_MS;
+  gateFailures.set(key, entry);
+}
+
+function aliasGateOriginAllowed(request, env, url) {
+  const site = String(request.headers.get('Sec-Fetch-Site') || '').trim().toLowerCase();
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  const rawOrigin = request.headers.get('Origin');
+  if (!rawOrigin) return true; // 非浏览器客户端不带 Origin，按「空」放行
+  const normalize = value => { try { return new URL(value).origin; } catch { return ''; } };
+  const origin = normalize(rawOrigin);
+  if (!origin || origin === 'null') return false;
+  const allowed = new Set([url.origin]);
+  for (const candidate of [env?.BOARD_ORIGIN, env?.PUBLIC_API_ORIGIN]) {
+    const trimmed = String(candidate || '').trim();
+    if (trimmed) {
+      const normalized = normalize(trimmed);
+      if (normalized) allowed.add(normalized);
+    }
+  }
+  return allowed.has(origin);
+}
+
+function parseAliasUnlockPath(path) {
+  const match = ALIAS_UNLOCK_PATH_RE.exec(String(path || ''));
+  if (!match) return null;
+  return parsePublicAliasPath(`/s/${match[1]}`);
+}
+
+function aliasRedirectResponse(slug) {
+  return new Response(null, {
+    status: 303,
+    headers: { Location: `/s/${slug}`, 'Cache-Control': 'no-store' },
+  });
+}
+
+async function serveAliasUnlock(request, env, url, slug, ensureDb = null) {
+  if (!aliasGateOriginAllowed(request, env, url)) fail('来源不符', 403);
+  const failureKey = aliasGateFailureKey(request, slug);
+  const retryAfter = aliasGateRetryAfter(failureKey);
+  if (retryAfter) {
+    const res = errorResponse(new FileError('密码尝试次数过多，请稍后再试', 429));
+    res.headers.set('Retry-After', String(retryAfter));
+    return res;
+  }
+
+  if (!env.DB || !env.FILES) fail('存储服务未配置', 503);
+  if (ensureDb && !await ensureDb()) fail('D1 暫時不可用，請稍後再試', 503);
+
+  const alias = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
+  if (!alias) fail('短链别名不存在', 404);
+  if (!alias.password_hash) return aliasRedirectResponse(slug);
+
+  const secret = aliasGateSecret(env);
+  if (!secret) fail('服务器未配置访问密码密钥（ALIAS_GATE_SECRET），暂时不能访问这个短链', 503);
+
+  const salt = String(alias.password_salt || '');
+  const iterations = Number(alias.password_iterations);
+  if (!salt || !Number.isSafeInteger(iterations) || iterations < 1 || iterations > 1000000) {
+    fail('短链访问密码配置异常，请联系管理员', 503);
+  }
+
+  const contentType = String(request.headers.get('Content-Type') || '').toLowerCase();
+  if (contentType && !contentType.startsWith('application/x-www-form-urlencoded')) {
+    fail('解锁请求须使用表单提交', 415);
+  }
+  const rawBody = await request.text();
+  if (new TextEncoder().encode(rawBody).byteLength > ALIAS_GATE_BODY_MAX_BYTES) fail('请求内容过大', 413);
+  const password = new URLSearchParams(rawBody).get('password') || '';
+
+  const actual = await deriveAliasPasswordHash(password, salt, iterations);
+  if (!constantTimeEqualHex(actual, String(alias.password_hash))) {
+    recordAliasGateFailure(failureKey);
+    return aliasGatePage(slug, { status: 401, message: '密码不正确，请重试' });
+  }
+
+  gateFailures.delete(failureKey);
+  const cookieValue = await aliasGateCookieValue(secret, slug, alias.password_hash);
+  return new Response(null, {
+    status: 303,
+    headers: {
+      Location: `/s/${slug}`,
+      'Cache-Control': 'no-store',
+      'Set-Cookie': aliasGateCookieHeader(slug, cookieValue),
+    },
+  });
 }
 
 const FILE_ID_RE = /^f_[A-Za-z0-9_-]{16,}$/;
@@ -862,6 +1141,8 @@ async function parseAliasPayload(db, body, slugFromPath = null) {
     task_id: taskId,
     scope,
     rewrite_for_cn: rewriteForCn,
+    // 只保存「保留 / 设置 / 清除」意图；明文密码在 serve 前一刻才做 PBKDF2，之后立即丢弃。
+    password: parseAliasPasswordChange(body),
   };
 }
 
@@ -1040,12 +1321,23 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
   if (path !== '/s' && !path.startsWith('/s/')) return null;
   try {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+    const url = new URL(request.url);
+    if (request.method === 'POST') {
+      // 唯一允许的公开 POST 是密码页提交；其余 /s/* 写方法保持原来的 405。
+      const unlock = parseAliasUnlockPath(path);
+      if (!unlock) {
+        const res = errorResponse(new FileError('不支持此方法', 405));
+        res.headers.set('Allow', 'GET, HEAD, OPTIONS');
+        return res;
+      }
+      if (unlock.invalid) fail('短链别名不存在', 404);
+      return await serveAliasUnlock(request, env, url, unlock.slug, ensureDb);
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       const res = errorResponse(new FileError('不支持此方法', 405));
       res.headers.set('Allow', 'GET, HEAD, OPTIONS');
       return res;
     }
-    const url = new URL(request.url);
     const parsed = parsePublicAliasPath(url.pathname);
     if (!parsed || parsed.invalid) fail('短链别名不存在', 404);
     if (!env.DB || !env.FILES) fail('存储服务未配置', 503);
@@ -1053,6 +1345,16 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
 
     const alias = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(parsed.slug).first();
     if (!alias) fail('短链别名不存在', 404);
+
+    // 门禁在读 R2、解析目标文件之前完成：未带有效 Cookie 的请求既拿不到正文，
+    // 也不会因为目标文件是否存在而多泄露一点状态。
+    if (alias.password_hash) {
+      const secret = aliasGateSecret(env);
+      if (!secret) fail('服务器未配置访问密码密钥（ALIAS_GATE_SECRET），暂时不能访问这个短链', 503);
+      if (!await aliasGateCookieValid(request, alias, secret)) {
+        return request.method === 'HEAD' ? aliasGateHeadResponse() : aliasGatePage(alias.slug);
+      }
+    }
 
     const row = await resolveAliasFile(env.DB, alias);
     if (!row) fail('短链目标档案不存在', 404);
@@ -1182,6 +1484,38 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
   }
 }
 
+// 别名写入（POST upsert / PUT）共用：password 省略=保留现有密码，''/clear_password=清除，
+// 非空字符串=设新密码（PBKDF2 验证值，明文用后即丢）。
+async function saveAliasRecord(env, spec, principalId, now) {
+  const existing = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(spec.slug).first();
+  const password = await resolveAliasPasswordChange(env, spec.password, now);
+  const target = [spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn];
+  if (existing) {
+    if (password.mode === 'set') {
+      await env.DB.prepare(
+        'UPDATE file_aliases SET file_id=?, filename_prefix=?, filename_suffix=?, task_id=?, scope=?, rewrite_for_cn=?, password_hash=?, password_salt=?, password_iterations=?, password_updated_at=?, updated_at=? WHERE slug=?'
+      ).bind(...target, password.record.password_hash, password.record.password_salt, password.record.password_iterations, password.record.password_updated_at, now, spec.slug).run();
+    } else if (password.mode === 'clear') {
+      await env.DB.prepare(
+        "UPDATE file_aliases SET file_id=?, filename_prefix=?, filename_suffix=?, task_id=?, scope=?, rewrite_for_cn=?, password_hash='', password_salt='', password_iterations=0, password_updated_at='', updated_at=? WHERE slug=?"
+      ).bind(...target, now, spec.slug).run();
+    } else {
+      await env.DB.prepare(
+        'UPDATE file_aliases SET file_id=?, filename_prefix=?, filename_suffix=?, task_id=?, scope=?, rewrite_for_cn=?, updated_at=? WHERE slug=?'
+      ).bind(...target, now, spec.slug).run();
+    }
+  } else if (password.mode === 'set') {
+    await env.DB.prepare(
+      'INSERT INTO file_aliases (slug, file_id, filename_prefix, filename_suffix, task_id, scope, rewrite_for_cn, password_hash, password_salt, password_iterations, password_updated_at, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(spec.slug, ...target, password.record.password_hash, password.record.password_salt, password.record.password_iterations, password.record.password_updated_at, principalId, now, now).run();
+  } else {
+    await env.DB.prepare(
+      'INSERT INTO file_aliases (slug, file_id, filename_prefix, filename_suffix, task_id, scope, rewrite_for_cn, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(spec.slug, ...target, principalId, now, now).run();
+  }
+  return Boolean(existing);
+}
+
 export async function fileAliasesRoute(request, env, principal, path) {
   const isRoot = path === '/api/file-aliases';
   const slugMatch = !isRoot ? path.match(/^\/api\/file-aliases\/([^/]+)$/) : null;
@@ -1209,19 +1543,10 @@ export async function fileAliasesRoute(request, env, principal, path) {
       const body = await request.json().catch(() => null);
       const spec = await parseAliasPayload(env.DB, body);
       const now = new Date().toISOString();
-      const existing = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(spec.slug).first();
-      if (existing) {
-        await env.DB.prepare(
-          'UPDATE file_aliases SET file_id=?, filename_prefix=?, filename_suffix=?, task_id=?, scope=?, rewrite_for_cn=?, updated_at=? WHERE slug=?'
-        ).bind(spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn, now, spec.slug).run();
-      } else {
-        await env.DB.prepare(
-          'INSERT INTO file_aliases (slug, file_id, filename_prefix, filename_suffix, task_id, scope, rewrite_for_cn, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        ).bind(spec.slug, spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn, principal.id, now, now).run();
-      }
+      const existed = await saveAliasRecord(env, spec, principal.id, now);
       const saved = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(spec.slug).first();
       const resolved = await resolveAliasFile(env.DB, saved);
-      return json({ alias: formatAlias(saved, request.url, env, resolved) }, existing ? 200 : 201);
+      return json({ alias: formatAlias(saved, request.url, env, resolved) }, existed ? 200 : 201);
     }
 
     if (slugMatch) {
@@ -1244,19 +1569,10 @@ export async function fileAliasesRoute(request, env, principal, path) {
         const body = await request.json().catch(() => null);
         const spec = await parseAliasPayload(env.DB, body, slug);
         const now = new Date().toISOString();
-        const existing = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
-        if (existing) {
-          await env.DB.prepare(
-            'UPDATE file_aliases SET file_id=?, filename_prefix=?, filename_suffix=?, task_id=?, scope=?, rewrite_for_cn=?, updated_at=? WHERE slug=?'
-          ).bind(spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn, now, slug).run();
-        } else {
-          await env.DB.prepare(
-            'INSERT INTO file_aliases (slug, file_id, filename_prefix, filename_suffix, task_id, scope, rewrite_for_cn, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-          ).bind(slug, spec.file_id, spec.filename_prefix, spec.filename_suffix, spec.task_id, spec.scope, spec.rewrite_for_cn, principal.id, now, now).run();
-        }
+        const existed = await saveAliasRecord(env, spec, principal.id, now);
         const saved = await env.DB.prepare('SELECT * FROM file_aliases WHERE slug=?').bind(slug).first();
         const resolved = await resolveAliasFile(env.DB, saved);
-        return json({ alias: formatAlias(saved, request.url, env, resolved) }, existing ? 200 : 201);
+        return json({ alias: formatAlias(saved, request.url, env, resolved) }, existed ? 200 : 201);
       }
 
       if (request.method === 'DELETE') {

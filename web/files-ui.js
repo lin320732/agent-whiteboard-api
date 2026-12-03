@@ -133,6 +133,8 @@ const ALIAS_SCOPE_RE = /^[a-z0-9_-]{1,40}$/;
 const ALIAS_INVALID_PATTERN_RE = /[\x00-\x1f\x7f/\\]/;
 const ALIAS_MAX_PREFIX = 120;
 const ALIAS_MAX_SUFFIX = 40;
+const ALIAS_PASSWORD_MIN_CHARS = 6;
+const ALIAS_PASSWORD_MAX_CHARS = 256;
 const DEFAULT_ALIAS_SUFFIX = '.html';
 
 export function validateFileAliasDraft(draft = {}, { pinnedFileId = null } = {}) {
@@ -157,6 +159,15 @@ export function validateFileAliasDraft(draft = {}, { pinnedFileId = null } = {})
     if (!Number.isSafeInteger(parsed) || parsed <= 0) return { ok: false, error: 'task_id 须为正整数' };
     taskId = parsed;
   }
+  // 密码原样提交，不去空格：空串=不设密码，省略该字段=保留现有密码（编辑时不动密码）。
+  const password = typeof draft.password === 'string' ? draft.password : '';
+  const clearPassword = draft.clear_password === true;
+  if (password && clearPassword) return { ok: false, error: '填写新密码时不要同时勾选「清除密码」' };
+  const passwordLength = [...password].length;
+  if (passwordLength > ALIAS_PASSWORD_MAX_CHARS) return { ok: false, error: `访问密码不能超过 ${ALIAS_PASSWORD_MAX_CHARS} 个字符` };
+  if (passwordLength > 0 && passwordLength < ALIAS_PASSWORD_MIN_CHARS) {
+    return { ok: false, error: `访问密码至少 ${ALIAS_PASSWORD_MIN_CHARS} 个字符` };
+  }
   const payload = {
     slug,
     filename_prefix: prefix,
@@ -166,7 +177,13 @@ export function validateFileAliasDraft(draft = {}, { pinnedFileId = null } = {})
     task_id: taskId,
   };
   if (pinnedFileId) payload.file_id = pinnedFileId;
+  if (password) payload.password = password;
+  else if (clearPassword) payload.clear_password = true;
   return { ok: true, payload };
+}
+
+export function aliasAccessLabel(alias = {}) {
+  return alias.has_password ? '需访问密码' : '公开访问';
 }
 
 export function aliasRuleSummary(alias = {}) {
@@ -754,7 +771,8 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     const head = node('div', null, 'file-alias-head');
     head.append(
       node('strong', `/s/${alias.slug}`, 'file-alias-slug'),
-      node('span', alias.rewrite_for_cn ? 'CN 访问优化：开' : 'CN 访问优化：关', `badge ${alias.rewrite_for_cn ? 'open' : 'closed'}`)
+      node('span', alias.rewrite_for_cn ? 'CN 访问优化：开' : 'CN 访问优化：关', `badge ${alias.rewrite_for_cn ? 'open' : 'closed'}`),
+      node('span', aliasAccessLabel(alias), `badge ${alias.has_password ? 'warn' : 'open'}`)
     );
     main.append(head);
 
@@ -867,14 +885,48 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     taskLabel.append(taskInput);
     filterRow.append(scopeLabel, taskLabel);
 
+    // 访问密码：留空=保持现状（新建时即不设密码）；填新密码会立即让旧的解锁 Cookie 失效。
+    const passwordRow = node('div', null, 'form-row-two');
+    const passwordLabel = node('label', alias?.has_password ? '访问密码（已设密码，留空保持不变）' : '访问密码（可选，至少 6 位）');
+    const passwordInput = node('input');
+    Object.assign(passwordInput, {
+      name: 'password', type: 'password', maxLength: ALIAS_PASSWORD_MAX_CHARS,
+      placeholder: alias?.has_password ? '至少 6 位；留空保持现有密码' : '至少 6 位；留空不设密码',
+      value: '', defaultValue: '', autocomplete: 'new-password', spellcheck: false,
+    });
+    passwordLabel.append(passwordInput);
+    passwordRow.append(passwordLabel);
+
+    let clearInput = null;
+    if (alias?.has_password) {
+      const clearLabel = node('label', null, 'file-alias-check');
+      clearInput = node('input');
+      Object.assign(clearInput, { type: 'checkbox', name: 'clear_password', checked: false, defaultChecked: false });
+      clearLabel.append(clearInput, node('span', '清除密码（保存后恢复公开访问）'));
+      passwordRow.append(clearLabel);
+      // 填了新密码就不该再勾「清除」；清空新密码输入框后恢复可选。
+      passwordInput.addEventListener('input', () => {
+        if (!clearInput) return;
+        if (passwordInput.value) {
+          clearInput.checked = false;
+          clearInput.disabled = true;
+        } else {
+          clearInput.disabled = false;
+        }
+      });
+    }
+
     const rewriteLabel = node('label', null, 'file-alias-check');
     const rewriteInput = node('input');
     Object.assign(rewriteInput, { type: 'checkbox', name: 'rewrite_for_cn', checked: rewriteDefault, defaultChecked: rewriteDefault });
     rewriteLabel.append(rewriteInput, node('span', 'CN 访问优化（HTML 报告改用站内相对链接并移除 Google Fonts）'));
 
-    const hint = node('p', pinnedFileId
+    const hintText = pinnedFileId
       ? `此短链固定到文件 ID ${pinnedFileId}，保存时会保留该固定关系，不会自动跟随新版本。`
-      : '按「文件名前缀 + 后缀」匹配最新上传的一版，适合需要「改版后链接不变」的报告。', 'muted file-alias-hint');
+      : '按「文件名前缀 + 后缀」匹配最新上传的一版，适合需要「改版后链接不变」的报告。';
+    const hint = node('p', alias?.has_password
+      ? `${hintText} 已设访问密码：首次打开要输密码，同一浏览器 30 天内记住。`
+      : hintText, 'muted file-alias-hint');
 
     const footer = node('div', null, 'form-footer');
     const submit = node('button', submitLabel, 'primary');
@@ -883,7 +935,7 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
 
     const errorEl = node('p', '', 'error');
     errorEl.setAttribute('role', 'alert');
-    form.append(slugRow, prefixLabel, filterRow, rewriteLabel, hint, errorEl, footer);
+    form.append(slugRow, prefixLabel, filterRow, passwordRow, rewriteLabel, hint, errorEl, footer);
 
     form.addEventListener('submit', async event => {
       event.preventDefault();
@@ -895,12 +947,15 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
         scope: scopeInput.value,
         task_id: taskInput.value,
         rewrite_for_cn: rewriteInput.checked,
+        password: passwordInput.value,
+        clear_password: Boolean(clearInput?.checked),
       }, { pinnedFileId });
       if (!result.ok) {
         errorEl.textContent = result.error;
         const target = result.error.includes('slug') ? slugInput
           : result.error.includes('filename_prefix') ? prefixInput
           : result.error.includes('filename_suffix') ? suffixInput
+          : result.error.includes('密码') ? passwordInput
           : result.error.startsWith('scope') ? scopeInput : taskInput;
         target.focus();
         return;

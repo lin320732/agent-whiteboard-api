@@ -12,6 +12,19 @@ const REPORT_HTML_CSP = "default-src 'none'; base-uri 'none'; sandbox allow-scri
 const SANDBOX_KEYWORDS = ['allow-scripts', 'allow-forms', 'allow-popups', 'allow-downloads', 'allow-popups-to-escape-sandbox'];
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
 
+// 新库 schema 可以比历史迁移多列（0025 给 file_aliases 加了密码列），其余 DDL 必须原样存在。
+function schemaIncludes(schemaSql, statement) {
+  if (schemaSql.includes(statement)) return true;
+  const table = /^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(\w+)\s*\(([\s\S]*)\)\s*;$/i.exec(statement);
+  if (!table) return false;
+  const target = new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${table[1]}\\s*\\(([\\s\\S]*?)\\);`, 'i').exec(schemaSql);
+  if (!target) return false;
+  const columns = inner => new Set([...inner.matchAll(/(?:^|,)\s*(\w+)\s+/g)].map(match => match[1]));
+  const wanted = columns(table[2]);
+  const found = columns(target[1]);
+  return [...wanted].every(name => found.has(name));
+}
+
 async function createHuman(f, username, role) {
   const created = await f.request('POST', '/api/admin/users', { username, name: username, role }, f.admin);
   assert.equal(created.status, 201, JSON.stringify(created.data));
@@ -61,8 +74,9 @@ test('migration 0024-file-aliases.sql is repeatable, D1 line-compatible, and mat
     assert.ok(stmt.endsWith(';'), `DDL line must end with semicolon: ${stmt}`);
     assert.match(stmt, /^CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+/i);
     assert.ok(!/hengdian/i.test(stmt), 'migration must not hardcode personal business rows');
-    assert.ok(schemaSql.includes(stmt), `schema.sql must contain: ${stmt}`);
-    assert.ok(FILES_SCHEMA.includes(stmt), `FILES_SCHEMA must contain: ${stmt}`);
+    // 0025 给 file_aliases 追加了密码列，所以新库建表语句是 0024 的超集而不再逐字节相同。
+    assert.ok(schemaIncludes(schemaSql, stmt), `schema.sql must contain: ${stmt}`);
+    assert.ok(schemaIncludes(FILES_SCHEMA, stmt), `FILES_SCHEMA must contain: ${stmt}`);
   }
 
   // Repeatable execution on live SQLite DB
@@ -129,6 +143,47 @@ test('migration 0024-file-aliases.sql is repeatable, D1 line-compatible, and mat
   const noDb = await worker.fetch(new Request('https://board.test/s/demo'), { ...f.env, DB: null }, {});
   assert.equal(noDb.status, 503);
   assert.equal(noDb.headers.get('Cache-Control'), 'no-store');
+});
+
+test('migration 0025 adds alias password columns, fresh schema matches, and the ALTER migration is one-shot', async () => {
+  const f = await fixture();
+  const migrationSql = readFileSync(new URL('../migrations/0025-file-alias-password.sql', import.meta.url), 'utf8');
+  const schemaSql = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+  const passwordColumns = ['password_hash', 'password_salt', 'password_iterations', 'password_updated_at'];
+
+  const statements = migrationSql
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line && !line.startsWith('--'));
+  assert.deepEqual(statements.map(stmt => stmt.replace(/^ALTER TABLE file_aliases ADD COLUMN /, '').split(' ')[0]), passwordColumns);
+  for (const stmt of statements) {
+    assert.ok(stmt.endsWith(';'), `DDL line must end with semicolon: ${stmt}`);
+    assert.match(stmt, /^ALTER\s+TABLE\s+file_aliases\s+ADD\s+COLUMN\s+\w+\s+(?:TEXT|INTEGER)\s+NOT NULL DEFAULT\s+(?:''|0);$/i);
+    assert.ok(!/hengdian/i.test(stmt), 'migration must not hardcode personal business rows');
+  }
+
+  // 新库：schema.sql 与 FILES_SCHEMA 直接带密码列，默认值与 0025 一致
+  for (const schema of [schemaSql, FILES_SCHEMA]) {
+    for (const column of passwordColumns) assert.ok(schema.includes(column), `schema must declare ${column}`);
+  }
+  const fresh = f.DB.sqlite.prepare('PRAGMA table_info(file_aliases)').all();
+  for (const column of passwordColumns) {
+    const info = fresh.find(entry => entry.name === column);
+    assert.ok(info, `fresh fixture must have ${column}`);
+    assert.equal(info.notnull, 1, `${column} NOT NULL`);
+    assert.equal(info.dflt_value, column === 'password_iterations' ? '0' : "''", `${column} default`);
+  }
+
+  // 旧库：0013 → 0024 → 0025 后列与默认值到位，重复执行只会报 duplicate column name
+  const standalone = new DatabaseSync(':memory:');
+  standalone.exec(readFileSync(new URL('../migrations/0013-stored-files.sql', import.meta.url), 'utf8'));
+  standalone.exec(readFileSync(new URL('../migrations/0024-file-aliases.sql', import.meta.url), 'utf8'));
+  standalone.exec(migrationSql);
+  assert.deepEqual(standalone.prepare('PRAGMA table_info(file_aliases)').all().map(column => column.name), [
+    'slug', 'file_id', 'filename_prefix', 'filename_suffix', 'task_id', 'scope',
+    'rewrite_for_cn', 'created_by', 'created_at', 'updated_at', ...passwordColumns,
+  ]);
+  assert.throws(() => standalone.exec(migrationSql), /duplicate column name/i);
 });
 
 test('file-aliases admin API enforces strict RBAC, Origin checks, CRUD, and input validation', async () => {

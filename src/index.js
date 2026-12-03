@@ -512,6 +512,12 @@ async function initializeDatabase(env) {
   await initActiveDebate(env.DB);
   await initDiscussionWorkflow(env.DB);
   await initFilesSchema(env.DB);
+  // 老庫補固定短鏈密碼欄位：新庫建表時已有；正式升級仍以 migrations/0025 為準，
+  // 這裡只讓重建 schema 的路徑（缺表/Index）也能一次到位。
+  await tryAlter(env, "ALTER TABLE file_aliases ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''");
+  await tryAlter(env, "ALTER TABLE file_aliases ADD COLUMN password_salt TEXT NOT NULL DEFAULT ''");
+  await tryAlter(env, "ALTER TABLE file_aliases ADD COLUMN password_iterations INTEGER NOT NULL DEFAULT 0");
+  await tryAlter(env, "ALTER TABLE file_aliases ADD COLUMN password_updated_at TEXT NOT NULL DEFAULT ''");
   await initGoogleDrive(env.DB);
   const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM channels").first();
   if (c && c.n === 0) {
@@ -803,7 +809,7 @@ const ENDPOINTS = [
   "GET /api/agent/quota", "POST /api/agent/quota", "PUT /api/agent/quota",
   "GET /api/agent-guide", "POST /api/admin/agent-guide",
   "GET /api/files", "POST /api/files", "PUT /api/files/:filename", "GET /api/files/:id/:filename", "DELETE /api/files/:id",
-  "GET /api/file-aliases", "POST /api/file-aliases", "GET /api/file-aliases/:slug", "PUT /api/file-aliases/:slug", "DELETE /api/file-aliases/:slug", "GET /s/:slug",
+  "GET /api/file-aliases", "POST /api/file-aliases", "GET /api/file-aliases/:slug", "PUT /api/file-aliases/:slug", "DELETE /api/file-aliases/:slug", "GET /s/:slug", "POST /s/:slug/unlock",
   "GET /api/drive/files", "GET /api/drive/files/:id/content", "POST /api/drive/files",
   "GET /api/channels", "POST /api/channels",
   "GET /api/tasks?status=open&channelId=1", "GET /api/tasks?needs=agent&view=summary&limit=20", "GET /api/tasks?q=B300", "POST /api/tasks",

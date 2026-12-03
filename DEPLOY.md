@@ -832,3 +832,16 @@ default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-pop
 - **ETag 换版实证**：取当次别名响应的 `"s-<rowid>-<hash16>"` 与原始直链返回的 R2 `httpEtag`，在本机按新旧两种种子复算——新种子 `alias-v2`/`cn2` 的 `hash16` 与线上**完全一致（MATCH）**，旧种子 `alias-v1`/`cn1` 的 `hash16` 与线上**不一致（differs）**。即线上确已切到新种子，持旧校验值的客户端不会再拿到 304，而是拿到带新 CSP 的 200。
 - **验证期间的目标漂移（非本轮问题）**：02:21–02:26Z 之间报告线仍在反复上传同名 v20，页面字节逐字节相同（404,011 B，SHA-256 `00ee54c7440f0c727c914d2461391001291ab1a27b3420a4be13f551949ed455`），D1 读副本收敛使相邻两次请求可能解析到不同但内容相同的文件 ID，ETag 字符串随之变化；同一目标下连续两次 GET、HEAD 与随后 304 取值稳定，304 语义正常。另：经 Cloudflare 压缩时外层会加 `W/` 前缀（`Accept-Encoding: identity` 时为强 ETag），属既有行为，`etagMatches()` 本就按弱比较处理。
 - **仍待真机确认**：未在真实 iPhone Safari / 安卓 Chrome 上实际点开三个 PDF（预览、「存储到文件」/「下载」），也未验证大陆运营商网络直连。按规范 `sandbox allow-downloads` + `allow-popups-to-escape-sandbox` 应消除「点开空白/无法保存」，但 HTTP 头正确不等于真机行为已验证。
+
+## 固定短鏈按別名設置訪問密碼（task/15，2026-12-03；僅本地開發與測試，未發布）
+
+- **能力**：`/s/:slug` 可選「按別名設訪問密碼」。首次打開顯示只含標題、密碼輸入框與提交按鈕的密碼頁（200、`Cache-Control: no-store`、CSP `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'`，不含報告正文與報告資源）；提交正確密碼後 `Set-Cookie: wba_<slug>=…; Path=/s/<slug>; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax` 並 303 回 `/s/:slug`，同一瀏覽器 30 天內免輸；改密碼或清除密碼後舊 Cookie 自動失效。未設密碼的別名回應與舊版逐位元組一致。
+- **資料**：增量遷移 `migrations/0025-file-alias-password.sql` 給 `file_aliases` 追加 `password_hash` / `password_salt` / `password_iterations`（PBKDF2-SHA256，每別名隨機鹽 16 bytes、150000 次迭代）/ `password_updated_at`，全部帶預設值、不改既有行。`schema.sql` 與 `src/files.js` 的 `FILES_SCHEMA` 同步帶上這些列（新庫直接建好）。
+- **需要的新 secret**：`ALIAS_GATE_SECRET`（解鎖 Cookie 的 HMAC-SHA256 密鑰）。**未設置時**：公開別名照常；受密碼保護的別名一律 `503 {"error":"服务器未配置访问密码密钥（ALIAS_GATE_SECRET）…"}`，也不會允許新建「設了密碼卻打不開」的別名。
+- **上線步驟**（待主人確認後執行）：
+  1. 備份 / 記錄 D1 Time Travel 書籤後，對 `agent-whiteboard` 執行 `migrations/0025-file-alias-password.sql`（一次性 ALTER；重跑只會報 `duplicate column name`，可忽略）。
+  2. `wrangler secret put ALIAS_GATE_SECRET`（隨機長字串；設定後不要更換，否則所有已解鎖 Cookie 失效）。
+  3. 發布 API Worker（`wrangler.toml`）。
+  4. 構建並發布管理台 Worker（`npm run build:board` 後用 `wrangler.board.toml` 部署）：管理台 `/s/*` 代理現在只轉發 `wba_*` 解鎖 Cookie（`wb_session` 仍不出代理），並保留 API 返回的 `Cache-Control: no-store`。
+- **本地驗證**：`npm test` 247 項全部通過（基線 236 + 密碼門禁 7、遷移 1、管理台表單 2、管理台代理端到端 1）；`npm run build:board` 通過。另用本機 Chrome 對密碼頁做 1280px 桌面與 390px（iframe 真實視口）渲染檢查，卡片居中、無橫向溢出。未部署、未執行任何線上遷移、未改動線上資料。
+- **上線前需真機確認**：iPhone Safari 與 Android Chrome 首次輸一次密碼後，在同一瀏覽器再次打開同一 `/s/<slug>` 是否直接進入報告（Cookie 為 `Secure` + `SameSite=Lax`，必須走 https 的 `board.a4a4.ccwu.cc` 或 workers.dev 域名）；同一瀏覽器換別名仍需各自輸密碼。

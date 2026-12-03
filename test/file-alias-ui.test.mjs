@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FILE_ALIAS_SLUG_RE as UI_SLUG_RE, aliasRuleSummary, validateFileAliasDraft } from '../web/files-ui.js';
+import { FILE_ALIAS_SLUG_RE as UI_SLUG_RE, aliasAccessLabel, aliasRuleSummary, validateFileAliasDraft } from '../web/files-ui.js';
 import { FILE_ALIAS_SLUG_RE as API_SLUG_RE } from '../src/public-file-path.js';
 
 const EXAMPLE = {
@@ -94,4 +94,37 @@ test('aliasRuleSummary spells out prefix/suffix, file_id, and optional filters',
     '固定文件 ID：f_1234567890abcdef12345678 · 分类 网页报告 · 任务 #42'
   );
   assert.equal(aliasRuleSummary({ scope: 'custom-scope', task_id: 7 }), '未设置匹配规则 · 分类 custom-scope · 任务 #7');
+});
+
+test('validateFileAliasDraft sends passwords verbatim and only when the form asks to change them', () => {
+  const withPassword = validateFileAliasDraft({ ...EXAMPLE, password: '  ab-cd  ' });
+  assert.equal(withPassword.ok, true);
+  assert.equal(withPassword.payload.password, '  ab-cd  ');
+  assert.equal(Object.hasOwn(withPassword.payload, 'clear_password'), false);
+
+  const cleared = validateFileAliasDraft({ ...EXAMPLE, clear_password: true });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.payload.clear_password, true);
+  assert.equal(Object.hasOwn(cleared.payload, 'password'), false);
+
+  // 编辑时留空 = 不改密码：两个字段都不发送
+  const untouched = validateFileAliasDraft({ ...EXAMPLE, password: '' });
+  assert.equal(Object.hasOwn(untouched.payload, 'password'), false);
+  assert.equal(Object.hasOwn(untouched.payload, 'clear_password'), false);
+
+  for (const [draft, pattern] of [
+    [{ ...EXAMPLE, password: '12345' }, /至少 6/],
+    [{ ...EXAMPLE, password: 'x'.repeat(257) }, /不能超过 256/],
+    [{ ...EXAMPLE, password: 'valid-secret', clear_password: true }, /清除密码/],
+  ]) {
+    const result = validateFileAliasDraft(draft);
+    assert.equal(result.ok, false, JSON.stringify(draft));
+    assert.match(result.error, pattern);
+  }
+});
+
+test('aliasAccessLabel reports the password state shown on every alias card', () => {
+  assert.equal(aliasAccessLabel({ has_password: true }), '需访问密码');
+  assert.equal(aliasAccessLabel({ has_password: false }), '公开访问');
+  assert.equal(aliasAccessLabel({}), '公开访问');
 });
