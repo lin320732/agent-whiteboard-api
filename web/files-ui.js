@@ -133,7 +133,7 @@ const ALIAS_SCOPE_RE = /^[a-z0-9_-]{1,40}$/;
 const ALIAS_INVALID_PATTERN_RE = /[\x00-\x1f\x7f/\\]/;
 const ALIAS_MAX_PREFIX = 120;
 const ALIAS_MAX_SUFFIX = 40;
-const ALIAS_PASSWORD_MIN_CHARS = 6;
+const ALIAS_PASSWORD_MIN_CHARS = 4;
 const ALIAS_PASSWORD_MAX_CHARS = 256;
 const DEFAULT_ALIAS_SUFFIX = '.html';
 
@@ -887,11 +887,11 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
 
     // 访问密码：留空=保持现状（新建时即不设密码）；填新密码会立即让旧的解锁 Cookie 失效。
     const passwordRow = node('div', null, 'form-row-two');
-    const passwordLabel = node('label', alias?.has_password ? '访问密码（已设密码，留空保持不变）' : '访问密码（可选，至少 6 位）');
+    const passwordLabel = node('label', alias?.has_password ? '访问密码（已设密码，留空保持不变）' : `访问密码（可选，至少 ${ALIAS_PASSWORD_MIN_CHARS} 位）`);
     const passwordInput = node('input');
     Object.assign(passwordInput, {
       name: 'password', type: 'password', maxLength: ALIAS_PASSWORD_MAX_CHARS,
-      placeholder: alias?.has_password ? '至少 6 位；留空保持现有密码' : '至少 6 位；留空不设密码',
+      placeholder: alias?.has_password ? `至少 ${ALIAS_PASSWORD_MIN_CHARS} 位；留空保持现有密码` : `至少 ${ALIAS_PASSWORD_MIN_CHARS} 位；留空不设密码`,
       value: '', defaultValue: '', autocomplete: 'new-password', spellcheck: false,
     });
     passwordLabel.append(passwordInput);

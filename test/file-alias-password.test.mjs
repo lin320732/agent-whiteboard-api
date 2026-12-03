@@ -188,10 +188,10 @@ test('alias password validation rejects weak or malformed input without echoing 
   const { f } = await aliasFixture();
   const base = { slug: 'validation-report', filename_prefix: 'quarterly-report-', filename_suffix: '.html' };
 
-  const tooShort = await f.request('POST', '/api/file-aliases', { ...base, password: 'abc12' }, f.admin);
+  const tooShort = await f.request('POST', '/api/file-aliases', { ...base, password: 'abc' }, f.admin);
   assert.equal(tooShort.status, 400);
-  assert.doesNotMatch(tooShort.data.error, /abc12/);
-  assert.match(tooShort.data.error, /6/);
+  assert.doesNotMatch(tooShort.data.error, /abc/);
+  assert.equal(tooShort.data.error, '访问密码至少 4 个字符');
 
   const notString = await f.request('POST', '/api/file-aliases', { ...base, password: 12345678 }, f.admin);
   assert.equal(notString.status, 400);
@@ -266,6 +266,43 @@ test('alias password validation rejects weak or malformed input without echoing 
   const crossRead = await worker.fetch(new Request('https://board.test/s/salt-b', { headers: { Cookie: cookieA } }), f.env, {});
   assert.equal(crossRead.status, 200);
   assert.doesNotMatch(await crossRead.text(), new RegExp(REPORT_BODY));
+});
+
+test('alias password minimum length is 4 characters, and 3 characters are rejected', async () => {
+  const { f } = await aliasFixture();
+  const base = { slug: 'min-length-report', filename_prefix: 'quarterly-report-', filename_suffix: '.html' };
+
+  // 4 位边界：直接通过
+  const created = await f.request('POST', '/api/file-aliases', { ...base, password: 'ab12' }, f.admin);
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  assert.equal(created.data.alias.has_password, true);
+
+  // 3 位：400，且别名保持原有密码
+  const threeChars = await f.request('PUT', '/api/file-aliases/min-length-report', {
+    filename_prefix: 'quarterly-report-',
+    filename_suffix: '.html',
+    password: 'abc',
+  }, f.admin);
+  assert.equal(threeChars.status, 400);
+  assert.equal(threeChars.data.error, '访问密码至少 4 个字符');
+  assert.doesNotMatch(JSON.stringify(threeChars.data), /abc/);
+  const unchanged = await f.request('GET', '/api/file-aliases/min-length-report', undefined, f.admin);
+  assert.equal(unchanged.data.alias.has_password, true);
+
+  // 长度按码点计（与前端一致）：2 个 emoji 是 2 位，仍拒绝；4 个 emoji 通过
+  const astralShort = await f.request('PUT', '/api/file-aliases/min-length-report', {
+    filename_prefix: 'quarterly-report-',
+    filename_suffix: '.html',
+    password: '😀😀',
+  }, f.admin);
+  assert.equal(astralShort.status, 400);
+  const astralOk = await f.request('PUT', '/api/file-aliases/min-length-report', {
+    filename_prefix: 'quarterly-report-',
+    filename_suffix: '.html',
+    password: '😀😀😀😀',
+  }, f.admin);
+  assert.equal(astralOk.status, 200, JSON.stringify(astralOk.data));
+  assert.equal(astralOk.data.alias.has_password, true);
 });
 
 test('missing ALIAS_GATE_SECRET fails closed with 503 for protected aliases only', async () => {

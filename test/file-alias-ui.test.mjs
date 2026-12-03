@@ -113,7 +113,7 @@ test('validateFileAliasDraft sends passwords verbatim and only when the form ask
   assert.equal(Object.hasOwn(untouched.payload, 'clear_password'), false);
 
   for (const [draft, pattern] of [
-    [{ ...EXAMPLE, password: '12345' }, /至少 6/],
+    [{ ...EXAMPLE, password: 'abc' }, /访问密码至少 4 个字符/],
     [{ ...EXAMPLE, password: 'x'.repeat(257) }, /不能超过 256/],
     [{ ...EXAMPLE, password: 'valid-secret', clear_password: true }, /清除密码/],
   ]) {
@@ -121,6 +121,23 @@ test('validateFileAliasDraft sends passwords verbatim and only when the form ask
     assert.equal(result.ok, false, JSON.stringify(draft));
     assert.match(result.error, pattern);
   }
+});
+
+test('alias password minimum length is 4 characters, and 3 characters are rejected', () => {
+  const three = validateFileAliasDraft({ ...EXAMPLE, password: 'abc' });
+  assert.equal(three.ok, false);
+  assert.equal(three.error, '访问密码至少 4 个字符');
+  assert.equal(Object.hasOwn(three, 'payload'), false);
+
+  const four = validateFileAliasDraft({ ...EXAMPLE, password: 'ab12' });
+  assert.equal(four.ok, true);
+  assert.equal(four.payload.password, 'ab12');
+
+  // 按码点计（与后端一致）：2 个 emoji 拒绝，4 个 emoji 通过
+  assert.equal(validateFileAliasDraft({ ...EXAMPLE, password: '😀😀' }).ok, false);
+  const astral = validateFileAliasDraft({ ...EXAMPLE, password: '😀😀😀😀' });
+  assert.equal(astral.ok, true);
+  assert.equal(astral.payload.password, '😀😀😀😀');
 });
 
 test('aliasAccessLabel reports the password state shown on every alias card', () => {

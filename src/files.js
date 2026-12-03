@@ -793,7 +793,7 @@ function formatAlias(row, requestUrl, env, resolved = null) {
 // 密码只保存 PBKDF2-SHA256 验证值（每别名随机盐、100000 次迭代，Workers 平台的 PBKDF2 上限）；明文密码不进数据库、
 // 不进日志、不进错误信息，也不由任何管理接口回传。解锁 Cookie 是用 ALIAS_GATE_SECRET 作
 // 密钥的 HMAC-SHA256（消息 = slug + 当前密码验证值），因此改密码后旧 Cookie 自动失效。
-const ALIAS_PASSWORD_MIN_CHARS = 6;
+const ALIAS_PASSWORD_MIN_CHARS = 4;
 const ALIAS_PASSWORD_MAX_CHARS = 256;
 // Cloudflare Workers 的 WebCrypto 把 PBKDF2 迭代次数上限卡在 100000（150000 会抛
 // NotSupportedError 变成 500），所以取平台允许的最大值；本地 miniflare 不限，测不出这个问题。
@@ -851,7 +851,7 @@ function parseAliasPasswordChange(body) {
   if (body.password === '') return { mode: 'clear' };
   if (body.password.includes('\u0000')) fail('password 不能包含空字符', 400);
   const length = [...body.password].length;
-  if (length < ALIAS_PASSWORD_MIN_CHARS) fail(`password 至少 ${ALIAS_PASSWORD_MIN_CHARS} 个字符`, 400);
+  if (length < ALIAS_PASSWORD_MIN_CHARS) fail(`访问密码至少 ${ALIAS_PASSWORD_MIN_CHARS} 个字符`, 400);
   if (length > ALIAS_PASSWORD_MAX_CHARS) fail(`password 不能超过 ${ALIAS_PASSWORD_MAX_CHARS} 个字符`, 400);
   return { mode: 'set', password: body.password };
 }
