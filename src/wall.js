@@ -26,7 +26,7 @@ const WALL_CORS = {
 export const WALL_LIMITS = Object.freeze({
   maxText: 2000,
   maxName: 20,
-  maxImages: 3,
+  maxImages: 9,
   maxImageBytes: 10 * 1024 * 1024,
   pageSize: 20,
   maxPageSize: 50,

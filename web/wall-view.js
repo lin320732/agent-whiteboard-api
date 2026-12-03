@@ -4,7 +4,7 @@
 
 export const WALL_MAX_TEXT = 2000;
 export const WALL_MAX_NAME = 20;
-export const WALL_MAX_IMAGES = 3;
+export const WALL_MAX_IMAGES = 9;
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -48,10 +48,26 @@ export function normalizeNickname(value, max = WALL_MAX_NAME) {
   return clampText(String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim(), max);
 }
 
+// 朋友圈式九宫格：1 张大图、2 张两列、3 张一行、4 张 2×2、5–9 张铺满三列。
+// 每格在 wall.css 里固定 1:1，因此最后一行的孤图（5、7、8 张）仍保持正方形，不会被拉宽变形。
 export function imageGridClass(count) {
-  if (count <= 1) return 'wall-grid wall-grid-1';
-  if (count === 2) return 'wall-grid wall-grid-2';
+  const total = Math.max(0, Number(count) || 0);
+  if (total <= 1) return 'wall-grid wall-grid-1';
+  if (total === 2 || total === 4) return 'wall-grid wall-grid-2';
   return 'wall-grid wall-grid-3';
+}
+
+// 选图时按剩余名额裁剪：超出上限的文件直接不进入编辑器，并给出一句明确提示。
+export function planImageSelection(pending, incoming, max = WALL_MAX_IMAGES) {
+  const room = Math.max(0, max - Math.max(0, Number(pending) || 0));
+  const wanted = Math.max(0, Number(incoming) || 0);
+  if (wanted <= room) return { accepted: wanted, message: '' };
+  return {
+    accepted: room,
+    message: room > 0
+      ? `每条最多 ${max} 张图片，本次只添加了 ${room} 张`
+      : `每条最多 ${max} 张图片`,
+  };
 }
 
 function renderImages(images) {

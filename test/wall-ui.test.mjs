@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
+  WALL_MAX_IMAGES,
   canDeletePost,
   clampText,
   displayName,
   escapeHtml,
   imageGridClass,
   normalizeNickname,
+  planImageSelection,
   relativeTime,
   renderPost,
   renderPosts,
@@ -88,6 +91,8 @@ test('renderPosts keeps order and picks the right image grid', () => {
   assert.equal(imageGridClass(1), 'wall-grid wall-grid-1');
   assert.equal(imageGridClass(2), 'wall-grid wall-grid-2');
   assert.equal(imageGridClass(3), 'wall-grid wall-grid-3');
+  assert.equal(imageGridClass(4), 'wall-grid wall-grid-2', '4 张按朋友圈排成 2×2');
+  assert.equal(imageGridClass(9), 'wall-grid wall-grid-3', '9 张铺满三列');
 
   const url = id => `/api/files/${id}/photo.png`;
   const html = renderPosts([
@@ -98,4 +103,57 @@ test('renderPosts keeps order and picks the right image grid', () => {
   assert.match(html, /wall-grid-1/);
   assert.doesNotMatch(html, /data-delete-post/);
   assert.equal(renderPosts([]), '');
+});
+
+test('nine-grid renders 1 big image, 4 in 2×2 and 9 filling three columns', () => {
+  const images = count => Array.from({ length: count }, (_, index) => {
+    const id = `f_${String(index).padStart(16, '0')}`;
+    return { id, filename: `p${index}.png`, url: `/api/files/${id}/p${index}.png` };
+  });
+  const htmlFor = count => renderPost({ id: 1, name: '', text: '', created_at: ISO(0), images: images(count) }, { now: NOW });
+  const thumbs = html => (html.match(/data-wall-image="/g) || []).length;
+
+  const one = htmlFor(1);
+  assert.match(one, /class="wall-grid wall-grid-1"/, '1 张单独占位');
+  assert.equal(thumbs(one), 1);
+  assert.match(one, /loading="lazy"/);
+
+  const four = htmlFor(4);
+  assert.match(four, /class="wall-grid wall-grid-2"/, '4 张两行两列');
+  assert.equal(thumbs(four), 4);
+
+  const nine = htmlFor(9);
+  assert.match(nine, /class="wall-grid wall-grid-3"/, '9 张九宫格');
+  assert.equal(thumbs(nine), 9);
+  assert.equal((nine.match(/loading="lazy"/g) || []).length, 9);
+});
+
+test('wall CSS keeps every grid cell square and inside a 390px viewport', () => {
+  const css = readFileSync(new URL('../web/wall.css', import.meta.url), 'utf8');
+  assert.match(css, /\.wall-grid-2 \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
+  assert.match(css, /\.wall-grid-3 \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); \}/);
+  const thumb = (css.match(/(?:^|\n)\.wall-thumb \{[^}]*\}/) || [''])[0];
+  assert.match(thumb, /aspect-ratio: 1/, '最后一行的孤图保持正方形');
+  assert.match(thumb, /min-width: 0/, '窄屏下不撑出横向滚动');
+  const editor = (css.match(/(?:^|\n)\.wall-editor-thumb \{[^}]*\}/) || [''])[0];
+  assert.match(editor, /aspect-ratio: 1/, '编辑器缩略图同样方正');
+});
+
+test('image selection stops at 9 and explains why', () => {
+  assert.equal(WALL_MAX_IMAGES, 9);
+  assert.deepEqual(planImageSelection(0, 9), { accepted: 9, message: '' });
+  assert.deepEqual(planImageSelection(0, 0), { accepted: 0, message: '' });
+
+  const over = planImageSelection(0, 10);
+  assert.equal(over.accepted, 9);
+  assert.match(over.message, /每条最多 9 张图片/);
+
+  const partial = planImageSelection(8, 3);
+  assert.equal(partial.accepted, 1);
+  assert.match(partial.message, /每条最多 9 张图片/);
+  assert.match(partial.message, /1 张/);
+
+  const full = planImageSelection(9, 2);
+  assert.equal(full.accepted, 0);
+  assert.equal(full.message, '每条最多 9 张图片');
 });

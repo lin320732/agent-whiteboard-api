@@ -121,6 +121,16 @@
 
 .wall-attach:hover { border-color: var(--accent-border); color: var(--accent-strong); background: var(--accent-soft); }
 
+.wall-attach.is-disabled,
+.wall-attach.is-disabled:hover {
+  border-style: solid;
+  border-color: var(--line);
+  background: var(--surface-soft);
+  color: var(--ink-muted);
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
 .wall-count {
   margin-left: auto;
   color: var(--ink-muted);
@@ -166,6 +176,7 @@
 
 .wall-editor-thumb {
   position: relative;
+  min-width: 0;
   aspect-ratio: 1;
   border-radius: var(--radius-control);
   overflow: hidden;
@@ -298,6 +309,8 @@
   color: var(--ink);
 }
 
+/* 朋友圈式九宫格：列数由 imageGridClass 决定，每格固定 1:1；
+   所以最后一行只剩一张时它仍是正方形，不会撑满整行被拉宽。 */
 .wall-grid {
   display: grid;
   gap: 6px;
@@ -309,6 +322,7 @@
 
 .wall-thumb {
   padding: 0;
+  min-width: 0;
   border: 0;
   border-radius: var(--radius-control);
   overflow: hidden;

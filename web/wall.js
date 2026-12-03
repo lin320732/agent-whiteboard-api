@@ -8,6 +8,7 @@ import {
   clampText,
   displayName,
   normalizeNickname,
+  planImageSelection,
   renderPost,
   safeImageUrl,
 } from './wall-view.js';
@@ -93,6 +94,8 @@ export function startWallPage() {
     text: node('wallText'),
     textCount: node('wallTextCount'),
     thumbs: node('wallThumbs'),
+    attach: node('wallAttach'),
+    attachLabel: node('wallAttachLabel'),
     imageInput: node('wallImageInput'),
     publish: node('wallPublish'),
     composerError: node('wallComposerError'),
@@ -257,6 +260,15 @@ export function startWallPage() {
   // ---- 图片 ----
   let uploading = 0;
 
+  // 选满 9 张后直接禁用选择：入口只显示「已选 9 张」，不再弹系统选图器。
+  function syncAttachState() {
+    const full = state.pending.length >= WALL_MAX_IMAGES;
+    els.imageInput.disabled = full;
+    els.attach.classList.toggle('is-disabled', full);
+    els.attach.title = full ? `每条最多 ${WALL_MAX_IMAGES} 张图片` : '';
+    els.attachLabel.textContent = full ? `已选 ${WALL_MAX_IMAGES} 张` : '添加图片';
+  }
+
   function renderPending() {
     els.thumbs.hidden = state.pending.length === 0;
     els.thumbs.innerHTML = state.pending.map((item, index) => {
@@ -272,6 +284,7 @@ export function startWallPage() {
         + `<button type="button" class="wall-thumb-remove" data-remove-image="${index}" aria-label="移除这张图片">×</button>`
         + '</div>';
     }).join('');
+    syncAttachState();
   }
 
   function syncPublishState() {
@@ -283,12 +296,10 @@ export function startWallPage() {
   async function addFiles(files) {
     const list = Array.from(files || []);
     if (!list.length) return;
-    setComposerError('');
-    for (const file of list) {
-      if (state.pending.length >= WALL_MAX_IMAGES) {
-        setComposerError(`每条最多 ${WALL_MAX_IMAGES} 张图片`);
-        break;
-      }
+    // 超出的文件不排队：只收下剩余名额，并用一句话说明为什么少了几张。
+    const plan = planImageSelection(state.pending.length, list.length);
+    setComposerError(plan.message);
+    for (const file of list.slice(0, plan.accepted)) {
       const type = String(file.type || '').toLowerCase();
       if (type && !IMAGE_TYPES.includes(type)) {
         setComposerError('只支持 JPEG、PNG、WebP、HEIC 图片');

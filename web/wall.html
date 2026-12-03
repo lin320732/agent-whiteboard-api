@@ -35,9 +35,9 @@
       <textarea id="wallText" class="wall-textarea" rows="3" maxlength="2000" placeholder="记录这一刻…"></textarea>
       <div id="wallThumbs" class="wall-editor-thumbs" hidden></div>
       <div class="wall-composer-actions">
-        <label class="wall-attach">
+        <label id="wallAttach" class="wall-attach">
           <input id="wallImageInput" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple hidden>
-          <span>添加图片</span>
+          <span id="wallAttachLabel">添加图片</span>
         </label>
         <span id="wallTextCount" class="wall-count">0 / 2000</span>
         <button id="wallPublish" class="wall-primary" type="button">发布</button>

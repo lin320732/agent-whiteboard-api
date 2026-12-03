@@ -265,9 +265,12 @@ test('name/text limits, whitespace handling and image_ids validation', async () 
   assert.equal(cleaned.data.post.name, '小 满');
   assert.equal(cleaned.data.post.text, '多行\n正文');
 
-  const tooMany = await postText(f, alias.slug, '正文', { headers, imageIds: ['f_aaaaaaaaaaaaaaaa', 'f_bbbbbbbbbbbbbbbb', 'f_cccccccccccccccc', 'f_dddddddddddddddd'] });
+  const tooMany = await postText(f, alias.slug, '正文', {
+    headers,
+    imageIds: Array.from({ length: 10 }, (_, index) => `f_${String(index).padStart(16, 'a')}`),
+  });
   assert.equal(tooMany.status, 400);
-  assert.match(tooMany.data.error, /最多 3 张图片/);
+  assert.match(tooMany.data.error, /每条最多 9 张图片/);
 
   const badId = await postText(f, alias.slug, '正文', { headers, imageIds: ['nope'] });
   assert.equal(badId.status, 400);
@@ -342,6 +345,37 @@ test('wall images: JPEG/PNG/WebP/HEIC only, 10 MB cap, one file per request, att
   assert.equal(removed.status, 200);
   assert.equal(await worker.fetch(new Request(`https://board.test${ok.data.image.url}`), f.env).then(res => res.status), 404);
   assert.equal((await call(f, 'GET', '/s/photos/wall/posts')).data.posts.length, 0);
+});
+
+test('a post accepts 9 images, and the 10th is rejected with the 9-image message', async () => {
+  resetWallRateLimits();
+  const f = await fixture();
+  await makeAlias(f, { slug: 'nine-grid', rewrite: false, filename: 'nine.html' });
+  const ids = [];
+  for (let index = 0; index < 9; index++) {
+    const uploaded = await uploadImage(f, 'nine-grid', { file: pngFile(`grid-${index}.png`) });
+    assert.equal(uploaded.status, 201, JSON.stringify(uploaded.data));
+    ids.push(uploaded.data.image.id);
+  }
+
+  // 页面读到的上限与后端一致
+  const session = await call(f, 'GET', '/s/nine-grid/wall/session');
+  assert.equal(session.data.limits.max_images, 9);
+
+  const created = await postText(f, 'nine-grid', '九宫格满编', { imageIds: ids });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  assert.equal(created.data.post.images.length, 9);
+  assert.deepEqual(created.data.post.images.map(image => image.id), ids);
+  const list = await call(f, 'GET', '/s/nine-grid/wall/posts');
+  assert.equal(list.data.posts[0].images.length, 9);
+
+  const tenth = await uploadImage(f, 'nine-grid', { file: pngFile('grid-9.png') });
+  assert.equal(tenth.status, 201, JSON.stringify(tenth.data));
+  const rejected = await postText(f, 'nine-grid', '多了一张', { imageIds: [...ids, tenth.data.image.id] });
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.data.error, /每条最多 9 张图片/);
+  // 校验在写入之前：列表里仍然只有那一条 9 图帖子
+  assert.equal((await call(f, 'GET', '/s/nine-grid/wall/posts')).data.posts.length, 1);
 });
 
 test('rate limits: 5 posts and 20 images per IP per alias per 10 minutes, then 429 with Retry-After', async () => {
