@@ -11,13 +11,17 @@ import {
   editorGridClass,
   editorImageLabel,
   escapeHtml,
+  feedFooterState,
   formatBytes,
   imageGridClass,
+  imageRetryUrl,
   normalizeNickname,
   planImageSelection,
   relativeTime,
   renderEditorThumbs,
+  renderFeedFooter,
   renderPost,
+  renderPostSkeleton,
   renderPosts,
   renderReply,
   renderReplyForm,
@@ -25,6 +29,14 @@ import {
   renderReplySection,
   safeImageUrl,
 } from '../web/wall-view.js';
+import {
+  WALL_MAX_POSTS,
+  attachReachLoader,
+  createReachWatcher,
+  createReplyPager,
+  createWallFeed,
+  mergeReplies,
+} from '../web/wall-feed.js';
 
 const NOW = Date.parse('2026-12-03T13:00:00.000Z');
 const ISO = offsetMs => new Date(NOW - offsetMs).toISOString();
@@ -370,4 +382,349 @@ test('reply formatting helpers and CSS keep the same image grid inside 390px', (
   assert.match(css, /\.wall-reply-form \.wall-composer-actions \{ flex-wrap: wrap; \}/, '回复框按钮换行');
   assert.match(css, /\.wall-reply-form \.wall-count \{[^}]*order: 3;[^}]*width: 100%/, '字数在窄屏独占一行');
   assert.match(css, /\.wall-reply-thumbs \{ min-width: 0; \}/);
+});
+
+// ---- 动态加载：分页器、触底触发与状态 ----
+
+// 确定性的 IntersectionObserver 桩：测试里直接 fire(target) 模拟滚到触底位置。
+function fakeObserverFactory() {
+  const observers = [];
+  const factory = callback => {
+    const observer = {
+      callback,
+      targets: new Set(),
+      observe(target) { this.targets.add(target); },
+      unobserve(target) { this.targets.delete(target); },
+      disconnect() { this.targets.clear(); },
+      fire(target, isIntersecting = true) {
+        this.callback([{ isIntersecting, target }], this);
+      },
+    };
+    observers.push(observer);
+    return observer;
+  };
+  return { factory, observers };
+}
+
+const atSecond = id => new Date(Date.UTC(2026, 11, 3, 12, 0, 0) + id * 1000).toISOString();
+const wallPost = id => ({ id, name: '某人', text: `第 ${id} 条`, created_at: atSecond(id), images: [] });
+const wallPosts = (startId, count) => Array.from({ length: count }, (_, index) => wallPost(startId - index));
+const wallReply = id => ({ id, parent_id: 7, name: '回复者', text: `回复 ${id}`, created_at: atSecond(id), images: [] });
+const wallReplies = (startId, number) => Array.from({ length: number }, (_, index) => wallReply(startId + index));
+
+test('first paint uses a skeleton and the footer explains every paging state', () => {
+  const skeleton = renderPostSkeleton(3);
+  assert.equal((skeleton.match(/class="wall-skeleton"/g) || []).length, 3);
+  assert.equal((skeleton.match(/wall-skeleton-line/g) || []).length >= 6, true);
+  assert.doesNotMatch(skeleton, /data-post-id|data-wall-image|data-reply-id/);
+  assert.match(skeleton, /aria-hidden="true"/);
+
+  assert.deepEqual(feedFooterState({}), { kind: 'idle', label: '' });
+  assert.equal(renderFeedFooter({}), '');
+  assert.equal(feedFooterState({ loading: true }).kind, 'initial');
+  assert.equal(renderFeedFooter({ loading: true }), '', '首屏加载用骨架屏，底部不重复转圈');
+  assert.match(renderFeedFooter({ started: true, loading: true }), /wall-spinner/);
+  assert.match(renderFeedFooter({ started: true, loading: true }), /正在加载…/);
+
+  // 翻页中：底部小转圈，按钮让位避免重复点击
+  const loading = renderFeedFooter({ started: true, loading: true, hasMore: true, count: 20 });
+  assert.match(loading, /wall-spinner/);
+  assert.doesNotMatch(loading, /data-wall-more/);
+
+  const more = renderFeedFooter({ started: true, hasMore: true, count: 20 });
+  assert.match(more, /data-wall-more/);
+  assert.match(more, />加载更多</);
+
+  const failed = renderFeedFooter({ started: true, hasMore: true, count: 20, error: '网络断了' });
+  assert.match(failed, /data-wall-retry/);
+  assert.match(failed, /加载失败，点此重试/);
+  assert.doesNotMatch(failed, /data-wall-more/);
+
+  assert.match(renderFeedFooter({ started: true, hasMore: false, count: 20 }), /没有更多了/);
+  assert.equal(renderFeedFooter({ started: true, hasMore: false, count: 0 }), '', '空列表交给空态，不显示结束语');
+});
+
+test('scrolling to the bottom loads one page, ignores repeats and stops at the end', async () => {
+  const calls = [];
+  const resolvers = [];
+  const feed = createWallFeed({
+    requestPage: ({ before }) => new Promise(resolve => {
+      calls.push(before);
+      resolvers.push(resolve);
+    }),
+  });
+  const { factory, observers } = fakeObserverFactory();
+  const watcher = createReachWatcher({ createObserver: factory });
+  const footer = { id: 'footer' };
+  let triggered = null;
+  const detach = attachReachLoader({
+    watcher,
+    target: footer,
+    shouldLoad: () => feed.hasMore() && !feed.state.loading,
+    load: () => { triggered = feed.loadMore(); },
+  });
+  assert.equal(typeof detach, 'function');
+  assert.equal(watcher.supported, true);
+
+  const first = feed.loadFirst();
+  assert.deepEqual(calls, [null], '首次进入只请求第一页');
+  observers[0].fire(footer);
+  observers[0].fire(footer);
+  assert.deepEqual(calls, [null], '首屏加载中触底不重复请求');
+  assert.equal(triggered, null);
+
+  resolvers[0]({ posts: wallPosts(100, 20), next_before: 81 });
+  await first;
+  assert.equal(feed.state.posts.length, 20);
+  assert.equal(feed.state.posts.at(-1).id, 81);
+
+  observers[0].fire(footer);
+  observers[0].fire(footer);
+  assert.deepEqual(calls, [null, 81], '同一个 next_before 只请求一次');
+  assert.equal(feed.state.loading, true);
+  resolvers[1]({ posts: wallPosts(80, 20), next_before: null });
+  await triggered;
+  assert.equal(feed.state.posts.length, 40);
+  assert.equal(feed.state.nextBefore, null);
+  assert.equal(feed.hasMore(), false);
+
+  observers[0].fire(footer);
+  observers[0].fire(footer);
+  assert.deepEqual(calls, [null, 81], 'next_before 为空后不再请求');
+  assert.equal(feed.state.posts.at(-1).id, 61, '追加的是更早的一页');
+});
+
+test('a page that repeats its own cursor counts as the end instead of looping', async () => {
+  const calls = [];
+  const feed = createWallFeed({
+    requestPage: async ({ before }) => {
+      calls.push(before);
+      if (before == null) return { posts: wallPosts(20, 20), next_before: 1 };
+      return { posts: [wallPost(0)], next_before: 1 };
+    },
+  });
+  await feed.loadFirst();
+  await feed.loadMore();
+  assert.deepEqual(calls, [null, 1]);
+  assert.equal(feed.state.nextBefore, null);
+  assert.equal(feed.hasMore(), false);
+});
+
+test('a failed page keeps loaded posts, stops auto retries and retries the same cursor', async () => {
+  const calls = [];
+  const outcomes = [
+    { posts: wallPosts(60, 20), next_before: 41 },
+    new Error('网络断了'),
+    { posts: wallPosts(40, 20), next_before: null },
+  ];
+  const feed = createWallFeed({
+    requestPage: async ({ before }) => {
+      calls.push(before);
+      const next = outcomes.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    },
+  });
+
+  await feed.loadFirst();
+  assert.equal(await feed.loadMore(), false);
+  assert.equal(feed.state.posts.length, 20, '失败时保留已加载内容');
+  assert.equal(feed.state.error, '网络断了');
+  assert.equal(feed.hasMore(), false);
+
+  assert.equal(await feed.loadMore(), false);
+  assert.deepEqual(calls, [null, 41], '失败后滚动触底不会自动重发');
+  assert.equal(await feed.retry(), true);
+  assert.deepEqual(calls, [null, 41, 41], '重试沿用失败的那个游标');
+  assert.equal(feed.state.posts.length, 40);
+  assert.equal(feed.state.error, '');
+  assert.equal(feed.state.posts.at(-1).id, 21);
+});
+
+test('over 200 posts drops the first-loaded batch and reports it for scroll compensation', async () => {
+  const removedBatches = [];
+  const feed = createWallFeed({
+    requestPage: async ({ before }) => (before == null
+      ? { posts: wallPosts(300, 120), next_before: 181 }
+      : { posts: wallPosts(180, 120), next_before: null }),
+    onChange: detail => {
+      if (detail.removed?.length) removedBatches.push(detail.removed.map(post => post.id));
+    },
+  });
+  await feed.loadFirst();
+  await feed.loadMore();
+
+  assert.equal(WALL_MAX_POSTS, 200);
+  assert.equal(feed.state.posts.length, 200);
+  assert.equal(feed.state.posts[0].id, 260, '顶部先加载的 40 条被移除');
+  assert.equal(feed.state.posts.at(-1).id, 61);
+  assert.deepEqual(removedBatches[0], Array.from({ length: 40 }, (_, index) => 300 - index));
+});
+
+test('a published post is prepended without disturbing the loaded pages', async () => {
+  const feed = createWallFeed({
+    requestPage: async ({ before }) => (before == null
+      ? { posts: wallPosts(100, 20), next_before: 81 }
+      : { posts: wallPosts(80, 20), next_before: null }),
+  });
+  await feed.loadFirst();
+  feed.prependPost({ ...wallPost(101), name: '新来的' });
+  assert.equal(feed.state.posts[0].id, 101);
+  assert.equal(feed.state.posts.length, 21);
+  assert.equal(feed.state.nextBefore, 81, '新帖不影响分页游标');
+
+  await feed.loadMore();
+  assert.deepEqual(feed.state.posts.map(post => post.id).slice(0, 2), [101, 100]);
+  assert.equal(feed.state.posts.length, 41);
+});
+
+test('expanding replies loads once; collapse and re-expand keep loaded pages, then auto-continue', async () => {
+  const calls = [];
+  const firstPage = wallReplies(81, 20);
+  const earlier = wallReplies(76, 5);
+  const pager = createReplyPager({
+    requestPage: async ({ before }) => {
+      calls.push(before);
+      if (before == null) return { replies: firstPage, reply_count: 25, next_before: 81 };
+      return { replies: earlier, reply_count: 25, next_before: null };
+    },
+    preview: firstPage.slice(-WALL_RECENT_REPLIES),
+    replyCount: 25,
+  });
+
+  await pager.expand();
+  assert.deepEqual(calls, [null], '展开只拉第一页');
+  assert.equal(pager.state.expanded, true);
+  assert.equal(pager.state.replies.length, 20);
+  assert.equal(pager.state.nextBefore, 81);
+  assert.deepEqual(pager.state.replies.map(reply => reply.id), firstPage.map(reply => reply.id), '回复按时间正序');
+
+  pager.collapse();
+  assert.equal(pager.state.expanded, false);
+  assert.equal(pager.state.replies.length, 20, '收起保留已加载页');
+  await pager.expand();
+  assert.deepEqual(calls, [null], '收起再展开不重复请求已加载页');
+
+  // 展开后的「加载更早的回复」是触底目标：用同一个观察器桩模拟滚到按钮上。
+  const { factory, observers } = fakeObserverFactory();
+  const watcher = createReachWatcher({ createObserver: factory });
+  const button = { id: 'load-earlier' };
+  let autoLoad = null;
+  attachReachLoader({
+    watcher,
+    target: button,
+    shouldLoad: () => pager.state.expanded && !pager.state.loading
+      && !pager.state.error && pager.state.nextBefore != null,
+    load: () => { autoLoad = pager.loadMore(); },
+  });
+  observers[0].fire(button);
+  observers[0].fire(button);
+  assert.deepEqual(calls, [null, 81], '触底自动续页，且加载中不重复请求');
+  await autoLoad;
+  assert.equal(pager.state.replies.length, 25);
+  assert.equal(pager.state.nextBefore, null);
+  assert.equal(pager.state.replyCount, 25);
+
+  observers[0].fire(button);
+  assert.deepEqual(calls, [null, 81], '全部加载后不再请求');
+});
+
+test('reply pagination failure keeps loaded replies and retries with the same cursor', async () => {
+  const calls = [];
+  let failOnce = true;
+  const pager = createReplyPager({
+    requestPage: async ({ before }) => {
+      calls.push(before);
+      if (before == null) return { replies: wallReplies(81, 20), reply_count: 25, next_before: 81 };
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('回复加载失败');
+      }
+      return { replies: wallReplies(76, 5), reply_count: 25, next_before: null };
+    },
+    preview: wallReplies(81, 20).slice(-3),
+    replyCount: 25,
+  });
+
+  await pager.expand();
+  assert.equal(await pager.loadMore(), false);
+  assert.equal(pager.state.replies.length, 20, '失败保留已加载回复');
+  assert.equal(pager.state.error, '回复加载失败');
+  assert.equal(await pager.loadMore(), false);
+  assert.deepEqual(calls, [null, 81], '失败后不自动重发');
+
+  assert.equal(await pager.retry(), true);
+  assert.deepEqual(calls, [null, 81, 81], '重试沿用同一个游标');
+  assert.equal(pager.state.replies.length, 25);
+  assert.equal(pager.state.error, '');
+});
+
+test('reply section renders retry, collapse and the end of pagination', () => {
+  const replies = wallReplies(96, 5);
+  const failed = renderReplySection({ id: 7 }, {
+    replies, replyCount: 25, expanded: true, nextBefore: 81, error: '接口超时', now: NOW,
+  });
+  assert.equal((failed.match(/data-reply-id=/g) || []).length, 5, '失败时已加载回复仍在');
+  assert.match(failed, /data-retry-replies="7"/);
+  assert.match(failed, /加载失败，点此重试/);
+  assert.doesNotMatch(failed, /data-load-earlier/);
+  assert.match(failed, /接口超时/);
+
+  const expanded = renderReplySection({ id: 7 }, {
+    replies, replyCount: 25, expanded: true, nextBefore: 81, now: NOW,
+  });
+  assert.match(expanded, /data-load-earlier="7"/);
+  assert.match(expanded, /data-collapse-replies="7"/);
+  assert.match(expanded, /收起回复/);
+  assert.doesNotMatch(expanded, /没有更早的回复了/);
+
+  const ended = renderReplySection({ id: 7 }, {
+    replies, replyCount: 25, expanded: true, nextBefore: null, now: NOW,
+  });
+  assert.match(ended, /没有更早的回复了/);
+  assert.doesNotMatch(ended, /data-load-earlier/);
+
+  const collapsed = renderReplySection({ id: 7 }, {
+    replies, replyCount: 25, now: NOW,
+  });
+  assert.match(collapsed, /查看全部 25 条回复/);
+  assert.doesNotMatch(collapsed, /data-collapse-replies/);
+});
+
+test('failed images keep a placeholder, reload safely and stay inside the grid', () => {
+  const url = '/api/files/f_1234567890abcdef1234/photo.png';
+  const html = renderPost({
+    id: 3, name: '', text: '带图', created_at: ISO(0),
+    images: [{ id: 'f_1234567890abcdef1234', filename: 'photo.png', url }],
+  }, { now: NOW });
+  assert.match(html, /class="wall-thumb-fallback" hidden/);
+  assert.match(html, /图片加载失败/);
+  assert.match(html, /重新加载/);
+  assert.match(html, /data-wall-label="查看第 1 张大图"/, '断图后读屏文案仍可恢复');
+  assert.match(html, /loading="lazy"/);
+
+  assert.equal(imageRetryUrl(url, 42), `${url}?retry=42`);
+  assert.equal(imageRetryUrl(`${url}?format=json`, 42), `${url}?format=json&retry=42`);
+  assert.equal(imageRetryUrl('javascript:alert(1)', 42), '');
+  assert.equal(imageRetryUrl('http://insecure.example/a.png', 42), '');
+
+  const css = readFileSync(new URL('../web/wall.css', import.meta.url), 'utf8');
+  assert.match(css, /\.wall-thumb\.is-broken img \{ display: none; \}/);
+  assert.match(css, /\.wall-grid-1 \.wall-thumb\.is-broken \{ min-height: 160px; \}/);
+});
+
+test('auto-loading falls back to the button and CSS keeps the footer in normal flow', () => {
+  // node 里没有 IntersectionObserver：观察器不可用时保留「加载更多」按钮。
+  const watcher = createReachWatcher();
+  assert.equal(watcher.supported, false);
+  assert.equal(attachReachLoader({ watcher, target: {}, load: () => {} }), null);
+  assert.match(renderFeedFooter({ started: true, hasMore: true, count: 20 }), /data-wall-more/);
+
+  const css = readFileSync(new URL('../web/wall.css', import.meta.url), 'utf8');
+  const footer = (css.match(/(?:^|\n)\.wall-feed-footer \{[^}]*\}/) || [''])[0];
+  assert.match(footer, /min-height: 36px/, '空 footer 也保持可观察的高度');
+  assert.doesNotMatch(footer, /position: fixed/, '底部加载指示不遮挡回复输入框');
+  assert.match(css, /html \{ overflow-anchor: none; \}/, '滚动补偿由脚本负责，只补一次');
+  assert.match(css, /@keyframes wall-spin/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.wall-spinner-dot \{ animation: none; \}/);
 });

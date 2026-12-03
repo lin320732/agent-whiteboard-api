@@ -1,6 +1,9 @@
 /* 图墙 · 足迹：移动优先的图文记录墙。复用 web/style.css 的设计令牌与控件习惯，
    只补这一页需要的布局；不引入任何框架或外部资源。 */
 
+/* 滚动位置由脚本自己补偿（移除顶部旧帖时），关掉浏览器滚动锚定避免补偿两次。 */
+html { overflow-anchor: none; }
+
 .wall-body {
   background: var(--bg);
   padding: 0;
@@ -389,6 +392,7 @@
 }
 
 .wall-replies-more,
+.wall-replies-collapse,
 .wall-reply-toggle {
   padding: 5px 12px;
   border: 1px solid var(--line);
@@ -400,6 +404,7 @@
 }
 
 .wall-replies-more:hover,
+.wall-replies-collapse:hover,
 .wall-reply-toggle:hover {
   background: var(--accent-soft);
   border-color: var(--accent-border);
@@ -408,6 +413,12 @@
 .wall-replies-more:disabled {
   color: var(--ink-muted);
   cursor: progress;
+}
+
+.wall-replies-retry {
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
 }
 
 .wall-reply-form {
@@ -441,6 +452,7 @@
 .wall-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 .wall-thumb {
+  position: relative;
   padding: 0;
   min-width: 0;
   border: 0;
@@ -450,6 +462,32 @@
   aspect-ratio: 1;
   cursor: zoom-in;
 }
+
+/* 图片加载失败：保留格子高度，显示占位与「重新加载」，整块可点重试。 */
+.wall-thumb.is-broken { cursor: pointer; }
+.wall-thumb.is-broken img { display: none; }
+
+.wall-thumb-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px;
+  background: var(--surface-soft);
+  color: var(--ink-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.wall-thumb-reload {
+  color: var(--accent-strong);
+  font-weight: 650;
+}
+
+.wall-grid-1 .wall-thumb.is-broken { min-height: 160px; }
 
 .wall-grid-1 .wall-thumb { aspect-ratio: auto; max-height: 420px; }
 
@@ -477,6 +515,18 @@
   border-radius: var(--radius-panel);
 }
 
+/* ---- 列表底部状态：转圈 / 加载更多 / 重试 / 没有更多了 ---- */
+/* footer 固定留在 DOM 里，作为 IntersectionObserver 的触底目标；内容随状态替换。 */
+.wall-feed-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 0;
+}
+
 .wall-more {
   justify-self: center;
   padding: 9px 20px;
@@ -488,6 +538,97 @@
 }
 
 .wall-more:hover { background: var(--surface-hover); }
+
+.wall-spinner {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wall-spinner-dot {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--line);
+  border-top-color: var(--accent);
+  border-radius: 999px;
+  animation: wall-spin 0.8s linear infinite;
+}
+
+@keyframes wall-spin {
+  to { transform: rotate(360deg); }
+}
+
+.wall-retry {
+  padding: 9px 18px;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-pill);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.wall-retry:hover { background: var(--danger-soft); filter: brightness(0.97); }
+
+.wall-feed-end,
+.wall-replies-end {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.wall-replies-end { font-size: 12px; }
+
+/* ---- 首次进入的骨架屏：只在第一页返回前出现，带一点流光 ---- */
+.wall-skeleton {
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+}
+
+.wall-skeleton-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.wall-skeleton-avatar {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  background: var(--line-soft);
+}
+
+.wall-skeleton-line {
+  display: block;
+  height: 12px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--surface-soft), var(--line-soft), var(--surface-soft));
+  background-size: 200% 100%;
+  animation: wall-shimmer 1.2s ease-in-out infinite;
+}
+
+.wall-skeleton-line.is-short { width: 40%; }
+.wall-skeleton-line.is-medium { width: 72%; }
+
+@keyframes wall-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wall-spinner-dot { animation: none; }
+  .wall-skeleton-line { animation: none; }
+}
 
 .wall-gate {
   padding: 24px 20px;

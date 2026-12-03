@@ -93,17 +93,36 @@ export function planImageSelection(pending, incoming, max = WALL_MAX_IMAGES) {
   };
 }
 
+// 图片加载失败时挂在缩略图上的占位：不打断九宫格高度，点整块即可重新加载。
+// 失败状态由 wall.js 的 error 捕获加上 is-broken；占位默认 hidden，避免首屏闪烁。
+function renderThumbFallback() {
+  return '<span class="wall-thumb-fallback" hidden>'
+    + '<span class="wall-thumb-fallback-text">图片加载失败</span>'
+    + '<span class="wall-thumb-reload">重新加载</span>'
+    + '</span>';
+}
+
 function renderImages(images) {
   const safe = (Array.isArray(images) ? images : [])
     .map(image => ({ url: safeImageUrl(image?.url), filename: String(image?.filename ?? '') }))
     .filter(image => image.url);
   if (!safe.length) return '';
-  const items = safe.map((image, index) => (
-    `<button type="button" class="wall-thumb" data-wall-image="${escapeHtml(image.url)}" data-wall-image-name="${escapeHtml(image.filename)}" aria-label="查看第 ${index + 1} 张大图">`
-    + `<img src="${escapeHtml(image.url)}" alt="${escapeHtml(image.filename || '图片')}" loading="lazy" decoding="async">`
-    + '</button>'
-  )).join('');
+  const items = safe.map((image, index) => {
+    const label = `查看第 ${index + 1} 张大图`;
+    return `<button type="button" class="wall-thumb" data-wall-image="${escapeHtml(image.url)}" data-wall-image-name="${escapeHtml(image.filename)}" data-wall-label="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">`
+      + `<img src="${escapeHtml(image.url)}" alt="${escapeHtml(image.filename || '图片')}" loading="lazy" decoding="async">`
+      + renderThumbFallback()
+      + '</button>';
+  }).join('');
   return `<div class="${imageGridClass(safe.length)}">${items}</div>`;
+}
+
+// 重新加载失败图片时用的地址：只接受安全地址，加一个时间戳绕开失败缓存。
+export function imageRetryUrl(raw, stamp = Date.now()) {
+  const url = safeImageUrl(raw);
+  if (!url) return '';
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}retry=${encodeURIComponent(String(stamp))}`;
 }
 
 // 编辑器缩略图：列数与帖子同一套（见 editorGridClass），1 张时按大图预览。
@@ -212,7 +231,8 @@ export function renderReplyForm(postId, draft = {}) {
 }
 
 // 主帖下方的回复区：默认显示最近 3 条；点击「查看全部 N 条回复」展开，
-// 展开后用 nextBefore 继续加载更早的回复。open 时附上就地回复输入框。
+// 展开后用 nextBefore 继续加载更早的回复（滚动到底部自动续页，按钮兜底）。
+// 展开后失败保留已加载内容，只把翻页按钮换成「加载失败，点此重试」。
 export function renderReplySection(post, {
   replies = [],
   replyCount = 0,
@@ -230,23 +250,35 @@ export function renderReplySection(post, {
   const total = Math.max(Number(replyCount) || 0, known.length);
   const visible = expanded ? known : known.slice(-WALL_RECENT_REPLIES);
   const hiddenCount = Math.max(0, total - visible.length);
+  const failed = Boolean(error) && expanded;
 
   let more = '';
   if (loading) {
-    more = `<button type="button" class="wall-replies-more" disabled>正在加载…</button>`;
+    more = '<button type="button" class="wall-replies-more" disabled>正在加载…</button>';
+  } else if (failed) {
+    more = `<button type="button" class="wall-replies-more wall-replies-retry" data-retry-replies="${id}">加载失败，点此重试</button>`;
   } else if (expanded) {
     if (nextBefore) more = `<button type="button" class="wall-replies-more" data-load-earlier="${id}">加载更早的回复${hiddenCount > 0 ? `（还有 ${hiddenCount} 条）` : ''}</button>`;
   } else if (hiddenCount > 0) {
     more = `<button type="button" class="wall-replies-more" data-show-replies="${id}">查看全部 ${total} 条回复</button>`;
   }
 
+  const collapsed = expanded
+    ? `<button type="button" class="wall-replies-collapse" data-collapse-replies="${id}">收起回复</button>`
+    : '';
+  const end = expanded && !loading && !error && !nextBefore && visible.length
+    ? '<p class="wall-replies-end">没有更早的回复了</p>'
+    : '';
+
   return `<section class="wall-replies" data-replies-for="${id}" aria-label="回复">`
     + (visible.length
       ? `<div class="wall-reply-list" data-reply-list>${visible.map(reply => renderReply(reply, { now, canDelete: canDeleteReply(reply) })).join('')}</div>`
       : '')
     + (error ? `<p class="wall-error wall-replies-error" role="alert">${escapeHtml(error)}</p>` : '')
+    + end
     + '<div class="wall-replies-actions">'
     + more
+    + collapsed
     + `<button type="button" class="wall-reply-toggle" data-reply-toggle="${id}" aria-expanded="${open ? 'true' : 'false'}">${open ? '收起' : '回复'}</button>`
     + '</div>'
     + (open ? renderReplyForm(id, draft) : '')
@@ -264,4 +296,41 @@ export function deleteConfirmMessage({ isReply = false, replyCount = 0 } = {}) {
 
 export function renderPosts(posts, options = {}) {
   return (Array.isArray(posts) ? posts : []).map(post => renderPost(post, options)).join('');
+}
+
+// 首次进入的骨架屏：纯占位，不带任何用户内容；条数与一页主帖接近但只露 3 条。
+export function renderPostSkeleton(count = 3) {
+  const one = '<div class="wall-skeleton" aria-hidden="true">'
+    + '<div class="wall-skeleton-head"><span class="wall-skeleton-avatar"></span><span class="wall-skeleton-line is-short"></span></div>'
+    + '<span class="wall-skeleton-line"></span>'
+    + '<span class="wall-skeleton-line is-medium"></span>'
+    + '</div>';
+  return Array.from({ length: Math.max(1, Number(count) || 1) }, () => one).join('');
+}
+
+// 列表底部的加载状态：首屏加载交给骨架屏，这里只负责翻页转圈、失败重试、
+// 兜底的「加载更多」按钮和结束态。返回的 HTML 由 wall.js 塞进固定的 footer 容器。
+export function feedFooterState({ started = false, loading = false, error = '', hasMore = false, count = 0 } = {}) {
+  if (error) return { kind: 'error', label: '加载失败，点此重试' };
+  if (loading) return { kind: started ? 'loading' : 'initial', label: '正在加载…' };
+  if (!started) return { kind: 'idle', label: '' };
+  if (hasMore) return { kind: 'more', label: '加载更多' };
+  if (count > 0) return { kind: 'end', label: '没有更多了' };
+  return { kind: 'empty', label: '' };
+}
+
+export function renderFeedFooter(options = {}) {
+  const footer = feedFooterState(options);
+  switch (footer.kind) {
+    case 'error':
+      return `<button type="button" class="wall-retry" data-wall-retry>${footer.label}</button>`;
+    case 'loading':
+      return `<p class="wall-spinner" role="status"><span class="wall-spinner-dot" aria-hidden="true"></span>${footer.label}</p>`;
+    case 'more':
+      return `<button type="button" class="wall-more" data-wall-more>${footer.label}</button>`;
+    case 'end':
+      return `<p class="wall-feed-end">${footer.label}</p>`;
+    default:
+      return '';
+  }
 }
