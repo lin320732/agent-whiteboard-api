@@ -676,15 +676,23 @@ function wallEntryBlock(slug) {
     + '</details>';
 }
 
-// 插在 </body> 之前的最后一个完整标签处；没有 body 就追加到末尾，绝不重排原文。
+// 必须插在最后一个 </body> 之前（而不是之后），避免产出 </body> 之后的非法结构；
+// 文档没有 body 结束标签时才追加到末尾。原文其余字节一律不动。
 function appendWallEntry(html, slug) {
-  const lower = html.toLowerCase();
-  const closeAt = lower.lastIndexOf('</body');
-  if (closeAt >= 0) {
-    const tagEnd = html.indexOf('>', closeAt);
-    if (tagEnd >= 0) return `${html.slice(0, tagEnd + 1)}${wallEntryBlock(slug)}${html.slice(tagEnd + 1)}`;
-  }
+  const closeRe = /<\/body\s*>/gi;
+  let lastClose = null;
+  let match;
+  while ((match = closeRe.exec(html)) !== null) lastClose = match;
+  if (lastClose) return `${html.slice(0, lastClose.index)}${wallEntryBlock(slug)}${html.slice(lastClose.index)}`;
   return `${html}${wallEntryBlock(slug)}`;
+}
+
+// 入口与 rewrite_for_cn 无关：只要别名存在、HTML 报告可访问，就应该带上它。
+// 幂等：报告里已经有 data-wall-entry 时不再重复插入。
+export function injectWallEntry(html, slug) {
+  const out = String(html ?? '');
+  if (!slug || !FILE_ALIAS_SLUG_RE.test(slug) || WALL_ENTRY_RE.test(out)) return out;
+  return appendWallEntry(out, slug);
 }
 
 export function rewriteHtmlForCn(html, env = null, { slug = '' } = {}) {
@@ -729,11 +737,7 @@ export function rewriteHtmlForCn(html, env = null, { slug = '' } = {}) {
   });
 
   // 4. 追加图墙入口（仅别名报告；报告正文一个字都不改，已有入口时不重复插入）
-  if (slug && FILE_ALIAS_SLUG_RE.test(slug) && !WALL_ENTRY_RE.test(out)) {
-    out = appendWallEntry(out, slug);
-  }
-
-  return out;
+  return injectWallEntry(out, slug);
 }
 
 async function sha256Hex(text) {
@@ -741,17 +745,16 @@ async function sha256Hex(text) {
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function buildAliasEtag(row, object, rewriteEnabled, env = null) {
-  const originSig = rewriteEnabled ? cnRewriteOrigins(env).map(o => o.toLowerCase()).join('|') : '';
-  // alias-v2 / cn3: CSP sandbox changed (allow-downloads, allow-popups-to-escape-sandbox),
-  // rewritten HTML no longer carries download flags, and it now carries the wall entry link.
-  // 304 responses never resend CSP or the rewritten body, so the validator must change to force
-  // every cached client back onto a fresh 200.
+// variant: 'cn3' 改写 + 入口、'cn3w' 只注入图墙入口（rewrite_for_cn=0 的 HTML）、'cn0' 原样字节。
+// 三种响应的正文互不相同，所以校验值也必须不同；304 不会重发正文或 CSP，升级时必须换种子，
+// 让缓存客户端重新取一次 200。
+async function buildAliasEtag(row, object, variant, env = null) {
+  const originSig = variant === 'cn3' ? cnRewriteOrigins(env).map(o => o.toLowerCase()).join('|') : '';
   const seed = [
     'alias-v2',
     row.id,
     object.httpEtag || `${row.r2_key}:${object.size ?? row.size ?? 0}`,
-    rewriteEnabled ? 'cn3' : 'cn0',
+    variant,
     originSig,
   ].join('\0');
   const hex16 = (await sha256Hex(seed)).slice(0, 16);
@@ -1428,11 +1431,15 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
     const rangeHeader = request.method === 'GET' ? request.headers.get('Range') : null;
     const rewriteEnabled = Boolean(alias.rewrite_for_cn);
 
-    const serveRewrittenHtml = async (fullObj, contentType, etag) => {
+    // 所有 HTML 报告都要加工：rewrite_for_cn 打开时做 CN 改写，关闭时只注入图墙入口。
+    // 加工后的正文与 R2 原对象不同，所以按加工内容给 Content-Length，并关闭 Range。
+    const serveHtmlReport = async (fullObj, contentType, etag, rewrite) => {
       const filename = fullObj.customMetadata?.filename || row.filename;
       const rawHtml = new TextDecoder().decode(await fullObj.arrayBuffer());
-      const rewrittenHtml = rewriteHtmlForCn(rawHtml, env, { slug: alias.slug });
-      const rewrittenBytes = new TextEncoder().encode(rewrittenHtml);
+      const servedHtml = rewrite
+        ? rewriteHtmlForCn(rawHtml, env, { slug: alias.slug })
+        : injectWallEntry(rawHtml, alias.slug);
+      const servedBytes = new TextEncoder().encode(servedHtml);
       const headers = buildCommonFileHeaders({
         contentType,
         filename,
@@ -1440,9 +1447,9 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
         cacheControl: 'no-cache',
         acceptRanges: 'none',
         etag,
-        contentLength: rewrittenBytes.byteLength,
+        contentLength: servedBytes.byteLength,
       });
-      return new Response(request.method === 'HEAD' ? null : rewrittenBytes, { status: 200, headers });
+      return new Response(request.method === 'HEAD' ? null : servedBytes, { status: 200, headers });
     };
 
     if (request.method === 'HEAD' || ifNoneMatch || rangeHeader) {
@@ -1450,22 +1457,23 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
       if (!headObj) fail('档案内容不存在', 404);
       const contentType = headObj.httpMetadata?.contentType || row.content_type || 'application/octet-stream';
       const filename = headObj.customMetadata?.filename || row.filename;
-      const rewriteActive = rewriteEnabled && baseMime(contentType) === 'text/html';
-      const etag = await buildAliasEtag(row, headObj, rewriteEnabled, env);
+      const isHtml = baseMime(contentType) === 'text/html';
+      const variant = isHtml ? (rewriteEnabled ? 'cn3' : 'cn3w') : 'cn0';
+      const etag = await buildAliasEtag(row, headObj, variant, env);
 
       // RFC 9110 §14.2: conditional validators take precedence over Range and avoid R2 body reads.
       if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
         const headers = new Headers(CORS);
         headers.set('Cache-Control', 'no-cache');
-        headers.set('Accept-Ranges', rewriteActive ? 'none' : 'bytes');
+        headers.set('Accept-Ranges', isHtml ? 'none' : 'bytes');
         headers.set('ETag', etag);
         return new Response(null, { status: 304, headers });
       }
 
-      if (rewriteActive) {
+      if (isHtml) {
         const fullObj = await fetchR2Object(env.FILES, row.r2_key, 'get');
         if (!fullObj) fail('档案内容不存在', 404);
-        return await serveRewrittenHtml(fullObj, contentType, etag);
+        return await serveHtmlReport(fullObj, contentType, etag, rewriteEnabled);
       }
 
       if (request.method === 'HEAD') {
@@ -1527,10 +1535,11 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
     if (!fullObj) fail('档案内容不存在', 404);
     const contentType = fullObj.httpMetadata?.contentType || row.content_type || 'application/octet-stream';
     const filename = fullObj.customMetadata?.filename || row.filename;
-    const rewriteActive = rewriteEnabled && baseMime(contentType) === 'text/html';
-    const etag = await buildAliasEtag(row, fullObj, rewriteEnabled, env);
-    if (rewriteActive) {
-      return await serveRewrittenHtml(fullObj, contentType, etag);
+    const isHtml = baseMime(contentType) === 'text/html';
+    const variant = isHtml ? (rewriteEnabled ? 'cn3' : 'cn3w') : 'cn0';
+    const etag = await buildAliasEtag(row, fullObj, variant, env);
+    if (isHtml) {
+      return await serveHtmlReport(fullObj, contentType, etag, rewriteEnabled);
     }
     const headers = buildCommonFileHeaders({
       contentType,

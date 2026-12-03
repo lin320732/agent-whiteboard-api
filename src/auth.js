@@ -161,7 +161,7 @@ export async function authRoute(request, env, principal, path) {
       .bind(await hashSecret(secret), user.id, new Date(now.getTime() + SESSION_AGE * 1000).toISOString(), now.toISOString()).run();
     return reply({ ok: true, user: { id: user.id, username: user.username, name: user.display_name || user.name, kind: user.kind, role: user.role } }, 200, cookie(secret));
   }
-  if (path === "/api/auth/me" && request.method === "GET") {
+  if ((path === "/api/auth/me" || path === "/api/me") && request.method === "GET") {
     return principal ? reply({ ok: true, user: { id: principal.id, username: principal.username, name: principal.display_name || principal.name, kind: principal.kind, role: principal.role, via: principal.via } }) : fail("未登录", 401);
   }
   if (path === "/api/auth/logout" && request.method === "POST") {

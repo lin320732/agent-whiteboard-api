@@ -4,12 +4,15 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import worker from '../src/index.js';
 import board from '../src/board.js';
-import { FILES_SCHEMA, rewriteHtmlForCn } from '../src/files.js';
+import { FILES_SCHEMA, injectWallEntry, rewriteHtmlForCn } from '../src/files.js';
+import { canDeletePost } from '../web/wall-view.js';
 import { resetWallRateLimits } from '../src/wall.js';
 import { fixture } from './helpers.mjs';
 
 const GATE_SECRET = 'test-wall-gate-secret';
 const ALIAS_PASSWORD = 'wall-test-pass-2026';
+// 别名页面现在一律带「图墙 · 足迹」入口；比较报告正文时先去掉这个固定块。
+const withoutWallEntry = html => String(html).replace(/<details data-wall-entry[\s\S]*?<\/details>/, '');
 const GATE_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'";
 const REPORT_BODY = 'WALL-REPORT-BODY-SECRET';
 const REPORT_HTML = `<!DOCTYPE html><html><head><title>活动报告</title></head><body><h1>${REPORT_BODY}</h1></body></html>`;
@@ -369,44 +372,107 @@ test('rate limits: 5 posts and 20 images per IP per alias per 10 minutes, then 4
   assert.ok(Number(imageLimited.headers.get('Retry-After')) > 0);
 });
 
-test('only the author token or an admin session can delete a post', async () => {
+test('author tokens and admin sessions can delete; admins do it through the board proxy', async () => {
   resetWallRateLimits();
   const f = await fixture();
   await makeAlias(f, { slug: 'delete-me', rewrite: false, filename: 'delete.html' });
+  // 真正经过 Board Worker 的请求：/api/* 会转发 wb_session，/s/* 只转发 wba_*。
+  const boardEnv = {
+    API: { async fetch(request) { return worker.fetch(request, f.env, {}); } },
+    ASSETS: { async fetch() { throw Error('wall API must not reach static assets'); } },
+  };
+  const boardCall = async (path, init = {}) => {
+    const res = await board.fetch(new Request(`https://board.test${path}`, init), boardEnv);
+    const text = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+    return { status: res.status, headers: res.headers, text, data };
+  };
 
   const first = await postText(f, 'delete-me', '作者自己的帖子');
   assert.equal(first.status, 201);
   const second = await postText(f, 'delete-me', '别人的帖子', { headers: { 'CF-Connecting-IP': '198.51.100.31' } });
   assert.equal(second.status, 201);
 
-  const noToken = await call(f, 'DELETE', `/s/delete-me/wall/posts/${first.data.post.id}`);
+  // ---- 作者本人：X-Wall-Token ----
+  const noToken = await boardCall(`/s/delete-me/wall/posts/${first.data.post.id}`, { method: 'DELETE' });
   assert.equal(noToken.status, 403);
-
-  const wrongToken = await call(f, 'DELETE', `/s/delete-me/wall/posts/${first.data.post.id}`, {
+  const wrongToken = await boardCall(`/s/delete-me/wall/posts/${first.data.post.id}`, {
+    method: 'DELETE',
     headers: { 'X-Wall-Token': second.data.wall_token },
   });
-  assert.equal(wrongToken.status, 403);
-  assert.equal((await call(f, 'GET', '/s/delete-me/wall/posts')).data.posts.length, 2);
+  assert.equal(wrongToken.status, 403, '别人的 wall_token 不能删这条帖子');
+  assert.equal((await boardCall('/s/delete-me/wall/posts')).data.posts.length, 2);
 
-  const byAuthor = await call(f, 'DELETE', `/s/delete-me/wall/posts/${first.data.post.id}`, {
+  const byAuthor = await boardCall(`/s/delete-me/wall/posts/${first.data.post.id}`, {
+    method: 'DELETE',
     headers: { 'X-Wall-Token': first.data.wall_token },
   });
   assert.equal(byAuthor.status, 200, JSON.stringify(byAuthor.data));
   assert.equal(byAuthor.data.deleted, first.data.post.id);
 
-  const adminCookie = f.admin.Cookie;
-  const byAdmin = await call(f, 'DELETE', `/s/delete-me/wall/posts/${second.data.post.id}`, {
+  // ---- 管理员：经 Board 登录 → /api/me → /api/wall/posts/:id ----
+  const adminUser = await f.request('POST', '/api/admin/users', {
+    username: 'walladmin', name: 'Wall Admin', role: 'admin',
+  }, f.admin);
+  assert.equal(adminUser.status, 201, JSON.stringify(adminUser.data));
+  const login = await boardCall('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://board.test' },
+    body: JSON.stringify({ username: 'walladmin', password: adminUser.data.password }),
+  });
+  assert.equal(login.status, 200, JSON.stringify(login.data));
+  const adminCookie = login.headers.get('Set-Cookie').split(';')[0];
+
+  const me = await boardCall('/api/me', { headers: { Cookie: adminCookie } });
+  assert.equal(me.status, 200);
+  assert.equal(me.data.user.kind, 'human');
+  assert.equal(me.data.user.role, 'admin');
+
+  // 列表经 Board 的 /s/* 读取（页面数据来源）；管理员身份由 /api/me 补上，所以页面显示删除按钮
+  const listBefore = await boardCall('/s/delete-me/wall/posts', { headers: { Cookie: adminCookie } });
+  assert.equal(listBefore.status, 200);
+  const target = listBefore.data.posts.find(post => post.id === second.data.post.id);
+  assert.ok(target, '管理员能看到别人的帖子');
+  assert.equal(target.can_delete, false, '/s/* 不转发 wb_session，服务端这里只能按作者判断');
+  assert.equal(canDeletePost(target, { isAdmin: true }), true, '页面按 /api/me 的管理员身份显示删除');
+
+  // 未登录 / 非管理员调管理员删除接口：401 / 403
+  const anonymous = await boardCall(`/api/wall/posts/${second.data.post.id}`, { method: 'DELETE' });
+  assert.equal(anonymous.status, 401);
+  const agentDelete = await boardCall(`/api/wall/posts/${second.data.post.id}`, {
+    method: 'DELETE',
+    headers: { ...f.worker.auth, Origin: 'https://board.test' },
+  });
+  assert.equal(agentDelete.status, 403);
+
+  const byAdmin = await boardCall(`/api/wall/posts/${second.data.post.id}`, {
+    method: 'DELETE',
     headers: { Cookie: adminCookie, Origin: 'https://board.test' },
   });
   assert.equal(byAdmin.status, 200, JSON.stringify(byAdmin.data));
+  assert.equal(byAdmin.data.deleted, second.data.post.id);
+  const listAfter = await boardCall('/s/delete-me/wall/posts', { headers: { Cookie: adminCookie } });
+  assert.equal(listAfter.data.posts.some(post => post.id === second.data.post.id), false, '删除后列表里消失');
 
-  const missing = await call(f, 'DELETE', `/s/delete-me/wall/posts/${second.data.post.id}`, {
+  const missing = await boardCall(`/api/wall/posts/${second.data.post.id}`, {
+    method: 'DELETE',
     headers: { Cookie: adminCookie, Origin: 'https://board.test' },
   });
   assert.equal(missing.status, 404);
 
-  // can_delete 跟着作者令牌走：带令牌时才为 true
+  // 服务端语义：直接带管理员会话读 /s/* 列表时 can_delete 如实为 true（Board 上由 /api/me 补足）
   const third = await postText(f, 'delete-me', '第三条', { headers: { 'CF-Connecting-IP': '198.51.100.32' } });
+  assert.equal(third.status, 201);
+  const direct = await call(f, 'GET', '/s/delete-me/wall/posts', { headers: { Cookie: adminCookie } });
+  assert.equal(direct.data.posts.length, 1);
+  assert.equal(direct.data.posts[0].can_delete, true);
+
+  // 作者 can_delete 跟着自己的 wall_token 走
   const withoutToken = await call(f, 'GET', '/s/delete-me/wall/posts');
   assert.equal(withoutToken.data.posts.find(post => post.id === third.data.post.id).can_delete, false);
   const withToken = await call(f, 'GET', '/s/delete-me/wall/posts', { headers: { 'X-Wall-Token': third.data.wall_token } });
@@ -426,22 +492,35 @@ test('report pages get a script-free wall entry that leaves the original body un
   assert.match(page.text, /<details data-wall-entry open/);
   assert.doesNotMatch(page.text.slice(page.text.indexOf('data-wall-entry')), /<script/i);
 
-  // 关掉 rewrite_for_cn 的别名保持原样（图墙按钮属于改写阶段）
+  // 关掉 rewrite_for_cn 的别名同样要有入口：入口在别名响应阶段注入，与 CN 改写无关
   const plain = await makeAlias(f, { slug: 'entry-plain', rewrite: false, filename: 'plain-report.html' });
   const plainPage = await call(f, 'GET', `/s/${plain.alias.slug}`);
   assert.equal(plainPage.status, 200);
-  assert.equal(plainPage.text, REPORT_HTML);
+  assert.match(plainPage.text, new RegExp(`<a href="/s/${plain.alias.slug}/wall" target="_blank" rel="noopener"`));
+  assert.ok(plainPage.text.indexOf('data-wall-entry') < plainPage.text.lastIndexOf('</body>'));
+  assert.match(plainPage.text, /<\/body><\/html>$/);
+  assert.equal(withoutWallEntry(plainPage.text), REPORT_HTML);
 
   // 纯函数：只插一处，重复应用不会叠加
   const once = rewriteHtmlForCn(REPORT_HTML, null, { slug: 'entry-report' });
   const twice = rewriteHtmlForCn(once, null, { slug: 'entry-report' });
   assert.equal(twice, once);
   assert.equal(once.match(/data-wall-entry/g).length, 1);
-  assert.equal(once.replace(/<details data-wall-entry[\s\S]*<\/details>/, ''), REPORT_HTML);
+  assert.equal(withoutWallEntry(once), REPORT_HTML);
   // 没有 slug 时完全不动（既有调用方和缓存继续生效）
   assert.equal(rewriteHtmlForCn(REPORT_HTML), REPORT_HTML);
   // 非法 slug 不会注入
   assert.equal(rewriteHtmlForCn(REPORT_HTML, null, { slug: 'Bad Slug' }), REPORT_HTML);
+
+  // 入口必须落在 </body> 之前；没有 body 结束标签时才追加到末尾
+  assert.ok(once.indexOf('data-wall-entry') < once.lastIndexOf('</body>'));
+  assert.match(once, /<\/body><\/html>$/);
+  assert.equal(once.slice(once.lastIndexOf('</body>')), '</body></html>');
+  const noBody = injectWallEntry('<h1>只有片段</h1>', 'entry-report');
+  assert.equal(withoutWallEntry(noBody), '<h1>只有片段</h1>');
+  assert.ok(noBody.indexOf('data-wall-entry') > noBody.indexOf('<h1>'));
+  const upperBody = injectWallEntry('<HTML><BODY><p>x</p></BODY></HTML>', 'entry-report');
+  assert.ok(upperBody.indexOf('data-wall-entry') < upperBody.lastIndexOf('</BODY>'));
 });
 
 test('board serves the static wall page only after the API confirms the alias is unlocked', async () => {

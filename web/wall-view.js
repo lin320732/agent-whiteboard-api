@@ -67,6 +67,12 @@ function renderImages(images) {
   return `<div class="${imageGridClass(safe.length)}">${items}</div>`;
 }
 
+// 谁能删：帖子自带的 can_delete（服务端按作者令牌或管理员会话判断）、本机存着的作者令牌，
+// 或者页面通过 /api/me 确认的管理员身份。最终仍由服务端校验。
+export function canDeletePost(post, { isAdmin = false, hasToken = false } = {}) {
+  return Boolean(post?.can_delete) || Boolean(hasToken) || Boolean(isAdmin);
+}
+
 export function renderPost(post, { now = Date.now(), canDelete = false } = {}) {
   const id = Number(post?.id) || 0;
   const name = displayName(post?.name);

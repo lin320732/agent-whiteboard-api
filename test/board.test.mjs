@@ -423,5 +423,7 @@ test("board end-to-end password alias keeps no-store on the gate, forwards Set-C
   }), boardEnv);
   assert.equal(read.status, 200);
   assert.equal(read.headers.get("Cache-Control"), "no-cache");
-  assert.equal(await read.text(), html);
+  const served = await read.text();
+  assert.match(served, /data-wall-entry/);
+  assert.equal(served.replace(/<details data-wall-entry[\s\S]*?<\/details>/, ""), html);
 });

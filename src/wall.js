@@ -459,6 +459,16 @@ async function uploadWallImage(request, env, alias) {
   }, 201);
 }
 
+// 删帖：连带清掉这条帖子引用的图片（R2 对象 + stored_files 记录），避免留下无法回收的孤儿。
+async function deleteWallPostRecord(env, row) {
+  for (const image of parseWallImages(row.images)) {
+    const file = await env.DB.prepare('SELECT r2_key FROM stored_files WHERE id=?').bind(image.id).first();
+    if (file?.r2_key && env.FILES) await env.FILES.delete(file.r2_key).catch(() => {});
+    await env.DB.prepare('DELETE FROM stored_files WHERE id=?').bind(image.id).run();
+  }
+  await env.DB.prepare('DELETE FROM wall_posts WHERE id=?').bind(row.id).run();
+}
+
 async function deleteWallPost(request, env, alias, rawId) {
   if (request.method !== 'DELETE') {
     const res = wallError(new FileError('不支持此方法', 405));
@@ -477,14 +487,33 @@ async function deleteWallPost(request, env, alias, rawId) {
   const tokenHash = token ? await hashSecret(token) : '';
   if (!canDeletePost(row, { admin, tokenHash })) fail('没有删除权限', 403);
 
-  // 连带清掉这条帖子引用的图片（R2 对象 + stored_files 记录），避免留下无法回收的孤儿。
-  for (const image of parseWallImages(row.images)) {
-    const file = await env.DB.prepare('SELECT r2_key FROM stored_files WHERE id=?').bind(image.id).first();
-    if (file?.r2_key && env.FILES) await env.FILES.delete(file.r2_key).catch(() => {});
-    await env.DB.prepare('DELETE FROM stored_files WHERE id=?').bind(image.id).run();
-  }
-  await env.DB.prepare('DELETE FROM wall_posts WHERE id=?').bind(id).run();
+  await deleteWallPostRecord(env, row);
   return wallJson({ slug: alias.slug, deleted: id });
+}
+
+// 管理员删除走 /api/*（Board 只在这一层转发 wb_session）：/s/* 的 Cookie 隔离保持不变，
+// 图墙页面用 /api/me 判断管理员后调用这里。作者本人仍走 X-Wall-Token。
+export async function wallAdminRoute(request, env, principal, path) {
+  const match = /^\/api\/wall\/posts\/([0-9]{1,15})$/.exec(String(path || ''));
+  if (!match) return null;
+  try {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: WALL_CORS });
+    if (!principal?.id) fail('需要管理员登录', 401);
+    if (!permit(principal, 'admin') || !originAllowed(request, env, principal)) fail('仅管理员可删除图墙帖子', 403);
+    if (request.method !== 'DELETE') {
+      const res = wallError(new FileError('不支持此方法', 405));
+      res.headers.set('Allow', 'DELETE, OPTIONS');
+      return res;
+    }
+    const id = Number(match[1]);
+    const row = await env.DB.prepare('SELECT * FROM wall_posts WHERE id=?').bind(id).first();
+    if (!row || row.status !== 'visible') fail('帖子不存在或已删除', 404);
+    await deleteWallPostRecord(env, row);
+    return wallJson({ deleted: id });
+  } catch (e) {
+    if (e instanceof FileError) return wallError(e);
+    throw e;
+  }
 }
 
 // 在 servePublicAliasRequest 之前调用；不是 /s/:slug/wall* 的请求返回 null，交回原有路由。

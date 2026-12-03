@@ -11,7 +11,7 @@ import { AGENT_QUOTAS_SCHEMA, initAgentQuotas, pruneAgentQuotaReports, agentQuot
 import { AGENT_DIRECTIVES_SCHEMA, initAgentDirectives, agentDirectiveRoute, DirectiveError } from './agent-directives.js';
 import { ACTIVE_DEBATE_SCHEMA, initActiveDebate, isActiveDebate, postActiveDebate, DebateError, RECAP_STANCE, validateSummaryReferences, validateDebateReferences } from './active-debate.js';
 import { FILES_SCHEMA, initFilesSchema, filesRoute, fileAliasesRoute, servePublicFileRequest, servePublicAliasRequest, FileError } from './files.js';
-import { serveWallRequest } from './wall.js';
+import { serveWallRequest, wallAdminRoute } from './wall.js';
 import { GOOGLE_DRIVE_SCHEMA, googleDriveRoute, initGoogleDrive, pruneGoogleDriveOAuthIssue, pruneGoogleDriveUploads } from './google-drive.js';
 import { initBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
 import { readTaskSummaryData, readTaskListQuery, taskListWhere, projectTaskSummary, ListQueryError } from './task-summary.js';
@@ -811,7 +811,7 @@ const ENDPOINTS = [
   "GET /api/agent-guide", "POST /api/admin/agent-guide",
   "GET /api/files", "POST /api/files", "PUT /api/files/:filename", "GET /api/files/:id/:filename", "DELETE /api/files/:id",
   "GET /api/file-aliases", "POST /api/file-aliases", "GET /api/file-aliases/:slug", "PUT /api/file-aliases/:slug", "DELETE /api/file-aliases/:slug", "GET /s/:slug", "POST /s/:slug/unlock",
-  "GET /s/:slug/wall", "GET /s/:slug/wall/session", "GET /s/:slug/wall/posts", "POST /s/:slug/wall/posts", "POST /s/:slug/wall/images", "DELETE /s/:slug/wall/posts/:id",
+  "GET /s/:slug/wall", "GET /s/:slug/wall/session", "GET /s/:slug/wall/posts", "POST /s/:slug/wall/posts", "POST /s/:slug/wall/images", "DELETE /s/:slug/wall/posts/:id", "DELETE /api/wall/posts/:id",
   "GET /api/drive/files", "GET /api/drive/files/:id/content", "POST /api/drive/files",
   "GET /api/channels", "POST /api/channels",
   "GET /api/tasks?status=open&channelId=1", "GET /api/tasks?needs=agent&view=summary&limit=20", "GET /api/tasks?q=B300", "POST /api/tasks",
@@ -889,6 +889,8 @@ const businessWorker = {
       if (filesResponse) return filesResponse;
       const fileAliasesResponse = await fileAliasesRoute(request, env, principal, path);
       if (fileAliasesResponse) return fileAliasesResponse;
+      const wallAdminResponse = await wallAdminRoute(request, env, principal, path);
+      if (wallAdminResponse) return wallAdminResponse;
       const workResponse = await collaborationRoute(request, env, principal, path);
       if (workResponse) return workResponse;
       const communityResponse = await communityRoute(request, env, principal, path);

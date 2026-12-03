@@ -714,7 +714,7 @@ test('ETag, 304 head-only fast path, HEAD Content-Length, Range, rewrite toggle,
   assert.equal(f.FILES.stats.getCalls, getCallsBefore304, '304 must not read R2 body');
   assert.equal(f.FILES.stats.headCalls, headCallsBefore304 + 2);
 
-  // Toggling rewrite_for_cn=false changes ETag and returns original untouched HTML with Range support
+  // Toggling rewrite_for_cn=false changes ETag: CN 改写停止，但「图墙 · 足迹」入口仍然注入
   assert.equal((await f.request('PUT', '/api/file-aliases/cn-guide', {
     filename_prefix: '横店指南-',
     filename_suffix: '.html',
@@ -727,15 +727,20 @@ test('ETag, 304 head-only fast path, HEAD Content-Length, Range, rewrite toggle,
   assert.equal(getRaw.status, 200);
   const etagRaw = getRaw.headers.get('ETag');
   assert.notEqual(etagRaw, etag1);
-  assert.equal(getRaw.headers.get('Accept-Ranges'), 'bytes');
-  assert.equal(await getRaw.text(), rawHtml);
+  assert.equal(getRaw.headers.get('Accept-Ranges'), 'none');
+  const rawServed = await getRaw.text();
+  assert.match(rawServed, /data-wall-entry/);
+  assert.match(rawServed, /<\/body><\/html>$/);
+  assert.equal(withoutWallEntry(rawServed), rawHtml);
+  const rawServedBytes = new TextEncoder().encode(rawServed).byteLength;
 
-  // HEAD on non-rewritten HTML does 0 R2 get calls
+  // 注入后的正文与 R2 对象不同，HEAD 需要读一次正文才能给出准确 Content-Length
   const getsBeforeHead = f.FILES.stats.getCalls;
   const headRaw = await worker.fetch(new Request('https://board.test/s/cn-guide', { method: 'HEAD' }), f.env, {});
   assert.equal(headRaw.status, 200);
-  assert.equal(Number(headRaw.headers.get('Content-Length')), new TextEncoder().encode(rawHtml).byteLength);
-  assert.equal(f.FILES.stats.getCalls, getsBeforeHead);
+  assert.equal(Number(headRaw.headers.get('Content-Length')), rawServedBytes);
+  assert.equal(headRaw.headers.get('Accept-Ranges'), 'none');
+  assert.equal(f.FILES.stats.getCalls, getsBeforeHead + 1);
 
   // Upload v19 -> old ETag returns 200 with new v19 content
   const v19 = await f.request('POST', '/api/files', {

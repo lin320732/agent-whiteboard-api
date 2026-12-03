@@ -7,6 +7,8 @@ const GATE_SECRET = 'test-alias-gate-secret';
 const GATE_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'";
 const REPORT_BODY = 'TOPSECRET-REPORT-BODY';
 const REPORT_HTML = `<!DOCTYPE html><html><head><title>季度报告</title></head><body><h1>${REPORT_BODY}</h1></body></html>`;
+// 别名页面现在一律带「图墙 · 足迹」入口；比较报告正文时先去掉这个固定块。
+const withoutWallEntry = html => String(html).replace(/<details data-wall-entry[\s\S]*?<\/details>/, '');
 
 const formRequest = (path, fields, headers = {}) => new Request(`https://board.test${path}`, {
   method: 'POST',
@@ -93,14 +95,16 @@ test('protected alias serves only the password page until the correct password s
   assert.equal(unlocked.status, 200);
   assert.equal(unlocked.headers.get('Cache-Control'), 'no-cache');
   assert.match(unlocked.headers.get('Content-Security-Policy'), /sandbox allow-scripts/);
-  assert.equal(await unlocked.text(), REPORT_HTML);
+  const unlockedHtml = await unlocked.text();
+  assert.match(unlockedHtml, /data-wall-entry/);
+  assert.equal(withoutWallEntry(unlockedHtml), REPORT_HTML);
 
   const unlockedHead = await worker.fetch(new Request('https://board.test/s/gated-report', {
     method: 'HEAD',
     headers: { Cookie: cookie },
   }), f.env, {});
   assert.equal(unlockedHead.status, 200);
-  assert.equal(Number(unlockedHead.headers.get('Content-Length')), new TextEncoder().encode(REPORT_HTML).byteLength);
+  assert.equal(Number(unlockedHead.headers.get('Content-Length')), new TextEncoder().encode(unlockedHtml).byteLength);
 
   // Cookie 只对本别名有效：换成别的 slug 名或别的值都回到密码页
   const foreign = await worker.fetch(new Request('https://board.test/s/gated-report', {
@@ -142,7 +146,7 @@ test('changing the password invalidates old cookies and clear_password restores 
   const newCookie = second.headers.get('Set-Cookie').split(';')[0];
   assert.notEqual(newCookie, oldCookie);
   const fresh = await worker.fetch(new Request('https://board.test/s/rotate-report', { headers: { Cookie: newCookie } }), f.env, {});
-  assert.equal(await fresh.text(), REPORT_HTML);
+  assert.equal(withoutWallEntry(await fresh.text()), REPORT_HTML);
 
   // 清除密码：匿名访问恢复公开响应，旧的解锁 Cookie 不再是门禁条件
   const cleared = await f.request('PUT', '/api/file-aliases/rotate-report', {
@@ -157,7 +161,7 @@ test('changing the password invalidates old cookies and clear_password restores 
   assert.equal(publicRes.status, 200);
   assert.equal(publicRes.headers.get('Cache-Control'), 'no-cache');
   assert.equal(publicRes.headers.get('Set-Cookie'), null);
-  assert.equal(await publicRes.text(), REPORT_HTML);
+  assert.equal(withoutWallEntry(await publicRes.text()), REPORT_HTML);
   assert.match(publicRes.headers.get('Content-Security-Policy'), /sandbox allow-scripts/);
   assert.ok(publicRes.headers.get('ETag').includes(file.id));
 });
@@ -169,13 +173,16 @@ test('unprotected aliases keep the exact public response and never show the gate
   const res = await worker.fetch(new Request('https://board.test/s/plain-report'), f.env, {});
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('Cache-Control'), 'no-cache');
-  assert.equal(res.headers.get('Accept-Ranges'), 'bytes');
+  // 入口是响应阶段注入的，正文不再是 R2 原字节，所以不再声明 Range。
+  assert.equal(res.headers.get('Accept-Ranges'), 'none');
   assert.equal(res.headers.get('Set-Cookie'), null);
-  assert.equal(await res.text(), REPORT_HTML);
+  const body = await res.text();
+  assert.match(body, /data-wall-entry/);
+  assert.equal(withoutWallEntry(body), REPORT_HTML);
 
   const head = await worker.fetch(new Request('https://board.test/s/plain-report', { method: 'HEAD' }), f.env, {});
   assert.equal(head.status, 200);
-  assert.equal(Number(head.headers.get('Content-Length')), new TextEncoder().encode(REPORT_HTML).byteLength);
+  assert.equal(Number(head.headers.get('Content-Length')), new TextEncoder().encode(body).byteLength);
 
   // 对公开别名提交解锁表单不会得到密码页，直接 303 回报告
   const unlock = await worker.fetch(formRequest('/s/plain-report/unlock', { password: 'anything' }), f.env, {});
@@ -324,7 +331,7 @@ test('missing ALIAS_GATE_SECRET fails closed with 503 for protected aliases only
 
   const publicRes = await worker.fetch(new Request('https://board.test/s/still-public-report'), envWithoutSecret, {});
   assert.equal(publicRes.status, 200);
-  assert.equal(await publicRes.text(), REPORT_HTML);
+  assert.equal(withoutWallEntry(await publicRes.text()), REPORT_HTML);
 });
 
 test('unlock ignores Origin and Sec-Fetch-Site so mobile WebViews and in-app browsers can submit', async () => {
@@ -420,5 +427,5 @@ test('five consecutive wrong passwords lock the IP/slug pair for 60 seconds', as
   const cookie = otherIp.headers.get('Set-Cookie').split(';')[0];
   const read = await worker.fetch(new Request('https://board.test/s/rate-limit-report', { headers: { Cookie: cookie } }), f.env, {});
   assert.equal(read.status, 200);
-  assert.equal(await read.text(), REPORT_HTML);
+  assert.equal(withoutWallEntry(await read.text()), REPORT_HTML);
 });

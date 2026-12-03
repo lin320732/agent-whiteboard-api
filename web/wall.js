@@ -4,6 +4,7 @@
 import {
   WALL_MAX_IMAGES,
   WALL_MAX_TEXT,
+  canDeletePost,
   clampText,
   displayName,
   normalizeNickname,
@@ -114,6 +115,7 @@ export function startWallPage() {
     slug,
     name: loadName(slug),
     tokens: loadTokens(slug),
+    isAdmin: false,
     posts: [],
     pending: [],
     nextBefore: null,
@@ -121,8 +123,8 @@ export function startWallPage() {
     busy: false,
   };
 
-  async function request(path, options = {}) {
-    const res = await fetch(`${base}${path}`, {
+  async function requestUrl(url, options = {}) {
+    const res = await fetch(url, {
       credentials: 'same-origin',
       cache: 'no-store',
       ...options,
@@ -142,6 +144,21 @@ export function startWallPage() {
     return data;
   }
 
+  const request = (path, options = {}) => requestUrl(`${base}${path}`, options);
+
+  // 管理员身份只能从 /api 这一层确认：Board 对 /s/* 不转发 wb_session（密码门禁的隔离）。
+  async function detectAdmin() {
+    try {
+      const res = await fetch('/api/me', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) return false;
+      const data = await res.json().catch(() => null);
+      const user = data?.user;
+      return Boolean(data?.ok && user?.kind === 'human' && user?.role === 'admin');
+    } catch {
+      return false;
+    }
+  }
+
   function setNameLabel() {
     els.nameLabel.textContent = displayName(state.name ?? '');
     els.nameButton.setAttribute('aria-label', `当前昵称：${displayName(state.name ?? '')}，点击修改`);
@@ -159,7 +176,7 @@ export function startWallPage() {
   }
 
   function canDelete(post) {
-    return Boolean(post?.can_delete) || Boolean(state.tokens[String(post?.id)]);
+    return canDeletePost(post, { isAdmin: state.isAdmin, hasToken: Boolean(state.tokens[String(post?.id)]) });
   }
 
   function renderList() {
@@ -349,10 +366,12 @@ export function startWallPage() {
   async function removePost(id) {
     if (!window.confirm('删除这条帖子？图片会一起删除，无法恢复。')) return;
     const token = state.tokens[String(id)];
+    // 管理员走 /api/wall/posts/:id（Board 在这里转发 wb_session）；作者用一次性 wall_token。
+    const adminRoute = state.isAdmin;
     try {
-      await request(`/posts/${id}`, {
+      await requestUrl(adminRoute ? `/api/wall/posts/${id}` : `${base}/posts/${id}`, {
         method: 'DELETE',
-        headers: token ? { 'X-Wall-Token': token } : {},
+        headers: !adminRoute && token ? { 'X-Wall-Token': token } : {},
       });
       state.posts = state.posts.filter(post => post.id !== Number(id));
       forgetToken(slug, id);
@@ -441,11 +460,12 @@ export function startWallPage() {
   promptNameOnce();
   setStatus('正在加载…');
 
-  request('/session').then(data => {
+  request('/session').then(async data => {
     const title = data.title || slug;
     els.title.textContent = title;
     document.title = `${title} · 足迹`;
     els.composer.hidden = false;
+    state.isAdmin = await detectAdmin();
     return loadPosts();
   }).catch(error => {
     if (error.status === 401) return showGate();

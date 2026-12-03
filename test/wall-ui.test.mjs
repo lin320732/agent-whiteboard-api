@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canDeletePost,
   clampText,
   displayName,
   escapeHtml,
@@ -71,6 +72,15 @@ test('relative time, nickname clamping and display defaults match the wall copy'
   assert.equal(displayName(''), '匿名');
   assert.equal(displayName('   '), '匿名');
   assert.equal(displayName('小满'), '小满');
+});
+
+test('delete visibility covers author token, server can_delete and admin detections', () => {
+  const other = { id: 9, name: '别人', text: 'x', created_at: ISO(1000), can_delete: false };
+  assert.equal(canDeletePost(other), false, '陌生访客看不到删除');
+  assert.equal(canDeletePost(other, { hasToken: true }), true, '本机存着作者令牌');
+  assert.equal(canDeletePost(other, { isAdmin: true }), true, '/api/me 确认的管理员对每条帖子都能删');
+  assert.equal(canDeletePost({ ...other, can_delete: true }), true, '服务端已判定可删');
+  assert.equal(canDeletePost(null, { isAdmin: true }), true);
 });
 
 test('renderPosts keeps order and picks the right image grid', () => {
