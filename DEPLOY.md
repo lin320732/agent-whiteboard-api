@@ -690,3 +690,145 @@ node "$CFCM" wrangler a4a41234 -- deploy
   ```
   如确需同时恢复 D1（本轮无结构与数据迁移，通常无需恢复数据库），可优先使用 Time Travel 书签 `00000a96-00000024-00005131-e6192f5166a2ac848bea7eaaa7340d13` 或 `.wrangler/releases/task-4-deploy-20261128/agent-whiteboard-pre-task-4-20261128.sql` 在主人明确确认后按 Cloudflare D1 恢复流程执行。
 - **发布证据目录**：`.wrangler/releases/task-4-deploy-20261128/`（0700，含脱敏前后测量 JSON、D1 备份与校验及完整报告 `DEPLOYMENT_REPORT.md`）。
+
+## 横店指南固定入口与大陆访问改写（task/11，2026-12-03，上海时间；已发布并匿名验收）
+
+- **授权与源码范围**：按主人 2026-12-03「日常任务」#1654 授权、#1662 改派及交接 m135 执行；本次远程备份、迁移、发布、管理员会话与唯一业务写入均由发布负责人处理。发布源码为 `main` / **`b2d04a3f9a5525755c71df0f0156356ebf30aee2`**。初始受跟踪工作区干净，仅有既存未跟踪 `.DS_Store`，原样保留。task/11 原提交 `3cba3fdf69a6add6d2763d141f75444a16bf9ab9` 与当前 HEAD 的整棵 tree 均为 `e1b525860e2294e83129ccd7e4eedc32ea20b71b`，全树 diff 为空；属于看板合入后的新提交 ID，跳过重复合并。未切换分支、stash、reset、clean、提交或推送。
+- **实际线上基线**：发布前下载两个 Worker 的编译代码及 source map，与已发布源码 `8f155043b4de50632a0e2e595543625720f80908` 及最近记录逐字节核对。API SHA-256 `f0004cb0b34382ca2398804810c32e65efdb0149076a7d5ad03938998b334b69`，Board SHA-256 `e4754c5eca5fce4c340bb8a905df34ee37267b48fb7db57a5197a4f08899740b`。相对真实基线，仅运行模块 `src/files.js`、`src/index.js`、`src/board.js`、`src/public-file-path.js`、新迁移 `0024` 及新库初始化 `schema.sql` 有变动；`web/`、构建脚本及 Wrangler 配置无变更。仓库文档与测试改动包含在已核实的 task/11 整树中。
+- **预检与静态兼容**：从 HEAD 在私有证据目录冻结源码，双 Worker dry-run 均为 exit 0，Board 自定义构建执行 `npm run build:board`；API 指南生成物与发布源码一致。发布包所有运行源文件匹配工作区；管理台首页与发布前线上逐字节相同，108 个原本地指纹资源全部原样保留。Board 发布实际读取 151 个静态文件，提示无新增/更新静态资源。本次沿用交接中实现者 229/229 本地单测与独立只读验收结果，未机械重跑全量业务测试；本段单独记录本次实际执行的构建与线上验收。
+- **D1 全量备份**：在迁移前通过 `cfcm wrangler a4a41234 -- d1 export agent-whiteboard --remote --output <备份路径> --skip-confirmation --config wrangler.toml` 导出 schema 与全部数据。
+  - 相对路径：`.wrangler/backups/whiteboard-before-hengdian-20261202T181126Z/agent-whiteboard.sql`；绝对路径：`/Users/linus/CODE/agent-whiteboard-api/.wrangler/backups/whiteboard-before-hengdian-20261202T181126Z/agent-whiteboard.sql`。
+  - **14,736,903 字节**，备份文件 `0600`、所属目录 `0700`，SHA-256 **`6855f3bd9aa4d292ac525afe68202a9563f1e457928fb438abcfa3995a329608`**。
+  - 隔离内存 SQLite 完整恢复后 `PRAGMA quick_check=ok`（50 张表，迁移前无 `file_aliases`）；在备份副本执行 `0024` 后，所有原表记录数保持不变，`quick_check=ok`。未执行任何生产恢复。
+- **唯一远程增量迁移**：仅执行冻结源码的 `migrations/0024-file-aliases.sql`，文件 SHA-256 `1f78252e48d1a5605322b7060e75efb77146cb408d70ec96fce4d035a9a5c8a4`；未重跑 `schema.sql`。命令 exit 0，3 条查询、读取 121 行、写入 63 行、SQL 4.1733 ms；返回 `success:true`。只读结构回查确认 `file_aliases` 的 11 列、`file_aliases_updated` 与 `stored_files_created` 两个索引存在，别名表当时 0 条，检查查询写入行数为 0。结果保存在 `migration.result.json`、`d1-structure-after-0024.stdout.log`。
+- **部署顺序与实际流量**：先 API，再 Board（`wrangler.board.toml`），均从冻结源码通过 `cfcm wrangler a4a41234 -- deploy --config ...` 发布；两次命令均 exit 0，Cloudflare 部署列表确认如下：
+
+| Worker | 发布前版本 ID | 新版本 ID | 新部署 ID | 当前流量 |
+| --- | --- | --- | --- | --- |
+| API `agent-whiteboard-api` | `c7de852a-86ee-4a8e-afd9-8514eb01dc6b` | `ba31da40-a5c4-4442-8486-0365b854781d` | `e9323b6d-e42e-447b-b84e-c961b5016dc4` | 100% |
+| Board `agent-whiteboard-board` | `e11d92d6-584b-4978-9f8c-73f27fd8910f` | `6f2071a9-d474-46b0-b73c-f009c09f7a8f` | `0c3612d4-8201-4f22-9f29-38d41d63e699` | 100% |
+
+- 两个新 Worker 的下载编译代码均与 dry-run 逐字节一致：API SHA-256 `97c623f127ef9035ab3188da22b6a9b43601330bade66f0de9939317e5b04443`；Board SHA-256 `34a01cc8085873879a88ee4c3ff44006f086b83487553ff3247930ed0eb7edd8`。前后 D1 `DB`、R2 `FILES`、`GOOGLE_DRIVE_KEY` 名称、Service Binding `API`、Assets `ASSETS`、3 项 API 变量、兼容日期 `2026-11-14`、兼容 flags、placement、usage model、日志/观测相关设置、`17 * * * *` 定时规则、workers.dev/preview 开关及 Board 自定义域名均一致；仅上一轮的版本说明注解 `workers/message` 随新部署移除。变量 `ALLOW_PUBLIC_READ=false` 保持不变。
+- **唯一业务写入：登记 `hengdian`**。先通过原始文件 ID 读取真实 filename、标题、任务、scope 与创建时间，再按该真实前缀只读查询整个文件族（精确前缀与 `.html` 后缀，按 `created_at DESC,rowid DESC`），确认当前仅 1 个同族文件、无比 v18 更新的版本。前缀来自实际元数据的程序内提取，未将交接中的脱敏示例拼入请求。登记前 D1 及管理员 GET 均确认别名不存在；通过携带同源 Origin 的管理员会话 **1 次** `PUT https://board.a4a4.ccwu.cc/api/file-aliases/hengdian`，返回 **201**，随后管理员回读 200：
+
+```json
+{
+  "filename_prefix": "enjoy-ai-2026-hengdian-trip-final-guide-",
+  "filename_suffix": ".html",
+  "rewrite_for_cn": true
+}
+```
+
+- 保存配置为 `slug=hengdian`、`file_id=null`、`task_id=null`、`scope=""`，按文件族动态解析最新上传；解析文件 **`f_f3a3125ff81336cc56d98a8073110408aa21` / `enjoy-ai-2026-hengdian-trip-final-guide-v18.html`**，标题「ENJOY AI 2026 全球總決賽橫店行 最終版行程指南 v18（空間版）」，任务 #37、scope `report`，创建时间 `2026-12-02T15:46:06.645Z`。固定入口 **https://board.a4a4.ccwu.cc/s/hengdian**。未登记其他别名、上传文件或创建测试业务记录。
+- **匿名 HTTP 验收**（独立普通网络请求，无 Cookie、Authorization 或浏览器登录；结束于上海时间 **2026-12-03 02:19:43**）：
+
+| 请求 | 实测结果与关键响应头 |
+| --- | --- |
+| `GET /s/hengdian` | **200**；`Content-Type: text/html; charset=utf-8`；`Cache-Control: no-cache`，无 immutable；正文 403,275 字节；完整 HTML 沙盒 CSP 与源码常量逐字一致 |
+| `HEAD /s/hengdian` | **200**；相同 Content-Type、no-cache、完整沙盒 CSP 与 ETag；`Content-Length: 403275`，实收正文 **0** 字节 |
+| `GET /s/hengdian` 携带返回 ETag | **304**，正文 **0** 字节；`Cache-Control: no-cache`、相同 ETag、`Accept-Ranges: none`；按当前实现 304 本身不重复 CSP，缓存沿用已验证的 200 响应 CSP，未将 304 声称为携带完整 CSP |
+| `GET /s/nonexistent-alias-check` | 已先只读确认未注册；**404**，`Cache-Control: no-store` |
+| 原始 v18 直链（下列真实文件路径） | **200**，403,707 字节；`Cache-Control: public, max-age=31536000, immutable`；完整沙盒 CSP 保留 |
+| API 与 Board `/api/health` | 均 **200**，`storage:d1` |
+| 两入口匿名任务摘要、文件列表、别名管理、Agent 指南 | 8 次均 **401**，业务身份边界保留 |
+| Board `/` | **200**，与冻结构建首页逐字节一致 |
+
+- 别名 GET/HEAD 的 ETag 为 `"s-f_f3a3125ff81336cc56d98a8073110408aa21-b46c03ed7e2c79af"`；完整 CSP 为：
+
+```text
+default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-popups; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src * data: blob:; font-src * data:; media-src * data: blob:; connect-src https:; frame-src https:;
+```
+
+- 原始 v18 回归路径：`/api/files/f_f3a3125ff81336cc56d98a8073110408aa21/enjoy-ai-2026-hengdian-trip-final-guide-v18.html`。别名 HTML 中 `workers.dev/api/files/`、`fonts.googleapis.com`、`fonts.gstatic.com` 的实际检出次数全部 **0**。从实际 HTML 提取到 **3 条**独立 PDF 下载链接，全部已改写为同源 `/api/files/...`；逐条匿名完整 GET 验证如下（原链接的 `?download=1` 保留）：
+
+| PDF 文件 ID | 同源路径 | 状态 | Content-Type | 字节数 | 文件签名 |
+| --- | --- | --- | --- | --- | --- |
+| `f_17acf07e8a080070055737c59f8d915657c3` | `/api/files/f_17acf07e8a080070055737c59f8d915657c3/enjoy-ai-2026-global-final-official-guide.pdf` | 200 | `application/pdf` | 7,242,403 | `%PDF-` 通过 |
+| `f_a74cdc854b20d3a9818774abe5fc5674d860` | `/api/files/f_a74cdc854b20d3a9818774abe5fc5674d860/ENJOY_AI_2026_%E5%85%A8%E7%90%83%E7%B8%BD%E6%B1%BA%E8%B3%BD%E6%B4%BB%E5%8B%95%E7%AB%A0%E7%A8%8B_2026-12-3-7.pdf` | 200 | `application/pdf` | 10,907,492 | `%PDF-` 通过 |
+| `f_33f8ce026805d1ff5ea8627c560a1a95630d` | `/api/files/f_33f8ce026805d1ff5ea8627c560a1a95630d/ENJOY_AI_2026_%E5%85%A8%E7%90%83%E7%B8%BD%E6%B1%BA%E8%B3%BD%E9%87%8D%E8%A6%81%E4%BA%8B%E9%A0%85%E9%80%9A%E7%9F%A5.pdf` | 200 | `application/pdf` | 385,609 | `%PDF-` 通过 |
+
+- **会话与边界**：本次只新建 1 个管理员验证会话，登记与回读后 `/api/auth/logout` 为 **200**，故意再带原会话读 `/api/auth/me` 为 **401**；未读取、清除或复用主人已有浏览器会话。密码与 Cookie 仅在进程内使用，未写入证据。未实测大陆运营商网络直连、真实手机或桌面浏览器视觉/交互；本机/代理链路 HTTP 成功不代表大陆网络可达性保证。原 R2 HTML 内容与三个 PDF 未改写，改写仅发生在别名响应中。
+- **证据**：`.wrangler/releases/hengdian-20261202T181126Z/`（所有目录 0700、文件 0600），主要脱敏记录为 `release.json`、`scope.verify.json`、`backup.verify.json`、`migration.result.json`、`workers.release-check.json`、`before/summary.json`、`after/summary.json`、`alias-operation.json`、`family-current.json` 与 `anonymous-acceptance.json`；逐请求状态/响应头和完整下载校验保存在 `anonymous/`。备份正文未打印；全部命令退出码及失败原因保存在各 `*.command.json` / 日志和 `resolved-checks.json`。本次受跟踪变更仅为本发布记录，既存 `.DS_Store` 保留。
+
+## 固定链接管理区（task/12，2026-12-03，上海时间；仅发布 Board，已管理员与匿名验收）
+
+- **授权与执行范围**：按主人 2026-12-03「日常任务」#1810 授权（原派高级后端，1.5 小时未接手后改派）执行。全程在主检出 `/Users/linus/CODE/agent-whiteboard-api` 就地完成，未切换分支、stash、reset、clean。本轮未 `git commit`：工作区仍保留既存未提交的 `DEPLOY.md` 修改（本次在其后追加）与既存未跟踪 `.DS_Store`。
+- **合并**：`main` 原为 `b2d04a3`；核对 `main..task/12` 仅 `78465f0`「feat(board): manage file aliases from the admin files panel」一个提交，`task/12..main` 为空，diff 仅 4 个文件（`web/files-ui.js`、`web/style.css`、`test/file-alias-ui.test.mjs`、`test/file-aliases-ui.playwright.js`，+720 行，无后端改动）。以 `git merge --ff-only task/12` 快进到 **`78465f0`**；未 squash、未改动 `task/13` 及其他分支。
+- **本地验证**：合并前 `main` 为 **229/229** 通过（任务书写的是「基线 234」，与实际 229 不符，234 恰为合并后的数目）；合并后 `npm test` **234/234** 通过（新增 5 项）。`npm run build:board` 正常，产物含「固定链接」区代码。
+- **未发布项**：只发布 Board Worker（`wrangler.board.toml`）；未发布 API Worker、未执行 D1 迁移、未改动 `file_aliases` 数据。线上对别名接口只有读：每轮 1–2 次 `GET /api/file-aliases`（200），无 POST/PUT/DELETE。
+- **发布**：`cfcm`（别名 `a4a41234`）+ `wrangler 4.152.0 deploy --config wrangler.board.toml`，exit 0。
+
+| Worker | 发布前版本 ID | 新版本 ID | 新部署 ID | 当前流量 |
+| --- | --- | --- | --- | --- |
+| Board `agent-whiteboard-board` | `6f2071a9-d474-46b0-b73c-f009c09f7a8f`（部署 `0c3612d4-8201-4f22-9f29-38d41d63e699`，2026-12-02T18:17:36Z） | `0cd1829e-1d46-4b28-9aad-61db1465bbe0` | `a1b97395-3879-4cf5-b57d-ee99573c54f6` | 100% |
+
+- **编译产物哈希**：本次上传 9 个静态资源：`/files-ui.js`、`/style.css`、`/index.html`、`/assets/chunks/files-ui-UGKKWJMF.js`、`/assets/app-MO2QTYVB.js`、`/assets/bootstrap-36X3IVFW.js`、`/assets/chunks/chunk-5XKVBWMM.js`、`/assets/style-DZOPTNRP.css`、`/assets/chunks/outcome-view-VPS4HBAE.js`。`dist/board/files-ui.js` SHA-256 `be7122178381135c539df7c5b6e521128d8df12639b6084399937097fd60a278`（发布前 `76f65006491aa53378700802d93d1358f6cf0bafce3ca4063a8b9c524c82eb58`）、`dist/board/style.css` `7210d0e35bf6332670be38d83ab5db47624796443043293a18df80d52e74e8ca`（发布前 `c114ecd487eb5a19c6677d01b800c459bf905019431e455360e18f491961b6b7`）、`dist/board/index.html` `893dd5e940445048674ce841ebd47484718a9360dffe2337924bd26397528b29`；线上 `/files-ui.js`、`/style.css` 下载哈希与本地逐字节一致。
+- **并发发布（与本轮无关但影响线上基线）**：本轮发布期间另一路（task/14，PDF 下载修复）于 **2026-12-03T02:22:18Z** 提交 `8e84f9f` 并推送，`origin/main` 因此前移到该提交（含本次合并）；同日 **02:23:12Z** 该路把 API Worker 重新发布为 `746dd89f-91b2-4a48-8a00-4aa3514e93de`。本次 Board 发布基于 `78465f0`，与 `8e84f9f` 无冲突（后者只改 `src/files.js` 与 `test/file-aliases.test.mjs`，属 API 侧）。下列线上验收在 API 新版本生效后复测。
+- **管理员界面验收**（无头 Chromium，管理员 `owner` 会话；桌面 1440×900 与 390×844）：
+
+| 检查项 | 实测结果 |
+| --- | --- |
+| `#fileAliasesSection` 计数 / 标题 | **1** / 「固定链接」 |
+| 「档案」视图内 `hengdian` 卡片 | 1 张，标签 `/s/hengdian`，徽标「CN 访问优化：开」 |
+| 固定地址 | `https://board.a4a4.ccwu.cc/s/hengdian`，与 API 返回逐字符一致 |
+| 匹配规则 | 与 API 的 `prefix + suffix` 逐字符一致（前缀 40 字符 + 后缀 `.html`），无零宽/双向控制字符 |
+| 当前命中 | `…-v20.html`（「ENJOY AI 2026 全球總決賽橫店行 最終版行程指南 v20（空間版）」），与 API `resolved_file.filename` 严格相等；**为 v20，非 v19** |
+| 「复制地址」 | 剪贴板内容为固定地址，提示「已复制固定地址」；`aria-label` 为「复制 /s/hengdian 的固定地址」 |
+| 「打开 / 新窗口」 | `target="_blank"`、`rel="noopener noreferrer"`；新标签页 **200**、`Cache-Control: no-cache`、标题「ENJOY AI 2026 全球总决赛」、正文 3 条 PDF 链接、`workers.dev/api/files/` 与 Google Fonts 引用均为 **0** |
+| 新建表单 | 展开可见 6 个字段（slug/后缀/前缀/分类/任务 ID/CN 优化），**查看后收起，未提交** |
+| 业务写入 | 会话内对 `/api/file-aliases` 仅 1 次 GET（200），无 POST/PUT/DELETE |
+| 390px 布局 | `scrollWidth` 390 = `clientWidth` 390，无横向溢出；固定地址在窄屏按字符折行（显示为 `…/s/hengdia` + `n`），不属溢出缺陷 |
+| 页面脚本错误 | 0（各视图切换后复测 `pageerror` 与 console error 均为 0） |
+
+- **匿名/未登录验收**：首页 **200** 且显示登录表单，`#navFiles` 不可见；强制显示 `#viewFiles` 容器后 `#fileAliasesSection` 计数 **0**，全程 **0** 次 `/api/file-aliases` 请求，仅 `/api/auth/me` 401。
+- **HTTP 回归**（管理员会话之外独立请求）：
+
+| 请求 | 实测结果 |
+| --- | --- |
+| `GET /s/hengdian` | **200**，`text/html; charset=utf-8`，`Cache-Control: no-cache`，404,011 字节，ETag 内嵌文件 ID `f_ef736a1d6635ca4392a4efcdbd97f0b1db77`（= v20） |
+| `HEAD /s/hengdian` | **200**，`Content-Length: 404011` |
+| `GET /s/nonexistent` | **404**，`Cache-Control: no-store` |
+| `GET /`、`/app.js`、`/style.css` | 均 **200**（21,416 / 108,568 / 122,601 字节） |
+| 匿名 `/api/tasks`、`/api/files`、`/api/file-aliases` | 均 **401** |
+| 档案列表 / 任务列表 | 文件总数 58（分类统计与缩略图均 200），任务视图正常渲染 |
+
+- **跨版本注意**：`/s/hengdian` 的 ETag 在 task/14 发布 API 前后不同（旧 API `-5b7c375ca3ac244a` → 新 API `-0e01560990560657`，后缀随 `alias-v2/cn2` 种子变化），文件 ID 与字节数不变；新 API 的沙盒 CSP 额外含 `allow-downloads allow-popups-to-escape-sandbox`。本条用于说明两次测量值不可混用，不是缺陷。
+- **会话与边界**：验证用无头 Chromium 独立上下文，密码与 Cookie 仅在进程内使用、未写入仓库或证据；每轮结束均 `/api/auth/logout` 200 且回读 `/api/auth/me` 401。未在线上新建、编辑或删除任何别名，未上传文件、未建任务。未覆盖：真实手机/大陆运营商网络、真实桌面浏览器人工观感；`copyText` 在无剪贴板权限时的降级提示路径未在线上触发（仅代码阅读）。
+
+## `/s/:slug` 报告页 PDF 打开体验修复（task/14，2026-12-03，上海时间；仅发布 API，已匿名验收）
+
+- **授权与执行范围**：按主人 2026-12-03 task/14 派工（主人明确「你这边直接改」）执行。报告侧（链接去掉 `download`/`?download=1`、正文改 v20）已由 Muse 另路完成，本轮只补服务端沙盒 CSP 这一层。开发在独立 worktree `/Users/linus/CODE/agent-whiteboard-api-task-14` 的 `task/14` 分支完成；主检出只用于快进合入与发布，未切换其分支、未 stash/reset/clean，既存未提交 `DEPLOY.md` 与未跟踪 `.DS_Store` 原样保留，本段在其后追加，未 `git commit` 到主检出。
+- **改动**（仅 `src/files.js` 与 `test/file-aliases.test.mjs`，+246/−5）：
+  1. `REPORT_HTML_CSP` 的 `sandbox` 增加 `allow-downloads` 与 `allow-popups-to-escape-sandbox`，原有 `allow-scripts allow-forms allow-popups` 一个未减。前者让沙盒内触发的下载真正落盘；后者让 `target="_blank"` 打开的新标签脱离沙盒继承，浏览器原生 PDF 查看器才能预览与「存储到文件」。不支持的关键字会被老浏览器忽略，不会报错或回退。
+  2. `rewriteHtmlForCn()` 新增防御性第 2 步：仅对 `href` 指向 `/api/files/`（相对或绝对同路径）的 `<a>` 去掉 `download` 属性（含 `download="x"`）并从查询串去掉 `download=1`/`download=true`（含裸 `download`），其余参数与 `target`/`rel` 原样保留；`<script>`、`<style>`、HTML 注释内的同名标记、非 `/api/files/` 链接与已百分号编码的中文文件名不动，重复改写幂等。这样报告以后又生成强制下载链接也不会回退。对当前线上 v20 实测为**逐字节 no-op**（`rewriteHtmlForCn` 输出与原文完全相同，393,365 字符）。
+  3. `buildAliasEtag()` 种子 `alias-v1`→`alias-v2`、`cn1`→`cn2`（`cn0` 不变）：304 不重发 CSP，必须让校验值变化把缓存客户端推回 200。同内容重复请求 ETag 稳定（两次 GET、HEAD、304 一致），`If-None-Match` 仍返回 304。
+  4. 未改 `/api/files/:id/:name` 的 `?download=1` 语义，未动 `file_aliases` 结构与数据，未执行任何 D1 迁移，未发布 Board Worker。
+- **本地验证**：`npm test` **236/236** 通过（基线 234，新增 2 项：`rewriteHtmlForCn` 的 download 剥离、别名端到端 CSP/ETag；另在既有别名用例里加沙盒关键字断言与 `alias-v1`/`cn1` 旧种子对照）。worktree 先 `npm ci` 补齐 `esbuild` 后，此前因缺依赖失败的 `test/board-build.test.mjs` 亦通过。
+- **合并与推送**：`task/14` 基于 `78465f0`（含 task/12 的 Board 合并），提交 **`8e84f9fb726b224ade4abde300ca2b8a7f4d537c`**。`origin/main` 当时仍是 `b2d04a3`，`task/14` 历史已包含它，无需 rebase；`git merge --ff-only task/14` 把 `main` 快进到 `8e84f9f`，`git push origin main` 为 **`b2d04a3..8e84f9f`**（未 force），同时也把此前只存在于本地的 task/12 合并提交推到远端。分支 `origin/task/14` 已单独推送。
+- **发布（只发 API）**：`cfcm`（别名 `a4a41234`）+ `wrangler 4.152.0 deploy --config wrangler.toml`，exit 0；`DB`/`FILES` 绑定与 3 项变量、`17 * * * *` 定时任务均保留。
+
+| Worker | 发布前版本 ID | 新版本 ID | 新部署 ID | 当前流量 |
+| --- | --- | --- | --- | --- |
+| API `agent-whiteboard-api` | `ba31da40-a5c4-4442-8486-0365b854781d`（部署 `e9323b6d-e42e-447b-b84e-c961b5016dc4`，2026-12-02T18:16:01Z） | **`746dd89f-91b2-4a48-8a00-4aa3514e93de`**（version 78） | `168607e7-4d9a-432e-9853-df9a4a40b539`（2026-12-03T02:23:12Z） | 100% |
+
+- **编译产物哈希**：改动前在 `main`@`78465f0` 先跑 `deploy --dry-run`，产物 SHA-256 `97c623f127ef9035ab3188da22b6a9b43601330bade66f0de9939317e5b04443`，与 task/11 记录的线上编译产物哈希一致，确认发布基线可复现；改动后 dry-run 产物 SHA-256 **`e05f664304fe33776c99ef8cb13684ca2caa07bf06634465d9d3e4770678b76f`**（Total Upload 586.67 KiB / gzip 145.09 KiB），即本次上传的包。**未取得线上编译字节**：`GET /workers/scripts/agent-whiteboard-api/content` 与 `/versions/<id>/content` 分别返回 405 与版本元数据，故不把线上产物说成已逐字节核对。
+- **回滚命令**：`node /Users/linus/CODE/cf-credential-manager/bin/cfcm.mjs wrangler a4a41234 -- rollback ba31da40-a5c4-4442-8486-0365b854781d -c wrangler.toml --yes`。本轮无 D1/R2 写入，无需恢复数据库。
+- **匿名 HTTP 验收**（无 Cookie/Authorization，2026-12-03T02:26Z / 上海时间 10:26）：
+
+| 请求 | 实测结果 |
+| --- | --- |
+| `HEAD /s/hengdian` | **200**，`text/html; charset=utf-8`，`Content-Length: 404011`，`Cache-Control: no-cache`，`Accept-Ranges: none`，`Content-Disposition: inline`（v20） |
+| 同上 CSP | `default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-popups allow-downloads allow-popups-to-escape-sandbox; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src * data: blob:; font-src * data:; media-src * data: blob:; connect-src https:; frame-src https:;` —— 与源码常量逐字一致 |
+| `curl -s /s/hengdian \| grep -o '<a[^>]*download[^>]*>'` | **无输出**；三条 PDF 链接均为 `<a class="dl" href="/api/files/…" target="_blank" rel="noopener">` |
+| PDF `f_17acf07e8a080070055737c59f8d915657c3` | **200**，`application/pdf`，inline，7,242,403 B |
+| PDF `f_a74cdc854b20d3a9818774abe5fc5674d860`（活動章程） | **200**，`application/pdf`，inline，10,907,492 B |
+| PDF `f_33f8ce026805d1ff5ea8627c560a1a95630d`（重要事項通知） | **200**，`application/pdf`，inline，385,609 B |
+| 带返回 ETag 复查 | **304**，`Cache-Control: no-cache`，同 ETag，0 字节 |
+| `GET /s/nonexistent` | **404**，`Cache-Control: no-store` |
+| `/api/health` | **200**，`storage: d1` |
+| 匿名 `/api/tasks`、`/api/files`、`/api/file-aliases`、`/api/agent-guide` | 均 **401** |
+| 原始直链 `…guide.pdf?download=1` | 仍 **200** + `Content-Disposition: attachment`、`Cache-Control: public, max-age=31536000, immutable`（语义未变） |
+
+- **ETag 换版实证**：取当次别名响应的 `"s-<rowid>-<hash16>"` 与原始直链返回的 R2 `httpEtag`，在本机按新旧两种种子复算——新种子 `alias-v2`/`cn2` 的 `hash16` 与线上**完全一致（MATCH）**，旧种子 `alias-v1`/`cn1` 的 `hash16` 与线上**不一致（differs）**。即线上确已切到新种子，持旧校验值的客户端不会再拿到 304，而是拿到带新 CSP 的 200。
+- **验证期间的目标漂移（非本轮问题）**：02:21–02:26Z 之间报告线仍在反复上传同名 v20，页面字节逐字节相同（404,011 B，SHA-256 `00ee54c7440f0c727c914d2461391001291ab1a27b3420a4be13f551949ed455`），D1 读副本收敛使相邻两次请求可能解析到不同但内容相同的文件 ID，ETag 字符串随之变化；同一目标下连续两次 GET、HEAD 与随后 304 取值稳定，304 语义正常。另：经 Cloudflare 压缩时外层会加 `W/` 前缀（`Accept-Encoding: identity` 时为强 ETag），属既有行为，`etagMatches()` 本就按弱比较处理。
+- **仍待真机确认**：未在真实 iPhone Safari / 安卓 Chrome 上实际点开三个 PDF（预览、「存储到文件」/「下载」），也未验证大陆运营商网络直连。按规范 `sandbox allow-downloads` + `allow-popups-to-escape-sandbox` 应消除「点开空白/无法保存」，但 HTTP 头正确不等于真机行为已验证。
