@@ -3,6 +3,8 @@
 // 登录态与短链密码都不由这里处理——页面能打开就说明 API 侧已放行。
 // 列表分页、去重、失败重试与 200 条上限交给 wall-feed.js；这里只做渲染、
 // IntersectionObserver 接线、滚动补偿和图片失败占位。
+// 大图画廊（同组左右切换、滑动、方向键、滚动锁定）的手势与索引在 wall-gallery.js，
+// 这里只负责把它接到 DOM 上。
 import {
   WALL_MAX_IMAGES,
   WALL_MAX_TEXT,
@@ -21,7 +23,6 @@ import {
   renderPost,
   renderPostSkeleton,
   renderReplySection,
-  safeImageUrl,
 } from './wall-view.js';
 import {
   attachReachLoader,
@@ -29,6 +30,11 @@ import {
   createReplyPager,
   createWallFeed,
 } from './wall-feed.js';
+import {
+  collectGalleryItems,
+  createGalleryState,
+  galleryStartIndex,
+} from './wall-gallery.js';
 
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -124,6 +130,11 @@ export function startWallPage() {
     lightbox: node('wallLightbox'),
     lightboxImage: node('wallLightboxImage'),
     lightboxClose: node('wallLightboxClose'),
+    lightboxStage: node('wallLightboxStage'),
+    lightboxNote: node('wallLightboxNote'),
+    lightboxCounter: node('wallLightboxCounter'),
+    lightboxPrev: node('wallLightboxPrev'),
+    lightboxNext: node('wallLightboxNext'),
   };
   if (!slug || !els.list) return;
 
@@ -793,19 +804,256 @@ export function startWallPage() {
     }
   }
 
-  // ---- 图片查看与失败重载 ----
-  function openLightbox(url, name) {
-    const safe = safeImageUrl(url);
-    if (!safe) return;
-    els.lightboxImage.src = safe;
-    els.lightboxImage.alt = name || '图片';
-    els.lightbox.hidden = false;
-    els.lightboxClose.focus();
+  // ---- 大图画廊 ----
+  // 同一条帖子/回复/编辑器里的图按 data-wall-group 分组：点开任意一张就从那张开始，
+  // 之后左右切换、滑动、方向键、Esc 都由下面这套状态机 + 少量 DOM 画图完成。
+  let lightboxReturnFocus = null;
+  let lightboxSavedOverflow = '';
+  let lightboxPointer = null;
+  let lightboxSuppressClick = false;
+  let lightboxImageToken = 0;
+  let lightboxBumpTimer = 0;
+  // 已经显示过的图：切换时先给缓存图，不必再等一次占位。
+  const lightboxLoaded = new Set();
+  const lightboxPreloaded = new Set();
+
+  const gallery = createGalleryState({
+    readScroll: () => ({ x: window.scrollX || 0, y: window.scrollY || 0 }),
+    // 打开时锁住页面滚动，关闭时还原（滚动位置由 closeGallery 复位）。
+    lockScroll: () => {
+      lightboxSavedOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    },
+    unlockScroll: () => {
+      document.body.style.overflow = lightboxSavedOverflow;
+      lightboxSavedOverflow = '';
+    },
+  });
+
+  function galleryItemsFor(thumb) {
+    const group = thumb.closest?.('[data-wall-group]') || thumb.parentElement;
+    const nodes = group ? Array.from(group.querySelectorAll('[data-wall-image]')) : [thumb];
+    return collectGalleryItems(nodes);
   }
 
-  function closeLightbox() {
+  function resetStage() {
+    clearTimeout(lightboxBumpTimer);
+    lightboxBumpTimer = 0;
+    els.lightboxStage.classList.remove('is-settling');
+    els.lightboxStage.style.transform = '';
+    els.lightboxStage.style.opacity = '';
+  }
+
+  // animate=true 走 CSS 过渡（回弹/淡入），false 立即就位（切换时不能跳）。
+  function setStage({ x = 0, y = 0, opacity = 1, animate = false } = {}) {
+    const stage = els.lightboxStage;
+    stage.classList.toggle('is-settling', Boolean(animate));
+    stage.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+    stage.style.opacity = String(opacity);
+  }
+
+  function syncGalleryChrome() {
+    const multi = gallery.hasControls();
+    els.lightboxCounter.textContent = gallery.counter();
+    // 只有 1 张时隐藏左右按钮与计数，不进 Tab 顺序。
+    els.lightboxCounter.hidden = !multi;
+    els.lightboxPrev.hidden = !multi;
+    els.lightboxNext.hidden = !multi;
+    els.lightboxPrev.setAttribute('aria-disabled', String(!gallery.canGo(-1)));
+    els.lightboxNext.setAttribute('aria-disabled', String(!gallery.canGo(1)));
+  }
+
+  // 只预加载当前图的相邻一张，切换时直接命中缓存。
+  function preloadNeighbour() {
+    const index = gallery.preloadTarget();
+    if (index == null) return;
+    const item = gallery.items[index];
+    if (!item || lightboxLoaded.has(item.url) || lightboxPreloaded.has(item.url)) return;
+    lightboxPreloaded.add(item.url);
+    const image = new Image();
+    image.decoding = 'async';
+    image.src = item.url;
+  }
+
+  // 换图：缓存过的立即显示，没缓存先给占位再淡入。
+  // token 让快速连滑「以最后一次为准」，迟到的 load/error 直接丢弃。
+  // slide 为切换方向（±1）时，新图从那一侧滑入，由 CSS 动画完成，不依赖 JS 计时。
+  function paintGalleryImage(slide = 0) {
+    const item = gallery.current;
+    const image = els.lightboxImage;
+    const token = ++lightboxImageToken;
+    if (!item) return;
+    const cached = lightboxLoaded.has(item.url);
+    image.alt = item.name || '图片';
+    image.classList.remove('is-in-right', 'is-in-left');
+    if (slide) {
+      // 同一张图连续切换时也要重新播放动画。
+      void image.offsetWidth;
+      image.classList.add(slide > 0 ? 'is-in-right' : 'is-in-left');
+    }
+    image.onload = () => {
+      if (token !== lightboxImageToken) return;
+      lightboxLoaded.add(item.url);
+      els.lightboxNote.hidden = true;
+      image.style.opacity = '1';
+    };
+    image.onerror = () => {
+      if (token !== lightboxImageToken) return;
+      els.lightboxNote.textContent = '这张图没能加载出来';
+      els.lightboxNote.hidden = false;
+      image.style.opacity = '0';
+    };
+    if (cached) {
+      els.lightboxNote.hidden = true;
+      image.style.opacity = '1';
+    } else {
+      els.lightboxNote.textContent = '正在加载…';
+      els.lightboxNote.hidden = false;
+      image.style.opacity = '0';
+    }
+    image.src = item.url;
+    // 浏览器缓存里已经有：complete 同步为 true，不用等 load。
+    if (!cached && image.complete && image.naturalWidth > 0) {
+      lightboxLoaded.add(item.url);
+      els.lightboxNote.hidden = true;
+      image.style.opacity = '1';
+    }
+    preloadNeighbour();
+  }
+
+  // 到边界时顶一下再弹回：不回绕，但让用户知道「到头了」。
+  function bumpEdge(edge) {
+    if (!edge) return;
+    clearTimeout(lightboxBumpTimer);
+    setStage({ x: edge === 'next' ? -16 : 16, animate: true });
+    lightboxBumpTimer = setTimeout(() => {
+      lightboxBumpTimer = 0;
+      setStage({ x: 0, animate: true });
+    }, 110);
+  }
+
+  function openGallery(thumb) {
+    const items = galleryItemsFor(thumb);
+    const start = galleryStartIndex(items, thumb);
+    if (!gallery.open(items, start)) return;
+    lightboxReturnFocus = thumb;
+    lightboxPointer = null;
+    lightboxSuppressClick = false;
+    resetStage();
+    els.lightbox.hidden = false;
+    syncGalleryChrome();
+    paintGalleryImage();
+    // 焦点先进画廊本身，再按 Tab 只会停在关闭/上一张/下一张上。
+    els.lightbox.focus();
+  }
+
+  function closeGallery() {
+    if (!gallery.isOpen) return;
+    const scroll = gallery.close();
+    lightboxPointer = null;
+    lightboxImageToken += 1;
+    resetStage();
     els.lightbox.hidden = true;
-    els.lightboxImage.removeAttribute('src');
+    const image = els.lightboxImage;
+    image.onload = null;
+    image.onerror = null;
+    image.removeAttribute('src');
+    image.style.opacity = '';
+    els.lightboxNote.hidden = true;
+    els.lightboxCounter.textContent = '';
+    // 焦点回到刚才点的缩略图；列表重绘过就退化成不抢焦点。
+    const target = lightboxReturnFocus;
+    lightboxReturnFocus = null;
+    if (target && target.isConnected && typeof target.focus === 'function') target.focus();
+    if (scroll && (window.scrollX !== scroll.x || window.scrollY !== scroll.y)) {
+      window.scrollTo(scroll.x, scroll.y);
+    }
+  }
+
+  // 按钮 / 方向键：新图从切换方向滑入，舞台保持原位。
+  function stepGallery(delta) {
+    if (!gallery.isOpen) return;
+    const moved = gallery.go(delta);
+    syncGalleryChrome();
+    if (!moved.moved) {
+      bumpEdge(moved.edge);
+      return;
+    }
+    clearTimeout(lightboxBumpTimer);
+    lightboxBumpTimer = 0;
+    setStage({ x: 0, y: 0, opacity: 1 });
+    paintGalleryImage(delta);
+  }
+
+  // 拖动时图片跟手，越拖越淡；松手后按手势结果切换、关闭或回弹。
+  function dragOpacity({ offsetX = 0, offsetY = 0 } = {}) {
+    if (offsetX) {
+      const width = els.lightboxStage.getBoundingClientRect().width || window.innerWidth || 1;
+      return Math.max(0.5, 1 - (Math.abs(offsetX) / width) * 0.7);
+    }
+    if (offsetY > 0) {
+      const height = window.innerHeight || 1;
+      return Math.max(0.35, 1 - (offsetY / height) * 0.8);
+    }
+    return 1;
+  }
+
+  function endGalleryGesture(result) {
+    if (result.action === 'next' || result.action === 'prev') {
+      const delta = result.action === 'next' ? 1 : -1;
+      const moved = gallery.go(delta);
+      syncGalleryChrome();
+      if (moved.moved) paintGalleryImage(delta);
+      // 舞台从松手的位置弹回中间，新图跟着滑入。
+      setStage({ x: 0, y: 0, opacity: 1, animate: true });
+      if (!moved.moved) bumpEdge(moved.edge);
+      return;
+    }
+    if (result.action === 'close') {
+      closeGallery();
+      return;
+    }
+    setStage({ x: 0, y: 0, opacity: 1, animate: true });
+    if (result.edge) bumpEdge(result.edge);
+  }
+
+  function finishGalleryPointer(event) {
+    if (lightboxPointer == null || (event && event.pointerId !== lightboxPointer)) return;
+    const pointerId = lightboxPointer;
+    lightboxPointer = null;
+    try {
+      if (els.lightbox.hasPointerCapture?.(pointerId)) els.lightbox.releasePointerCapture(pointerId);
+    } catch {
+      // 指针已经释放：忽略。
+    }
+    const result = gallery.pointerUp();
+    if (result.moved) lightboxSuppressClick = true;
+    // 被系统中断的触摸（来电、手势返回）一律回弹，不按半截手势切换。
+    endGalleryGesture(event?.type === 'pointercancel' ? { action: null, edge: '' } : result);
+  }
+
+  function galleryFocusables() {
+    return [els.lightboxClose, els.lightboxPrev, els.lightboxNext]
+      // 手机上左右按钮被 CSS 藏起来（靠滑动切换），它们不能进 Tab 顺序。
+      .filter(element => element && !element.hidden && element.getClientRects().length > 0);
+  }
+
+  // 焦点圈在画廊里：Tab / Shift+Tab 不会跑到背后的列表。
+  function trapGalleryFocus(event) {
+    const list = galleryFocusables();
+    if (!list.length) return;
+    const current = list.indexOf(document.activeElement);
+    if (event.shiftKey) {
+      if (current <= 0) {
+        event.preventDefault();
+        list[list.length - 1].focus();
+      }
+      return;
+    }
+    if (current === -1 || current === list.length - 1) {
+      event.preventDefault();
+      list[0].focus();
+    }
   }
 
   function markThumbBroken(img, broken) {
@@ -879,7 +1127,7 @@ export function startWallPage() {
     const thumb = event.target.closest('[data-wall-image]');
     if (thumb) {
       if (thumb.classList.contains('is-broken')) reloadThumbImage(thumb);
-      else openLightbox(thumb.dataset.wallImage, thumb.dataset.wallImageName);
+      else openGallery(thumb);
     }
   });
 
@@ -927,11 +1175,16 @@ export function startWallPage() {
 
   els.thumbs.addEventListener('click', event => {
     const remove = event.target.closest('[data-remove-image]');
-    if (!remove) return;
-    const index = Number(remove.dataset.removeImage);
-    state.pending.splice(index, 1);
-    renderPending();
-    syncPublishState();
+    if (remove) {
+      const index = Number(remove.dataset.removeImage);
+      state.pending.splice(index, 1);
+      renderPending();
+      syncPublishState();
+      return;
+    }
+    // 编辑器里已上传的图同样能点开大图，按这一组左右切换。
+    const preview = event.target.closest('[data-wall-image]');
+    if (preview) openGallery(preview);
   });
 
   els.text.addEventListener('input', syncPublishState);
@@ -958,12 +1211,62 @@ export function startWallPage() {
       else closeNameDialog();
     }
   });
-  els.lightbox.addEventListener('click', event => {
-    if (event.target === els.lightbox || event.target === els.lightboxClose) closeLightbox();
+  // 画廊的指针手势：跟手拖动、松手切换/关闭/回弹；touch-action: none 保证不滚动背景。
+  els.lightbox.addEventListener('pointerdown', event => {
+    if (!gallery.isOpen) return;
+    if (event.button) return;
+    if (event.target.closest?.('button')) return;
+    lightboxSuppressClick = false;
+    lightboxPointer = event.pointerId;
+    gallery.pointerDown({ x: event.clientX, y: event.clientY, id: event.pointerId });
+    els.lightboxStage.classList.remove('is-settling');
+    try {
+      els.lightbox.setPointerCapture(event.pointerId);
+    } catch {
+      // 没有指针捕获时后续 move 仍会冒泡到这里，只是拖出窗口会断。
+    }
   });
+  els.lightbox.addEventListener('pointermove', event => {
+    if (lightboxPointer == null || event.pointerId !== lightboxPointer) return;
+    const move = gallery.pointerMove({ x: event.clientX, y: event.clientY });
+    if (!move.axis) return;
+    if (event.cancelable) event.preventDefault();
+    setStage({ x: move.offsetX, y: move.offsetY, opacity: dragOpacity(move) });
+  });
+  els.lightbox.addEventListener('pointerup', finishGalleryPointer);
+  els.lightbox.addEventListener('pointercancel', finishGalleryPointer);
+
+  els.lightbox.addEventListener('click', event => {
+    if (!gallery.isOpen) return;
+    if (lightboxSuppressClick) {
+      lightboxSuppressClick = false;
+      return;
+    }
+    // 点背景（黑色区域）关闭；点图片本身不关。
+    if (event.target === els.lightbox || event.target === els.lightboxStage) closeGallery();
+  });
+  els.lightboxClose.addEventListener('click', closeGallery);
+  els.lightboxPrev.addEventListener('click', () => stepGallery(-1));
+  els.lightboxNext.addEventListener('click', () => stepGallery(1));
+
   document.addEventListener('keydown', event => {
+    // 画廊打开时键盘只服务画廊：←/→ 切换、Esc 关闭、Tab 不跑到背景。
+    if (gallery.isOpen) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeGallery();
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        stepGallery(-1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        stepGallery(1);
+      } else if (event.key === 'Tab') {
+        trapGalleryFocus(event);
+      }
+      return;
+    }
     if (event.key !== 'Escape') return;
-    if (!els.lightbox.hidden) closeLightbox();
     if (!els.nameDialog.hidden) {
       if (state.name === null) commitName('');
       else closeNameDialog();

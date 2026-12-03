@@ -114,7 +114,8 @@ function renderImages(images) {
       + renderThumbFallback()
       + '</button>';
   }).join('');
-  return `<div class="${imageGridClass(safe.length)}">${items}</div>`;
+  // data-wall-group：这一格的图属于同一条帖子/回复，大图画廊按组左右切换。
+  return `<div class="${imageGridClass(safe.length)}" data-wall-group>${items}</div>`;
 }
 
 // 重新加载失败图片时用的地址：只接受安全地址，加一个时间戳绕开失败缓存。
@@ -128,11 +129,15 @@ export function imageRetryUrl(raw, stamp = Date.now()) {
 // 编辑器缩略图：列数与帖子同一套（见 editorGridClass），1 张时按大图预览。
 // 不做 blob: 本地预览：Board 的 CSP 只放行 'self'、data: 与 https:；
 // 上传成功后直接用 /api/files 的能力地址当缩略图。
+// 已上传的图外面套一个按钮：编辑器和帖子一样能点开大图画廊（同一组左右切换）。
 export function renderEditorThumbs(pending, labelFor = () => '') {
   return (Array.isArray(pending) ? pending : []).map((item, index) => {
     const thumb = safeImageUrl(item?.url);
+    const label = `查看第 ${index + 1} 张大图`;
+    // 已上传的图套一层按钮，和帖子里的缩略图共用 data-wall-image / data-wall-label。
     const preview = thumb
-      ? `<img src="${thumb}" alt=""${item?.uploading ? ' class="wall-thumb-loading"' : ''}>`
+      ? `<button type="button" class="wall-editor-image" data-wall-image="${escapeHtml(thumb)}" data-wall-image-name="${escapeHtml(item?.filename ?? item?.name ?? '')}" data-wall-label="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">`
+        + `<img src="${thumb}" alt=""${item?.uploading ? ' class="wall-thumb-loading"' : ''}></button>`
       : '<span class="wall-thumb-placeholder" aria-hidden="true"></span>';
     return `<div class="wall-editor-thumb${item?.error ? ' is-error' : ''}">`
       + `${preview}<span class="wall-thumb-state">${escapeHtml(labelFor(item, index))}</span>`
@@ -216,7 +221,7 @@ export function renderReplyForm(postId, draft = {}) {
   return `<form class="wall-reply-form" data-reply-form="${id}" aria-label="回复这条帖子">`
     + `<label class="sr-only" for="wallReplyText-${id}">回复内容</label>`
     + `<textarea id="wallReplyText-${id}" class="wall-textarea wall-reply-textarea" data-reply-text rows="2" maxlength="${WALL_MAX_TEXT}" placeholder="写下回复…">${escapeHtml(text)}</textarea>`
-    + `<div class="${editorGridClass(pending.length)} wall-reply-thumbs" data-reply-thumbs${pending.length ? '' : ' hidden'}>${thumbs}</div>`
+    + `<div class="${editorGridClass(pending.length)} wall-reply-thumbs" data-wall-group data-reply-thumbs${pending.length ? '' : ' hidden'}>${thumbs}</div>`
     + '<div class="wall-composer-actions">'
     + `<label class="wall-attach${full ? ' is-disabled' : ''}" data-reply-attach>`
     + `<input type="file" data-reply-file accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple hidden${full ? ' disabled' : ''}>`

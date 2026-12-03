@@ -33,7 +33,7 @@
     <section id="wallComposer" class="wall-composer" aria-label="发布图文" hidden>
       <label class="sr-only" for="wallText">写点什么</label>
       <textarea id="wallText" class="wall-textarea" rows="3" maxlength="2000" placeholder="记录这一刻…"></textarea>
-      <div id="wallThumbs" class="wall-editor-thumbs" hidden></div>
+      <div id="wallThumbs" class="wall-editor-thumbs" data-wall-group hidden></div>
       <div class="wall-composer-actions">
         <label id="wallAttach" class="wall-attach">
           <input id="wallImageInput" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple hidden>
@@ -65,9 +65,18 @@
     </form>
   </div>
 
-  <div id="wallLightbox" class="wall-lightbox" role="dialog" aria-modal="true" aria-label="查看大图" hidden>
-    <button id="wallLightboxClose" class="wall-lightbox-close" type="button" aria-label="关闭大图">×</button>
-    <img id="wallLightboxImage" alt="图片">
+  <!-- 大图画廊：整组图片左右切换，可滑动/按钮/方向键，Esc 或点背景关闭。 -->
+  <div id="wallLightbox" class="wall-lightbox" role="dialog" aria-modal="true" aria-label="查看大图" tabindex="-1" hidden>
+    <div class="wall-lightbox-bar">
+      <p id="wallLightboxCounter" class="wall-lightbox-counter" aria-live="polite"></p>
+      <button id="wallLightboxClose" class="wall-lightbox-close" type="button" aria-label="关闭大图">×</button>
+    </div>
+    <div id="wallLightboxStage" class="wall-lightbox-stage">
+      <img id="wallLightboxImage" class="wall-lightbox-image" alt="图片" draggable="false">
+      <p id="wallLightboxNote" class="wall-lightbox-note" hidden>正在加载…</p>
+    </div>
+    <button id="wallLightboxPrev" class="wall-lightbox-nav is-prev" type="button" aria-label="上一张" hidden>‹</button>
+    <button id="wallLightboxNext" class="wall-lightbox-nav is-next" type="button" aria-label="下一张" hidden>›</button>
   </div>
 </body>
 </html>

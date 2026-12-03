@@ -198,6 +198,18 @@ html { overflow-anchor: none; }
   display: block;
 }
 
+/* 已上传的缩略图外面套一层按钮：点开大图画廊。铺满格子，不改九宫格尺寸。 */
+.wall-editor-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: zoom-in;
+}
+
 /* 单张时按大图预览：占满整行、高度限幅、完整显示不裁切。 */
 .wall-editor-cols-1 .wall-editor-thumb {
   aspect-ratio: auto;
@@ -237,6 +249,8 @@ html { overflow-anchor: none; }
   background: rgba(17, 24, 39, 0.62);
   color: #fff;
   font-size: 11px;
+  /* 状态角标只是说明文字：点在它上面也照样能点开大图。 */
+  pointer-events: none;
 }
 
 .wall-thumb-remove {
@@ -674,36 +688,144 @@ html { overflow-anchor: none; }
   gap: 8px;
 }
 
+/* ---- 大图画廊：同组图片左右切换 ---- */
 .wall-lightbox {
   position: fixed;
   inset: 0;
   z-index: 80;
+  background: rgba(10, 14, 20, 0.92);
+  /* 手机上没有滚动容器：拖动只服务切换手势，不会带动背景滚动。 */
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+
+.wall-lightbox:focus { outline: none; }
+
+.wall-lightbox-bar {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top));
+  left: 0;
+  right: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background: rgba(10, 14, 20, 0.9);
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px 0 16px;
+  /* 只有按钮可点，空白处穿透到舞台，点一下就关。 */
+  pointer-events: none;
 }
 
-.wall-lightbox img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  border-radius: var(--radius-control);
+.wall-lightbox-counter {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
-.wall-lightbox-close {
-  position: absolute;
-  top: max(16px, env(safe-area-inset-top));
-  right: 16px;
-  width: 36px;
-  height: 36px;
+.wall-lightbox-close,
+.wall-lightbox-nav {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
   border: 0;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.18);
   color: #fff;
-  font-size: 20px;
   line-height: 1;
+  pointer-events: auto;
+}
+
+.wall-lightbox-close { font-size: 20px; }
+
+.wall-lightbox-nav {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  margin-top: -20px;
+  font-size: 24px;
+}
+
+.wall-lightbox-nav.is-prev { left: 10px; }
+.wall-lightbox-nav.is-next { right: 10px; }
+.wall-lightbox-nav[aria-disabled="true"] { opacity: 0.4; }
+
+.wall-lightbox-close:hover,
+.wall-lightbox-nav:hover { background: rgba(255, 255, 255, 0.3); }
+
+/* 图片舞台：拖动时整体位移并变淡，松手回弹；只有 is-settling 时才有过渡，
+   切换瞬间要立即就位，否则会先弹回旧位置再跳。 */
+.wall-lightbox-stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(56px + env(safe-area-inset-top)) 12px calc(24px + env(safe-area-inset-bottom));
+  will-change: transform, opacity;
+}
+
+.wall-lightbox-stage.is-settling {
+  transition: transform 0.16s ease-out, opacity 0.16s ease-out;
+}
+
+.wall-lightbox-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-control);
+  transition: opacity 0.18s ease-out;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* 按钮/方向键切换时，新图从切换方向滑入；用 CSS 动画而不是 JS 计时，
+   标签页在后台被节流时也不会停在半路。 */
+.wall-lightbox-stage img.is-in-right { animation: wall-gallery-in-right 0.18s ease-out; }
+.wall-lightbox-stage img.is-in-left { animation: wall-gallery-in-left 0.18s ease-out; }
+
+@keyframes wall-gallery-in-right {
+  from { transform: translateX(56px); }
+  to { transform: translateX(0); }
+}
+
+@keyframes wall-gallery-in-left {
+  from { transform: translateX(-56px); }
+  to { transform: translateX(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wall-lightbox-stage.is-settling,
+  .wall-lightbox-stage img {
+    transition: none;
+  }
+  .wall-lightbox-stage img.is-in-right,
+  .wall-lightbox-stage img.is-in-left {
+    animation: none;
+  }
+}
+
+.wall-lightbox-note {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: rgba(17, 24, 39, 0.6);
+  color: #fff;
+  font-size: 13px;
+}
+
+@media (min-width: 720px) {
+  .wall-lightbox-stage { padding: calc(64px + env(safe-area-inset-top)) 76px calc(32px + env(safe-area-inset-bottom)); }
+}
+
+@media (max-width: 719px) {
+  /* 手机上靠滑动切换，圆形按钮让位给整张图。 */
+  .wall-lightbox-nav { display: none; }
 }
 
 @media (min-width: 720px) {
