@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import worker from '../src/index.js';
@@ -7,7 +8,8 @@ import { FILES_SCHEMA, rewriteHtmlForCn } from '../src/files.js';
 import { FILE_ALIAS_SLUG_RE, parsePublicAliasPath } from '../src/public-file-path.js';
 import { fixture } from './helpers.mjs';
 
-const REPORT_HTML_CSP = "default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-popups; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src * data: blob:; font-src * data:; media-src * data: blob:; connect-src https:; frame-src https:;";
+const REPORT_HTML_CSP = "default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-popups allow-downloads allow-popups-to-escape-sandbox; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src * data: blob:; font-src * data:; media-src * data: blob:; connect-src https:; frame-src https:;";
+const SANDBOX_KEYWORDS = ['allow-scripts', 'allow-forms', 'allow-popups', 'allow-downloads', 'allow-popups-to-escape-sandbox'];
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
 
 async function createHuman(f, username, role) {
@@ -287,6 +289,10 @@ test('public /s/:slug handles allowlist 404, 405, anonymous read with ALLOW_PUBL
   assert.equal(res.headers.get('Content-Type'), 'text/html; charset=utf-8');
   assert.equal(res.headers.get('Cache-Control'), 'no-cache');
   assert.equal(res.headers.get('Content-Security-Policy'), REPORT_HTML_CSP);
+  const sandboxKeywords = /sandbox ([^;]*);/.exec(res.headers.get('Content-Security-Policy'))[1].trim().split(/\s+/);
+  for (const keyword of SANDBOX_KEYWORDS) {
+    assert.ok(sandboxKeywords.includes(keyword), `sandbox must keep ${keyword}`);
+  }
   assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff');
   assert.equal(res.headers.get('Referrer-Policy'), 'no-referrer');
   assert.match(await res.text(), /Public Note/);
@@ -476,6 +482,116 @@ test('rewriteHtmlForCn rewrites workers.dev and PUBLIC_API_ORIGIN file links and
   assert.match(rewritten, /<link rel="stylesheet" href="https:\/\/cdn\.example\.com\/safe\.css">/);
   assert.match(rewritten, /@import url\("https:\/\/cdn\.example\.com\/keep\.css"\);/);
   assert.match(rewritten, /const keepStr = "<link rel='stylesheet' href='https:\/\/fonts\.googleapis\.com\/css2\?family=Inter'>";/);
+});
+
+test('rewriteHtmlForCn strips download flags from /api/files/ anchors and leaves every other byte alone', () => {
+  const sampleHtml = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>横店行程指南</title></head>
+<body>
+  <a class="dl" href="/api/files/f_aaaa/download-me.pdf" download>指南 PDF</a>
+  <a class="dl" href="/api/files/f_bbbb/bb.pdf" download="活動章程.pdf">章程 PDF</a>
+  <a class="dl" href="/api/files/f_cccc/cc.pdf?download=1" target="_blank" rel="noopener">通知 PDF</a>
+  <a class="dl" href="/api/files/f_dddd/dd.pdf?download=true&amp;lang=zh" target="_blank">带其他参数</a>
+  <a class="dl" href="https://agent-whiteboard-api.penzibdc.workers.dev/api/files/f_eeee/ee.pdf?download=1&amp;x=1">workers.dev 链接</a>
+  <a class="dl" href="/api/files/f_ffff/%E6%B4%BB%E5%8B%95%E7%AB%A0%E7%A8%8B.pdf?download=1#page=2">编码文件名</a>
+  <a class="dl" href="/api/files/f_gggg/gg.pdf?download=0">download=0 保留</a>
+  <a href="https://example.com/file.pdf" download>其他站点下载不改</a>
+  <a href="/api/tasks?download=1">非文件链接不改</a>
+  <script>
+    const legacy = '<a class="dl" href="/api/files/f_hhhh/hh.pdf?download=1" download>下载</a>';
+  </script>
+  <style>
+    /* a[download] { color: red } */
+  </style>
+  <!-- <a class="dl" href="/api/files/f_iiii/ii.pdf?download=1" download>注释不改</a> -->
+</body>
+</html>`;
+
+  const rewritten = rewriteHtmlForCn(sampleHtml);
+
+  // download 属性（含 download="x"）与 ?download=1 / ?download=true 只从 /api/files/ 链接移除，
+  // 其余属性、参数与目标标签保持原样
+  assert.match(rewritten, /<a class="dl" href="\/api\/files\/f_aaaa\/download-me\.pdf">指南 PDF<\/a>/);
+  assert.match(rewritten, /<a class="dl" href="\/api\/files\/f_bbbb\/bb\.pdf">章程 PDF<\/a>/);
+  assert.match(rewritten, /<a class="dl" href="\/api\/files\/f_cccc\/cc\.pdf" target="_blank" rel="noopener">通知 PDF<\/a>/);
+  assert.match(rewritten, /<a class="dl" href="\/api\/files\/f_dddd\/dd\.pdf\?lang=zh" target="_blank">带其他参数<\/a>/);
+  assert.match(rewritten, /<a class="dl" href="\/api\/files\/f_eeee\/ee\.pdf\?x=1">workers\.dev 链接<\/a>/);
+  assert.match(rewritten, /<a class="dl" href="\/api\/files\/f_ffff\/%E6%B4%BB%E5%8B%95%E7%AB%A0%E7%A8%8B\.pdf#page=2">编码文件名<\/a>/);
+
+  // 非下载标志、非 /api/files/ 链接与外部站点一律不动
+  assert.match(rewritten, /<a class="dl" href="\/api\/files\/f_gggg\/gg\.pdf\?download=0">download=0 保留<\/a>/);
+  assert.match(rewritten, /<a href="https:\/\/example\.com\/file\.pdf" download>其他站点下载不改<\/a>/);
+  assert.match(rewritten, /<a href="\/api\/tasks\?download=1">非文件链接不改<\/a>/);
+
+  // <script>、<style> 与注释中的同名标记保持原样
+  assert.match(rewritten, /const legacy = '<a class="dl" href="\/api\/files\/f_hhhh\/hh\.pdf\?download=1" download>下载<\/a>';/);
+  assert.match(rewritten, /\/\* a\[download\] \{ color: red \} \*\//);
+  assert.match(rewritten, /<!-- <a class="dl" href="\/api\/files\/f_iiii\/ii\.pdf\?download=1" download>注释不改<\/a> -->/);
+
+  // 除目标锚点外文档结构不变，且重复改写幂等
+  assert.match(rewritten, /^<!DOCTYPE html>\n<html lang="zh-CN">\n<head><meta charset="utf-8"><title>横店行程指南<\/title><\/head>\n<body>/);
+  assert.ok(rewritten.endsWith('</body>\n</html>'));
+  assert.equal(rewriteHtmlForCn(rewritten), rewritten);
+});
+
+test('alias HTML drops legacy download links and advertises the downloadable sandbox CSP', async () => {
+  const f = await fixture();
+  const reportHtml = `<!DOCTYPE html><html><head><title>v20</title></head><body>
+<h1>横店指南 v20</h1>
+<a class="dl" href="https://agent-whiteboard-api.penzibdc.workers.dev/api/files/f_17acf07e8a080070055737c59f8d915657c3/guide.pdf?download=1" download>指南 PDF</a>
+<a class="dl" href="/api/files/f_a74cdc854b20d3a9818774abe5fc5674d860/charter.pdf" download="charter.pdf" target="_blank">章程 PDF</a>
+</body></html>`;
+  const upload = await f.request('POST', '/api/files', {
+    filename: 'enjoy-ai-2026-hengdian-trip-final-guide-v20.html',
+    html: reportHtml,
+    scope: 'standalone',
+    task_id: 1,
+  }, f.worker.auth);
+  assert.equal(upload.status, 201, JSON.stringify(upload.data));
+
+  assert.equal((await f.request('POST', '/api/file-aliases', {
+    slug: 'hengdian',
+    filename_prefix: 'enjoy-ai-2026-hengdian-trip-final-guide-',
+    filename_suffix: '.html',
+    task_id: 1,
+    scope: 'standalone',
+  }, f.admin)).status, 201);
+
+  const res = await worker.fetch(new Request('https://board.test/s/hengdian'), f.env, {});
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Cache-Control'), 'no-cache');
+  const csp = res.headers.get('Content-Security-Policy');
+  assert.equal(csp, REPORT_HTML_CSP);
+  const sandboxKeywords = /sandbox ([^;]*);/.exec(csp)[1].trim().split(/\s+/);
+  for (const keyword of SANDBOX_KEYWORDS) {
+    assert.ok(sandboxKeywords.includes(keyword), `sandbox must keep ${keyword}`);
+  }
+
+  const body = await res.text();
+  assert.doesNotMatch(body, /<a[^>]*\bdownload\b/i);
+  assert.doesNotMatch(body, /download=(?:1|true)/i);
+  assert.match(body, /<a class="dl" href="\/api\/files\/f_17acf07e8a080070055737c59f8d915657c3\/guide\.pdf">指南 PDF<\/a>/);
+  assert.match(body, /<a class="dl" href="\/api\/files\/f_a74cdc854b20d3a9818774abe5fc5674d860\/charter\.pdf" target="_blank">章程 PDF<\/a>/);
+
+  // 同内容重复请求 / HEAD / 304 复用同一 ETag
+  const again = await worker.fetch(new Request('https://board.test/s/hengdian'), f.env, {});
+  assert.equal(again.headers.get('ETag'), res.headers.get('ETag'));
+  const head = await worker.fetch(new Request('https://board.test/s/hengdian', { method: 'HEAD' }), f.env, {});
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('ETag'), res.headers.get('ETag'));
+  const notModified = await worker.fetch(new Request('https://board.test/s/hengdian', {
+    headers: { 'If-None-Match': res.headers.get('ETag') },
+  }), f.env, {});
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.headers.get('ETag'), res.headers.get('ETag'));
+
+  // ETag 已离开旧的 'alias-v1'/'cn1' 种子：同样的 ID 与 R2 httpEtag 不再得到旧值
+  const row = f.DB.sqlite.prepare('SELECT id, r2_key FROM stored_files WHERE id=?').get(upload.data.id);
+  const stored = f.FILES.store.get(row.r2_key);
+  const legacySeed = ['alias-v1', row.id, stored.httpEtag, 'cn1', 'https://agent-whiteboard-api.penzibdc.workers.dev'].join('\0');
+  const legacyEtag = `"s-${row.id}-${createHash('sha256').update(legacySeed).digest('hex').slice(0, 16)}"`;
+  assert.notEqual(res.headers.get('ETag'), legacyEtag);
 });
 
 test('ETag, 304 head-only fast path, HEAD Content-Length, Range, rewrite toggle, and non-HTML passthrough', async () => {

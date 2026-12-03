@@ -138,7 +138,11 @@ const DOWNLOAD_ONLY_CSP = "sandbox; default-src 'none'; base-uri 'none'; form-ac
 
 // Hosted HTML reports run inside an opaque sandbox so they can render charts, styles
 // and external libraries without ever accessing dashboard cookies or origin storage.
-const REPORT_HTML_CSP = "default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-popups; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src * data: blob:; font-src * data:; media-src * data: blob:; connect-src https:; frame-src https:;";
+// allow-downloads lets mobile Safari/Chrome actually save PDFs from inside the sandbox;
+// allow-popups-to-escape-sandbox keeps the target="_blank" PDF tab out of the sandbox so
+// the browser's own viewer can display and save it. Browsers that do not know a keyword
+// ignore it, so neither addition can break an existing client.
+const REPORT_HTML_CSP = "default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-popups allow-downloads allow-popups-to-escape-sandbox; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src * data: blob:; font-src * data:; media-src * data: blob:; connect-src https:; frame-src https:;";
 const SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;";
 
 function baseMime(raw) {
@@ -544,6 +548,116 @@ function isGoogleFontsUrl(rawUrl) {
   return GOOGLE_FONTS_URL_RE.test(cleaned);
 }
 
+// One pass over content that must not be rewritten verbatim (<script>, <style>, comments)
+// plus the <a> opening tags we do normalise, so anchors inside scripts/styles are skipped.
+const PROTECTED_OR_ANCHOR_RE = /(<script\b(?:"[^"]*"|'[^']*'|[^>"'])*>[\s\S]*?<\/script>)|(<style\b(?:"[^"]*"|'[^']*'|[^>"'])*>[\s\S]*?<\/style>)|(<!--[\s\S]*?-->)|(<a\b(?:"[^"]*"|'[^']*'|[^>"'])*>)/gi;
+const QUERY_SEGMENT_ENTITY_RE = /^&(?:amp|#0*38|#x0*26);/i;
+const DOWNLOAD_FLAG_VALUES = new Set(['', '1', 'true']);
+
+function isApiFilesHref(rawHref) {
+  const href = String(rawHref || '').trim();
+  if (!href) return false;
+  if (href.startsWith('/api/files/')) return true;
+  try {
+    return new URL(href, 'https://relative.invalid').pathname.startsWith('/api/files/');
+  } catch {
+    return false;
+  }
+}
+
+function safeDecode(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+// `?download=1` / `?download=true` (and the bare flag) force an attachment response on
+// /api/files/; mobile browsers then fail to preview or save the PDF. Keep every other param.
+function isDownloadQuerySegment(segment) {
+  const eq = segment.indexOf('=');
+  const rawKey = eq < 0 ? segment : segment.slice(0, eq);
+  const rawValue = eq < 0 ? '' : segment.slice(eq + 1);
+  if (safeDecode(rawKey).trim().toLowerCase() !== 'download') return false;
+  return DOWNLOAD_FLAG_VALUES.has(safeDecode(rawValue).trim().toLowerCase());
+}
+
+function splitQuerySegments(query) {
+  const segments = [];
+  let i = 0;
+  while (i <= query.length) {
+    let j = i;
+    while (j < query.length && query[j] !== '&') j++;
+    const value = query.slice(i, j);
+    let sep = '';
+    if (j < query.length) {
+      const entity = QUERY_SEGMENT_ENTITY_RE.exec(query.slice(j));
+      sep = entity ? entity[0] : '&';
+      j += sep.length;
+    }
+    segments.push({ value, sep });
+    if (!sep) break;
+    i = j;
+  }
+  return segments;
+}
+
+function stripDownloadQueryParams(href) {
+  const hashIndex = href.indexOf('#');
+  const hash = hashIndex >= 0 ? href.slice(hashIndex) : '';
+  const base = hashIndex >= 0 ? href.slice(0, hashIndex) : href;
+  const qIndex = base.indexOf('?');
+  if (qIndex < 0) return href;
+  const path = base.slice(0, qIndex);
+  const query = base.slice(qIndex + 1);
+  if (!query) return href;
+  const segments = splitQuerySegments(query);
+  const kept = segments.filter(segment => !isDownloadQuerySegment(segment.value));
+  if (kept.length === segments.length) return href;
+  const rebuilt = kept
+    .map((segment, index) => (index < kept.length - 1 ? `${segment.value}${segment.sep || '&'}` : segment.value))
+    .join('');
+  return `${path}${rebuilt ? `?${rebuilt}` : ''}${hash}`;
+}
+
+function replaceAttributeValue(rawAttribute, nextValue) {
+  const eq = rawAttribute.indexOf('=');
+  if (eq < 0) return rawAttribute;
+  const head = rawAttribute.slice(0, eq + 1);
+  const rest = rawAttribute.slice(eq + 1);
+  const leading = /^\s*/.exec(rest)[0];
+  const body = rest.slice(leading.length);
+  const quote = body[0] === '"' || body[0] === "'" ? body[0] : '"';
+  const safe = String(nextValue).replaceAll(quote, quote === '"' ? '&quot;' : '&#39;');
+  return `${head}${leading}${quote}${safe}${quote}`;
+}
+
+function rewriteAnchorTagForApiFiles(tag) {
+  const attributes = [];
+  const attributeRe = /\s+([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = attributeRe.exec(tag)) !== null) {
+    attributes.push({
+      name: match[1].toLowerCase(),
+      raw: match[0],
+      value: match[2] ?? match[3] ?? match[4] ?? null,
+    });
+    if (match[0].length === 0) attributeRe.lastIndex += 1;
+  }
+  const hrefAttribute = attributes.find(attribute => attribute.name === 'href' && attribute.value !== null);
+  if (!hrefAttribute || !isApiFilesHref(hrefAttribute.value)) return tag;
+  const nextHref = stripDownloadQueryParams(hrefAttribute.value);
+  const hasDownloadAttribute = attributes.some(attribute => attribute.name === 'download');
+  if (!hasDownloadAttribute && nextHref === hrefAttribute.value) return tag;
+  const parts = [];
+  for (const attribute of attributes) {
+    if (attribute.name === 'download') continue;
+    parts.push(attribute.name === 'href' ? replaceAttributeValue(attribute.raw, nextHref) : attribute.raw);
+  }
+  return `${tag.slice(0, 2)}${parts.join('')}${tag.endsWith('/>') ? '/>' : '>'}`;
+}
+
 export function rewriteHtmlForCn(html, env = null) {
   let out = String(html ?? '');
 
@@ -556,7 +670,15 @@ export function rewriteHtmlForCn(html, env = null) {
     out = out.replace(new RegExp(pattern, 'gi'), '/api/files/');
   }
 
-  // 2. Remove Google Fonts <link ...> tags (never touching <script> blocks or unrelated <link> tags)
+  // 2. Defensive fix: /api/files/ anchors must open inline with target="_blank" instead of
+  // forcing an attachment, so keep downloaded links out of the sandbox CSP's way even if a
+  // future report still renders download attributes or ?download=1.
+  out = out.replace(PROTECTED_OR_ANCHOR_RE, (block, scriptBlock, styleBlock, comment, anchorTag) => {
+    if (scriptBlock || styleBlock || comment) return block;
+    return rewriteAnchorTagForApiFiles(anchorTag);
+  });
+
+  // 3. Remove Google Fonts <link ...> tags (never touching <script> blocks or unrelated <link> tags)
   out = out.replace(SCRIPT_OR_LINK_RE, (full, scriptBlock, linkTag) => {
     if (scriptBlock) return scriptBlock;
     const hrefMatch = LINK_HREF_RE.exec(linkTag);
@@ -587,11 +709,14 @@ async function sha256Hex(text) {
 
 async function buildAliasEtag(row, object, rewriteEnabled, env = null) {
   const originSig = rewriteEnabled ? cnRewriteOrigins(env).map(o => o.toLowerCase()).join('|') : '';
+  // alias-v2 / cn2: CSP sandbox changed (allow-downloads, allow-popups-to-escape-sandbox) and
+  // rewritten HTML no longer carries download flags. 304 responses never resend CSP, so the
+  // validator must change to force every cached client back onto a fresh 200.
   const seed = [
-    'alias-v1',
+    'alias-v2',
     row.id,
     object.httpEtag || `${row.r2_key}:${object.size ?? row.size ?? 0}`,
-    rewriteEnabled ? 'cn1' : 'cn0',
+    rewriteEnabled ? 'cn2' : 'cn0',
     originSig,
   ].join('\0');
   const hex16 = (await sha256Hex(seed)).slice(0, 16);
