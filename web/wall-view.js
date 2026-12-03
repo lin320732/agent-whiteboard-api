@@ -5,7 +5,28 @@
 export const WALL_MAX_TEXT = 2000;
 export const WALL_MAX_NAME = 20;
 export const WALL_MAX_IMAGES = 9;
+export const WALL_MAX_ATTACHMENTS = 6;
+export const WALL_MAX_LINK_TITLE = 120;
 export const WALL_RECENT_REPLIES = 3;
+
+// 附件图标用纯文本标签，不引外部图标库；与服务端白名单一一对应。
+const ATTACHMENT_BADGES = [
+  [/^video\//, '视频'],
+  [/^application\/pdf$/, 'PDF'],
+  [/wordprocessingml/, 'DOCX'],
+  [/spreadsheetml/, 'XLSX'],
+  [/presentationml/, 'PPTX'],
+  [/^application\/zip$/, 'ZIP'],
+  [/^text\/markdown$/, 'MD'],
+  [/^text\/csv$/, 'CSV'],
+  [/^text\//, 'TXT'],
+];
+
+// 与后端白名单一致：类型与扩展名成对给出，减少用户选到必被拒的文件。
+export const ATTACHMENT_ACCEPT = [
+  '.mp4', '.mov', '.pdf', '.docx', '.xlsx', '.pptx', '.zip', '.txt', '.md', '.markdown', '.csv',
+  'video/mp4', 'video/quicktime', 'application/pdf', 'application/zip', 'text/plain', 'text/markdown', 'text/csv',
+].join(',');
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -24,6 +45,53 @@ export function safeImageUrl(raw) {
   if (/^\/api\/files\/[A-Za-z0-9_./%?=&+~-]+$/.test(value) && !value.includes('//')) return value;
   if (/^https:\/\/[^\s"'<>]+$/i.test(value)) return value;
   return '';
+}
+
+// 附件与链接：只放行同源能力地址（/api/files/f_...，可带 download=1）与 https 绝对地址。
+export function safeAttachmentUrl(raw) {
+  const value = String(raw ?? '').trim();
+  if (/^\/api\/files\/f_[A-Za-z0-9_-]{16,}\/[A-Za-z0-9!*'()_.~%-]+(?:\?download=1)?$/.test(value)) return value;
+  if (/^https:\/\/[^\s"'<>]+$/i.test(value)) return value;
+  return '';
+}
+
+// 链接卡片按需求只允许 http/https（服务端已校验，渲染层再兜一层）。
+export function safeLinkUrl(raw) {
+  const value = String(raw ?? '').trim();
+  return /^https?:\/\/[^\s"'<>]+$/i.test(value) ? value : '';
+}
+
+export function attachmentDownloadUrl(attachment) {
+  const direct = safeAttachmentUrl(attachment?.download_url);
+  if (direct) return direct;
+  const inline = safeAttachmentUrl(attachment?.url);
+  if (!inline) return '';
+  const separator = inline.includes('?') ? '&' : '?';
+  return inline.startsWith('/api/files/') ? `${inline}${separator}download=1` : inline;
+}
+
+export function attachmentBadge(contentType) {
+  const mime = String(contentType || '').toLowerCase().split(';')[0].trim();
+  const found = ATTACHMENT_BADGES.find(([pattern]) => pattern.test(mime));
+  return found ? found[1] : '文件';
+}
+
+export function attachmentCategory(attachment) {
+  if (attachment?.kind === 'link') return 'link';
+  const mime = String(attachment?.content_type || '').toLowerCase().split(';')[0].trim();
+  if (mime.startsWith('video/')) return 'video';
+  if (mime === 'text/plain' || mime === 'text/markdown' || mime === 'text/csv') return 'text';
+  return 'file';
+}
+
+export function linkDomain(url) {
+  const safe = safeLinkUrl(url);
+  if (!safe) return '';
+  try {
+    return new URL(safe).hostname.replace(/^www\./i, '');
+  } catch {
+    return '';
+  }
 }
 
 export function relativeTime(value, now = Date.now()) {
@@ -146,6 +214,99 @@ export function renderEditorThumbs(pending, labelFor = () => '') {
   }).join('');
 }
 
+// ---- 附件渲染：视频内联播放（Range 拖动），文件显示为可下载条目，文本可展开看正文 ----
+function renderAttachmentFile(attachment) {
+  const url = safeAttachmentUrl(attachment?.url);
+  // 没有可用的同源地址就不渲染这一条：宁可少一条，也不留一个点不开的条目或任意外链。
+  if (!url) return '';
+  const name = String(attachment?.filename ?? '文件');
+  const badge = attachmentBadge(attachment?.content_type);
+  const category = attachmentCategory(attachment);
+  if (category === 'video') {
+    return `<figure class="wall-attachment wall-attachment-video">`
+      + `<video controls preload="metadata" playsinline src="${escapeHtml(url)}"></video>`
+      + '<figcaption class="wall-attachment-meta">'
+      + `<span class="wall-attachment-icon">${escapeHtml(badge)}</span>`
+      + `<span class="wall-attachment-name">${escapeHtml(name)}</span>`
+      + `<span class="wall-attachment-size">${escapeHtml(formatBytes(attachment?.size))}</span>`
+      + '</figcaption>'
+      + '</figure>';
+  }
+  const download = attachmentDownloadUrl(attachment);
+  const downloadLink = download
+    ? `<a class="wall-attachment-download" href="${escapeHtml(download)}" download rel="noopener noreferrer" aria-label="下载 ${escapeHtml(name)}">下载</a>`
+    : '';
+  // 文本类才提供「查看」：点开由 wall.js 取 ?format=json 的正文，截前 2000 字内联显示。
+  const preview = category === 'text' && url
+    ? `<button type="button" class="wall-attachment-preview" data-attachment-preview="${escapeHtml(url)}" data-attachment-name="${escapeHtml(name)}" aria-expanded="false">查看</button>`
+    : '';
+  const text = category === 'text'
+    ? '<pre class="wall-attachment-text" data-attachment-text hidden></pre>'
+    : '';
+  return `<div class="wall-attachment wall-attachment-file">`
+    + `<span class="wall-attachment-icon" aria-hidden="true">${escapeHtml(badge)}</span>`
+    + '<span class="wall-attachment-meta">'
+    + `<span class="wall-attachment-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>`
+    + `<span class="wall-attachment-size">${escapeHtml(formatBytes(attachment?.size))}</span>`
+    + '</span>'
+    + preview
+    + downloadLink
+    + '</div>'
+    + text;
+}
+
+function renderAttachmentLink(attachment) {
+  const url = safeLinkUrl(attachment?.url);
+  if (!url) return '';
+  const domain = String(attachment?.domain ?? '') || linkDomain(url);
+  const rawTitle = String(attachment?.title ?? '').trim();
+  // 没填标题时只显示域名，避免「域名 / 域名」重复两行。
+  const title = rawTitle || domain || url;
+  return `<a class="wall-link-card" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">`
+    + '<span class="wall-link-text">'
+    + `<span class="wall-link-title">${escapeHtml(title)}</span>`
+    + (rawTitle && domain ? `<span class="wall-link-domain">${escapeHtml(domain)}</span>` : '')
+    + '</span>'
+    + '</a>';
+}
+
+// 每条帖子/回复的附件：保持服务端顺序，坏地址直接丢弃，不把任意字符串塞进 src/href。
+export function renderAttachments(attachments) {
+  const list = (Array.isArray(attachments) ? attachments : []).map(attachment => (
+    attachment?.kind === 'link' ? renderAttachmentLink(attachment) : renderAttachmentFile(attachment)
+  )).filter(Boolean);
+  if (!list.length) return '';
+  return `<div class="wall-attachments">${list.join('')}</div>`;
+}
+
+// 编辑器里的附件：名字 + 大小 + 图标 + 移除；链接显示成卡片（标题 + 域名）。
+export function renderEditorAttachments({ files = [], link = null } = {}) {
+  const rows = (Array.isArray(files) ? files : []).map((item, index) => {
+    const state = item?.uploading ? '上传中…' : item?.error ? '上传失败' : formatBytes(item?.size);
+    const badge = attachmentBadge(item?.content_type);
+    return '<div class="wall-attachment wall-attachment-file is-editable">'
+      + `<span class="wall-attachment-icon" aria-hidden="true">${escapeHtml(badge)}</span>`
+      + '<span class="wall-attachment-meta">'
+      + `<span class="wall-attachment-name" title="${escapeHtml(item?.name ?? item?.filename ?? '附件')}">${escapeHtml(item?.name ?? item?.filename ?? '附件')}</span>`
+      + `<span class="wall-attachment-size">${escapeHtml(state || '')}</span>`
+      + '</span>'
+      + `<button type="button" class="wall-attachment-remove" data-remove-attachment="${index}" aria-label="移除附件 ${escapeHtml(item?.name ?? item?.filename ?? '')}">×</button>`
+      + '</div>';
+  });
+  if (link && safeLinkUrl(link.url)) {
+    const domain = linkDomain(link.url);
+    const title = String(link.title || '').trim();
+    rows.push('<div class="wall-link-card is-editable">'
+      + '<span class="wall-link-text">'
+      + `<span class="wall-link-title">${escapeHtml(title || domain)}</span>`
+      + (title && domain ? `<span class="wall-link-domain">${escapeHtml(domain)}</span>` : '')
+      + '</span>'
+      + '<button type="button" class="wall-attachment-remove" data-remove-link aria-label="移除链接卡片">×</button>'
+      + '</div>');
+  }
+  return rows.join('');
+}
+
 // 谁能删：帖子自带的 can_delete（服务端按作者令牌或管理员会话判断）、本机存着的作者令牌，
 // 或者页面通过 /api/me 确认的管理员身份。最终仍由服务端校验。
 export function canDeletePost(post, { isAdmin = false, hasToken = false } = {}) {
@@ -165,6 +326,9 @@ export function renderPost(post, {
   const deleteButton = canDelete
     ? `<button type="button" class="wall-delete" data-delete-post="${id}" aria-label="删除这条帖子">删除</button>`
     : '';
+  const agentBadge = post?.author_kind === 'agent'
+    ? '<span class="wall-agent-badge">助手</span>'
+    : '';
   const replies = renderReplySection(post, {
     replies: Array.isArray(post?.replies) ? post.replies : [],
     replyCount: Number(post?.reply_count) || 0,
@@ -176,13 +340,14 @@ export function renderPost(post, {
     + '<header class="wall-post-head">'
     + `<span class="wall-avatar" aria-hidden="true">${escapeHtml(initial)}</span>`
     + '<div class="wall-post-meta">'
-    + `<span class="wall-post-name">${escapeHtml(name)}</span>`
+    + `<span class="wall-post-name">${escapeHtml(name)}${agentBadge}</span>`
     + `<time class="wall-post-time" datetime="${escapeHtml(post?.created_at ?? '')}">${escapeHtml(relativeTime(post?.created_at, now))}</time>`
     + '</div>'
     + deleteButton
     + '</header>'
     + (text ? `<p class="wall-post-text">${escapeHtml(text)}</p>` : '')
     + renderImages(post?.images)
+    + renderAttachments(post?.attachments)
     + replies
     + '</article>';
 }
@@ -195,14 +360,18 @@ export function renderReply(reply, { now = Date.now(), canDelete = false } = {})
   const deleteButton = canDelete
     ? `<button type="button" class="wall-delete wall-reply-delete" data-delete-reply="${id}" aria-label="删除这条回复">删除</button>`
     : '';
+  const agentBadge = reply?.author_kind === 'agent'
+    ? '<span class="wall-agent-badge">助手</span>'
+    : '';
   return `<div class="wall-reply" data-reply-id="${id}">`
     + '<header class="wall-reply-head">'
-    + `<span class="wall-reply-name">${escapeHtml(name)}</span>`
+    + `<span class="wall-reply-name">${escapeHtml(name)}${agentBadge}</span>`
     + `<time class="wall-reply-time" datetime="${escapeHtml(reply?.created_at ?? '')}">${escapeHtml(relativeTime(reply?.created_at, now))}</time>`
     + deleteButton
     + '</header>'
     + (text ? `<p class="wall-post-text wall-reply-text">${escapeHtml(text)}</p>` : '')
     + renderImages(reply?.images)
+    + renderAttachments(reply?.attachments)
     + '</div>';
 }
 
@@ -210,26 +379,56 @@ export function renderReplyList(replies, options = {}) {
   return (Array.isArray(replies) ? replies : []).map(reply => renderReply(reply, options)).join('');
 }
 
-// 就地回复输入框：文字 + 最多 9 张图，复用发帖那套缩略图与九宫格列数。
+// 链接卡片输入：地址必填、标题可选。发帖与回复共用同一套 DOM 结构与 data 属性。
+export function renderLinkForm(scope, { open = false } = {}) {
+  const id = String(scope);
+  return `<div class="wall-link-form" data-link-form="${escapeHtml(id)}"${open ? '' : ' hidden'}>`
+    + `<label class="sr-only" for="wallLinkUrl-${escapeHtml(id)}">链接地址</label>`
+    + `<input id="wallLinkUrl-${escapeHtml(id)}" class="wall-textarea wall-link-input" type="url" inputmode="url" data-link-url placeholder="https://…" maxlength="2048" autocomplete="off" spellcheck="false">`
+    + `<label class="sr-only" for="wallLinkTitle-${escapeHtml(id)}">链接标题（可选）</label>`
+    + `<input id="wallLinkTitle-${escapeHtml(id)}" class="wall-textarea wall-link-input" type="text" data-link-title placeholder="标题（可选，最多 ${WALL_MAX_LINK_TITLE} 字）" maxlength="${WALL_MAX_LINK_TITLE}">`
+    + '<div class="wall-link-form-actions">'
+    + '<button type="button" class="wall-ghost" data-link-cancel>取消</button>'
+    + '<button type="button" class="wall-primary" data-link-save>添加链接</button>'
+    + '</div>'
+    + '<p class="wall-error" data-link-error role="alert" hidden></p>'
+    + '</div>';
+}
+
+// 就地回复输入框：文字 + 最多 9 张图 + 附件（文件 / 链接卡片），复用发帖那套缩略图与九宫格列数。
 export function renderReplyForm(postId, draft = {}) {
   const id = Number(postId) || 0;
   const text = String(draft?.text ?? '');
   const pending = Array.isArray(draft?.pending) ? draft.pending : [];
+  const files = Array.isArray(draft?.files) ? draft.files : [];
+  const link = draft?.link && safeLinkUrl(draft.link.url) ? draft.link : null;
   const full = pending.length >= WALL_MAX_IMAGES;
+  const attachmentsFull = files.length + (link ? 1 : 0) >= WALL_MAX_ATTACHMENTS;
   const error = String(draft?.error ?? '');
   const thumbs = renderEditorThumbs(pending, editorImageLabel);
+  const attachmentRows = renderEditorAttachments({ files, link });
+  const hasImage = pending.some(item => item?.id && !item.uploading && !item.error);
+  const hasFile = files.some(item => item?.id && !item.uploading && !item.error);
+  const empty = !text.trim() && !hasImage && !hasFile && !link;
   return `<form class="wall-reply-form" data-reply-form="${id}" aria-label="回复这条帖子">`
     + `<label class="sr-only" for="wallReplyText-${id}">回复内容</label>`
     + `<textarea id="wallReplyText-${id}" class="wall-textarea wall-reply-textarea" data-reply-text rows="2" maxlength="${WALL_MAX_TEXT}" placeholder="写下回复…">${escapeHtml(text)}</textarea>`
     + `<div class="${editorGridClass(pending.length)} wall-reply-thumbs" data-wall-group data-reply-thumbs${pending.length ? '' : ' hidden'}>${thumbs}</div>`
+    + `<div class="wall-editor-attachments" data-reply-files${attachmentRows ? '' : ' hidden'}>${attachmentRows}</div>`
+    + renderLinkForm(id, { open: Boolean(draft?.linkOpen) })
     + '<div class="wall-composer-actions">'
     + `<label class="wall-attach${full ? ' is-disabled' : ''}" data-reply-attach>`
     + `<input type="file" data-reply-file accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple hidden${full ? ' disabled' : ''}>`
     + `<span data-reply-attach-label>${full ? `已选 ${WALL_MAX_IMAGES} 张` : '添加图片'}</span>`
     + '</label>'
+    + `<label class="wall-attach${attachmentsFull ? ' is-disabled' : ''}" data-reply-attach-file>`
+    + `<input type="file" data-reply-file-attachment accept="${ATTACHMENT_ACCEPT}" multiple hidden${attachmentsFull ? ' disabled' : ''}>`
+    + '<span>添加附件</span>'
+    + '</label>'
+    + '<button type="button" class="wall-ghost" data-reply-link>添加链接</button>'
     + `<span class="wall-count" data-reply-count>${Array.from(text).length} / ${WALL_MAX_TEXT}</span>`
     + '<button type="button" class="wall-ghost" data-reply-cancel>取消</button>'
-    + `<button type="submit" class="wall-primary" data-reply-publish${draft?.busy || (!text.trim() && !pending.filter(item => item?.id && !item.uploading && !item.error).length) ? ' disabled' : ''}>${draft?.busy ? '发布中…' : '发布'}</button>`
+    + `<button type="submit" class="wall-primary" data-reply-publish${draft?.busy || draft?.uploading > 0 || empty ? ' disabled' : ''}>${draft?.busy ? '发布中…' : '发布'}</button>`
     + '</div>'
     + `<p class="wall-error" role="alert" data-reply-error${error ? '' : ' hidden'}>${escapeHtml(error)}</p>`
     + '</form>';

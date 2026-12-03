@@ -15,9 +15,12 @@ CREATE INDEX IF NOT EXISTS stored_files_uploader ON stored_files(uploader_id, cr
 CREATE INDEX IF NOT EXISTS stored_files_created ON stored_files(created_at DESC);
 CREATE TABLE IF NOT EXISTS file_aliases (slug TEXT PRIMARY KEY, file_id TEXT, filename_prefix TEXT NOT NULL DEFAULT '', filename_suffix TEXT NOT NULL DEFAULT '', task_id INTEGER, scope TEXT NOT NULL DEFAULT '', rewrite_for_cn INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, password_hash TEXT NOT NULL DEFAULT '', password_salt TEXT NOT NULL DEFAULT '', password_iterations INTEGER NOT NULL DEFAULT 0, password_updated_at TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS file_aliases_updated ON file_aliases(updated_at DESC, slug ASC);
-CREATE TABLE IF NOT EXISTS wall_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', images TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'visible', author_token_hash TEXT NOT NULL DEFAULT '', ip_hash TEXT NOT NULL DEFAULT '', parent_id INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS wall_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', images TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'visible', author_token_hash TEXT NOT NULL DEFAULT '', ip_hash TEXT NOT NULL DEFAULT '', parent_id INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', author_kind TEXT NOT NULL DEFAULT 'human');
 CREATE INDEX IF NOT EXISTS wall_posts_slug_created ON wall_posts(slug, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS wall_posts_slug_parent_created ON wall_posts(slug, parent_id, created_at ASC, id ASC);
+CREATE TABLE IF NOT EXISTS wall_agent_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL, key_hash TEXT NOT NULL, scopes TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT NOT NULL DEFAULT '', last_used_at TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS wall_agent_keys_slug ON wall_agent_keys(slug);
+CREATE INDEX IF NOT EXISTS wall_agent_keys_hash ON wall_agent_keys(key_hash);
 `;
 
 export async function initFilesSchema(db) {
@@ -1653,6 +1656,12 @@ export async function fileAliasesRoute(request, env, principal, path) {
         const existing = await env.DB.prepare('SELECT slug FROM file_aliases WHERE slug=?').bind(slug).first();
         if (!existing) fail('短链别名不存在', 404);
         await env.DB.prepare('DELETE FROM file_aliases WHERE slug=?').bind(slug).run();
+        // 图墙 Agent 钥匙跟着短链一起作废：否则重建同名短链时，旧钥匙会重新生效。
+        try {
+          await env.DB.prepare('DELETE FROM wall_agent_keys WHERE slug=?').bind(slug).run();
+        } catch {
+          // 还没执行 0028 的库没有这张表：别名删除照常完成。
+        }
         return json({ deleted: slug });
       }
     }

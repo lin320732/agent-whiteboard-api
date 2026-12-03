@@ -845,3 +845,40 @@ default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-pop
   4. 構建並發布管理台 Worker（`npm run build:board` 後用 `wrangler.board.toml` 部署）：管理台 `/s/*` 代理現在只轉發 `wba_*` 解鎖 Cookie（`wb_session` 仍不出代理），並保留 API 返回的 `Cache-Control: no-store`。
 - **本地驗證**：`npm test` 247 項全部通過（基線 236 + 密碼門禁 7、遷移 1、管理台表單 2、管理台代理端到端 1）；`npm run build:board` 通過。另用本機 Chrome 對密碼頁做 1280px 桌面與 390px（iframe 真實視口）渲染檢查，卡片居中、無橫向溢出。未部署、未執行任何線上遷移、未改動線上資料。
 - **上線前需真機確認**：iPhone Safari 與 Android Chrome 首次輸一次密碼後，在同一瀏覽器再次打開同一 `/s/<slug>` 是否直接進入報告（Cookie 為 `Secure` + `SameSite=Lax`，必須走 https 的 `board.a4a4.ccwu.cc` 或 workers.dev 域名）；同一瀏覽器換別名仍需各自輸密碼。
+
+## 图墙附件与按短链签发的 Agent 钥匙（task/23，2026-12-03；仅本地开发与测试，未发布）
+
+- **授权与范围**：按主人 2026-12-03 20:27「按建议开工：附件全做 + Agent 只读回复」执行。开发在独立 worktree `/Users/linus/CODE/agent-whiteboard-api-task-23` 的 `task/23` 分支（基于 `main`@`06f09cd`）。**未部署、未执行任何线上迁移、未写入线上数据、未在线上创建钥匙。**
+- **能力一：附件**。图墙帖子/回复新增 `attachments`：已上传文件（R2 + `stored_files`，`scope='wall'`）与链接卡片，每条合计最多 6 项、链接卡片最多 1 张；正文可以为空，但「文字 + 图片 + 附件」不能全空。附件上传 `POST /s/:slug/wall/attachments` 走与图片相同的密码门禁，白名单：MP4/MOV ≤80 MB、PDF/DOCX/XLSX/PPTX/ZIP ≤25 MB、TXT/Markdown/CSV ≤5 MB；`text/html`、`image/svg+xml`、JS/EXE/SH 等可注入或可执行类型一律 400，并要求扩展名与声明类型一致、内容过魔数检查（PDF 头、ZIP/OOXML 头、MP4/MOV 的 ftyp、文本必须是合法 UTF-8）。上传额度与图片共用「每 IP 每 slug 每 10 分钟 20 个」。与图片一致，一个附件文件只能挂在一条帖子上（删帖会连带清理 R2 与 `stored_files`，复用会提示「已经用过」）。
+- **能力二：Agent 钥匙**。管理员可为某条固定短链签发 `wak_<48 hex>` 钥匙（库中只存 SHA-256，明文只在创建响应里出现一次），三档权限 `read` / `reply` / `post`：`read` 只能读列表与回复；`reply` 只能带 `parent_id` 回复；`post` 可发主帖与回复（带写权限时自动补 `read`）。有效钥匙**替代**该短链的密码，`Authorization: Bearer wak_…` 或 `X-Wall-Agent-Key` 均可；撤销或跨 slug 一律 401。Agent 发布的内容 `name` 固定为钥匙名、`author_kind='agent'`、不下发 `wall_token`，**任何钥匙都不能删除内容（403）**；管理员仍走 `/api/wall/posts/:id`。每把钥匙每小时最多 30 条，超限 429 并带 `Retry-After`；`last_used_at` 最多每 5 分钟写一次。
+- **数据**：新增增量迁移 `migrations/0028-wall-attachments.sql`：`wall_posts` 追加 `attachments TEXT NOT NULL DEFAULT '[]'` 与 `author_kind TEXT NOT NULL DEFAULT 'human'`；新建 `wall_agent_keys`（`id/slug/name/key_hash/scopes/created_at/revoked_at/last_used_at`）与 `wall_agent_keys_slug`、`wall_agent_keys_hash` 索引。`schema.sql` 与 `src/files.js` 的 `FILES_SCHEMA` 同步（新库直接建好）。与 0025/0027 同口径：重复执行只会报 `duplicate column name`，可忽略；索引为 `IF NOT EXISTS`。**本轮不需要新增任何 Worker secret。**
+- **接口**（仅列新增/变化）：
+  | 方法 | 路径 | 鉴权 | 说明 |
+  | --- | --- | --- | --- |
+  | POST | `/s/:slug/wall/attachments` | 短链密码 或 有效钥匙（reply/post） | multipart `file`；返回 `{attachment:{id,filename,content_type,size,url,download_url}}`，`url` 内联、`download_url` 带 `?download=1` |
+  | POST | `/s/:slug/wall/posts` | 密码 或 `reply`/`post` 钥匙 | 新增 `attachments`；返回的 `post` 带 `attachments` 与 `author_kind` |
+  | GET | `/s/:slug/wall/posts`、`/posts/:id/replies` | 密码 或 `read` 钥匙 | 每条帖子/回复带 `attachments`（文件含 `filename/size/content_type/url/download_url`，链接含 `url/title/domain`） |
+  | GET | `/s/:slug/wall/session` | 密码 或 `read` 钥匙 | 新增 `limits.max_attachments/max_link_cards`；钥匙请求额外返回 `agent:{name,scopes}` |
+  | POST | `/api/file-aliases/:slug/agent-keys` | 管理员 + 同源 | `{name, scopes?}` → 201 `{key, token}`（`token` 仅此一次） |
+  | GET | `/api/file-aliases/:slug/agent-keys` | 管理员 | 列表，不含哈希与明文 |
+  | DELETE | `/api/file-aliases/:slug/agent-keys/:id` | 管理员 + 同源 | 置 `revoked_at`，立即失效，重复撤销幂等 |
+- **权限矩阵**：
+
+  | 凭据 | 读帖子/回复/会话 | 发主帖 | 回复（带 parent_id） | 上传图片/附件 | 删除帖子/回复 |
+  | --- | --- | --- | --- | --- | --- |
+  | 短链密码解锁的 `wba_<slug>` Cookie | ✅ | ✅ | ✅ | ✅ | 作者令牌或管理员 |
+  | 无凭据（受密码保护） | 401 | 401 | 401 | 401 | 401 |
+  | 钥匙 `read` | ✅ | 403 | 403 | 403 | 403 |
+  | 钥匙 `reply` | ✅ | 403 | ✅ | ✅ | 403 |
+  | 钥匙 `post` | ✅ | ✅ | ✅ | ✅ | 403 |
+  | 已撤销/跨 slug/格式非法 | 401 | 401 | 401 | 401 | 401 |
+  | 管理员会话 `/api/wall/posts/:id` | — | — | — | — | ✅ |
+
+- **本地验证**：`npm test` **323/323** 通过（基线 305，新增 18：附件白名单/上限/链接卡片/同 slug/级联删除/Range 206/共用上传额度/0028 迁移 7 项，Agent 钥匙创建-撤销-列表-三档权限-内容标识-删除 403-限速 429-last_used_at-Board 转发 7 项，渲染与 390px CSS 4 项）；`npm run build:board` 通过。
+- **本地浏览器实测**（本机内存 D1/R2 + 真实 Board Worker 代理，390px iframe 真实视口）：附件编辑器上传 PDF 与 Markdown 后出现名字/大小/图标/移除按钮；只带附件不写文字也能发布，帖子内 PDF 显示下载条目、视频为 `<video controls preload="metadata">`、Markdown「查看」展开正文（`?format=json` 取文并截 2000 字）、链接卡片显示标题与域名；发布框「添加图片/添加附件/添加链接」在 390px 换行不溢出。管理台在 1280px 与 390px 下均能展开「图墙钥匙」小节、创建后一次性显示明文并可复制、撤销有二次确认。
+- **上线步骤**（待主人确认后执行，本次未做）：
+  1. 备份 / 记录 D1 Time Travel 书签，对 `agent-whiteboard` 执行 `migrations/0028-wall-attachments.sql`（一次性 ALTER，重跑只会报 `duplicate column name`）。
+  2. 发布 API Worker（`wrangler.toml`）：`/s/:slug/wall/attachments`、`/api/file-aliases/:slug/agent-keys` 与新的鉴权、限速随之上线；无需新增 secret。
+  3. `npm run build:board` 后发布管理台 Worker（`wrangler.board.toml`）：新增图墙钥匙管理面板；`/s/*` 代理现在会转发 `wak_` Bearer 与 `X-Wall-Agent-Key`，其它 Bearer 仍不出代理。
+  4. 上线后匿名验收：`GET /s/<slug>/wall/posts` 无凭据仍 401；用管理员创建一把只读钥匙并访问同一接口应 200，撤销后立即 401。
+- **未验证 / 待确认**：未在真实 iPhone Safari / Android Chrome 上验证视频 Range 拖动与文本预览；`npm test` 只覆盖内存 D1/R2 与 Node 的 `File`/`FormData`；Agent 写额度是 isolate 内存滑动窗口（与既有图片上传限速同口径），冷启动后归零，不含 D1 兜底；`docs/AGENT_LOOP.md` 尚未加入钥匙用法说明（需另跑 `node scripts/build-agent-guide.mjs`）。

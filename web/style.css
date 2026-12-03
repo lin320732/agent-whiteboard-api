@@ -3870,3 +3870,73 @@ a.inline-floor-ref.is-subtask {
   .agent-modal-actions { flex-wrap: nowrap; gap: 6px; }
   .agent-modal-directive-jump { flex: 1 1 auto; justify-content: center; text-align: center; padding: 6px 10px; font-size: 12.5px; }
 }
+
+/* ---- 图墙 Agent 钥匙：固定在每条固定链接下的折叠小节 ---- */
+.file-alias-keys { flex: 1 1 100%; margin-top: 2px; }
+.file-alias-keys-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+.file-alias-keys-summary:hover { color: var(--accent-strong); }
+.file-alias-keys-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+.file-agent-key-form { display: grid; gap: 8px; }
+.file-agent-key-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.file-agent-key-scopes legend {
+  padding: 0;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+}
+.file-agent-key-results,
+.file-agent-key-list { display: grid; gap: 8px; }
+.file-agent-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.file-agent-key-main { display: grid; gap: 3px; flex: 1 1 220px; min-width: 0; }
+.file-agent-key-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.file-agent-key-name { font-size: 13px; overflow-wrap: anywhere; }
+.file-agent-key-meta { margin: 0; font-size: 12px; color: var(--ink-muted); overflow-wrap: anywhere; }
+.file-agent-key-confirm { flex: 1 1 100%; }
+.file-agent-key-token {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: 8px;
+  background: var(--accent-soft);
+}
+.file-agent-key-token p { margin: 0; font-size: 12.5px; line-height: 1.6; }
+.file-agent-key-plain {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.file-agent-keys-empty { padding: 10px 2px; font-size: 12.5px; }

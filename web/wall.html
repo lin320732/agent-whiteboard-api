@@ -34,11 +34,28 @@
       <label class="sr-only" for="wallText">写点什么</label>
       <textarea id="wallText" class="wall-textarea" rows="3" maxlength="2000" placeholder="记录这一刻…"></textarea>
       <div id="wallThumbs" class="wall-editor-thumbs" data-wall-group hidden></div>
+      <div id="wallFiles" class="wall-editor-attachments" hidden></div>
+      <div id="wallLinkForm" class="wall-link-form" data-link-form="post" hidden>
+        <label class="sr-only" for="wallLinkUrl">链接地址</label>
+        <input id="wallLinkUrl" class="wall-textarea wall-link-input" type="url" inputmode="url" data-link-url placeholder="https://…" maxlength="2048" autocomplete="off" spellcheck="false">
+        <label class="sr-only" for="wallLinkTitle">链接标题（可选）</label>
+        <input id="wallLinkTitle" class="wall-textarea wall-link-input" type="text" data-link-title placeholder="标题（可选，最多 120 字）" maxlength="120">
+        <div class="wall-link-form-actions">
+          <button class="wall-ghost" type="button" data-link-cancel>取消</button>
+          <button class="wall-primary" type="button" data-link-save>添加链接</button>
+        </div>
+        <p class="wall-error" data-link-error role="alert" hidden></p>
+      </div>
       <div class="wall-composer-actions">
         <label id="wallAttach" class="wall-attach">
           <input id="wallImageInput" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple hidden>
           <span id="wallAttachLabel">添加图片</span>
         </label>
+        <label id="wallAttachFile" class="wall-attach">
+          <input id="wallFileInput" type="file" accept=".mp4,.mov,.pdf,.docx,.xlsx,.pptx,.zip,.txt,.md,.markdown,.csv,video/mp4,video/quicktime,application/pdf,application/zip,text/plain,text/markdown,text/csv" multiple hidden>
+          <span id="wallAttachFileLabel">添加附件</span>
+        </label>
+        <button id="wallLinkAdd" class="wall-ghost" type="button">添加链接</button>
         <span id="wallTextCount" class="wall-count">0 / 2000</span>
         <button id="wallPublish" class="wall-primary" type="button">发布</button>
       </div>

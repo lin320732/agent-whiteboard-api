@@ -220,6 +220,14 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
   let aliasesError = '';
   let aliasesTicket = 0;
 
+  // 图墙 Agent 钥匙：按 slug 缓存列表与「只显示一次」的明文，面板挂在每条固定链接下。
+  const KEY_SCOPES = [
+    { key: 'read', label: '读取', hint: '看帖子与回复' },
+    { key: 'reply', label: '回复', hint: '只能回复主帖' },
+    { key: 'post', label: '发主帖', hint: '可发主帖与回复' },
+  ];
+  const agentKeys = new Map();
+
   async function copyText(text, successMsg) {
     try {
       await navigator.clipboard.writeText(text);
@@ -825,7 +833,232 @@ export function createFilesUI({ api, node, button, user, getTasks = () => [], op
     actions.append(deleteBtn);
 
     card.append(main, actions);
+    card.append(buildAgentKeysPanel(alias));
     return card;
+  }
+
+  // ---- 图墙钥匙（每条固定链接下一节）：列表、创建、一次性明文、撤销 ----
+  function agentKeyState(slug) {
+    if (!agentKeys.has(slug)) {
+      agentKeys.set(slug, { loaded: false, loading: false, error: '', keys: [], issued: null, ticket: 0 });
+    }
+    return agentKeys.get(slug);
+  }
+
+  function findAgentKeysPanel(slug) {
+    for (const panel of document.querySelectorAll('[data-agent-keys-for]')) {
+      if (panel.dataset.agentKeysFor === slug) return panel;
+    }
+    return null;
+  }
+
+  function buildAgentKeysPanel(alias) {
+    const slug = alias.slug;
+    const details = node('details', null, 'file-alias-keys');
+    details.dataset.agentKeysFor = slug;
+    const summary = node('summary', null, 'file-alias-keys-summary');
+    summary.textContent = '图墙钥匙';
+    const body = node('div', null, 'file-alias-keys-body');
+    const issued = node('div', null, 'file-agent-key-issued');
+    const results = node('div', null, 'file-agent-key-results');
+    body.append(issued, buildAgentKeyForm(slug), results);
+    details.append(summary, body);
+    // 展开时才拉列表：不影响固定链接本身的载入速度。
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        // 别名列表刷新会重建卡片：先按缓存画一遍，再按需拉最新列表。
+        renderAgentKeysPanel(slug);
+        loadAgentKeys(slug);
+      } else {
+        const state = agentKeyState(slug);
+        state.issued = null;
+        renderAgentKeysPanel(slug);
+      }
+    });
+    return details;
+  }
+
+  function buildAgentKeyForm(slug) {
+    const form = node('form', null, 'stack tool-form file-agent-key-form');
+    form.noValidate = true;
+    const nameLabel = node('label', '钥匙名字（图墙里显示的名字，最多 20 字）');
+    const nameInput = node('input');
+    Object.assign(nameInput, {
+      name: 'name', maxLength: 20, placeholder: '例如 助手-行程',
+      value: '', defaultValue: '', autocomplete: 'off', spellcheck: false,
+    });
+    nameLabel.append(nameInput);
+
+    const fieldset = node('fieldset', null, 'file-agent-key-scopes');
+    fieldset.append(node('legend', '权限'));
+    const boxes = {};
+    for (const scope of KEY_SCOPES) {
+      const label = node('label', null, 'file-alias-check');
+      const input = node('input');
+      Object.assign(input, { type: 'checkbox', name: 'scope', value: scope.key, checked: scope.key !== 'post', defaultChecked: scope.key !== 'post' });
+      label.append(input, node('span', `${scope.label}（${scope.hint}）`));
+      fieldset.append(label);
+      boxes[scope.key] = input;
+      input.addEventListener('change', () => {
+        // 能写必然要能读：勾上回复/发主帖时自动带上读取。
+        if (input.checked && scope.key !== 'read') boxes.read.checked = true;
+      });
+    }
+
+    const hint = node('p', '钥匙可以替代这个短链的访问密码；Agent 用 Authorization: Bearer 或 X-Wall-Agent-Key 头部调用图墙接口，撤销后立即失效。', 'muted file-alias-hint');
+    const errorEl = node('p', '', 'error');
+    errorEl.setAttribute('role', 'alert');
+    const submit = node('button', '创建图墙钥匙', 'primary');
+    submit.type = 'submit';
+    form.append(nameLabel, fieldset, hint, errorEl, submit);
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      errorEl.textContent = '';
+      const name = nameInput.value.trim();
+      if (!name) {
+        errorEl.textContent = '请给钥匙起个名字';
+        nameInput.focus();
+        return;
+      }
+      const scopes = KEY_SCOPES.map(scope => scope.key).filter(key => boxes[key].checked);
+      if (!scopes.length) {
+        errorEl.textContent = '至少选择一项权限';
+        return;
+      }
+      submit.disabled = true;
+      try {
+        const data = await api(`/api/file-aliases/${encodeURIComponent(slug)}/agent-keys`, 'POST', { name, scopes });
+        agentKeyState(slug).issued = { token: data.token, name: data.key?.name || name, id: data.key?.id };
+        form.reset();
+        boxes.read.checked = true;
+        boxes.reply.checked = true;
+        boxes.post.checked = false;
+        notify(`已创建图墙钥匙「${name}」，明文只显示一次`);
+        await loadAgentKeys(slug, { force: true });
+      } catch (error) {
+        errorEl.textContent = error.message || '创建失败';
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    return form;
+  }
+
+  function buildAgentKeyRow(slug, entry) {
+    const row = node('div', null, 'file-agent-key');
+    row.dataset.agentKeyId = String(entry.id);
+    const main = node('div', null, 'file-agent-key-main');
+    const head = node('div', null, 'file-agent-key-head');
+    head.append(node('strong', entry.name || '未命名钥匙', 'file-agent-key-name'));
+    for (const scope of entry.scopes || []) {
+      head.append(node('span', (KEY_SCOPES.find(item => item.key === scope) || {}).label || scope, `badge ${entry.revoked ? 'closed' : 'open'}`));
+    }
+    if (entry.revoked) head.append(node('span', '已撤销', 'badge warn'));
+    main.append(head);
+
+    const meta = node('p', null, 'file-agent-key-meta');
+    meta.append(
+      node('span', `创建于 ${formatAliasTime(entry.created_at)}`),
+      node('span', entry.last_used_at ? ` · 最近使用 ${formatAliasTime(entry.last_used_at)}` : ' · 还没用过'),
+    );
+    main.append(meta);
+    row.append(main);
+
+    if (!entry.revoked) {
+      const revoke = button('撤销', () => confirmRevokeAgentKey(slug, entry), 'danger');
+      revoke.setAttribute('aria-label', `撤销图墙钥匙 ${entry.name}`);
+      row.append(revoke);
+    }
+    return row;
+  }
+
+  function confirmRevokeAgentKey(slug, entry) {
+    const panel = findAgentKeysPanel(slug);
+    const row = panel?.querySelector(`[data-agent-key-id="${entry.id}"]`);
+    if (!row) return;
+    row.querySelector('.file-agent-key-confirm')?.remove();
+    const box = node('div', null, 'account-confirm file-agent-key-confirm');
+    const row2 = node('div', null, 'action-row');
+    row2.append(
+      button('确认撤销', async () => {
+        await api(`/api/file-aliases/${encodeURIComponent(slug)}/agent-keys/${entry.id}`, 'DELETE');
+        notify(`已撤销钥匙「${entry.name}」，立即失效`);
+        await loadAgentKeys(slug, { force: true });
+      }, 'danger'),
+      button('取消', () => box.remove(), 'secondary'),
+    );
+    box.append(node('p', `确定撤销「${entry.name}」？正在使用它的 Agent 会立刻收到 401，无法恢复。`), row2);
+    row.append(box);
+    box.scrollIntoView({ block: 'nearest' });
+  }
+
+  function renderAgentKeysPanel(slug) {
+    const panel = findAgentKeysPanel(slug);
+    if (!panel) return;
+    const state = agentKeyState(slug);
+    const summary = panel.querySelector('.file-alias-keys-summary');
+    if (summary) {
+      const active = state.keys.filter(key => !key.revoked).length;
+      summary.textContent = state.loaded ? `图墙钥匙 · ${active} 把可用` : '图墙钥匙';
+    }
+    const issuedBox = panel.querySelector('.file-agent-key-issued');
+    if (issuedBox) {
+      if (state.issued) {
+        const notice = node('div', null, 'file-agent-key-token');
+        notice.append(
+          node('p', `「${state.issued.name}」的钥匙明文只显示这一次，关闭这一节就看不到了，请现在复制保存。`),
+          node('code', state.issued.token, 'file-agent-key-plain'),
+          button('复制钥匙', () => copyText(state.issued.token, '已复制图墙钥匙'), 'primary'),
+        );
+        issuedBox.replaceChildren(notice);
+      } else {
+        issuedBox.replaceChildren();
+      }
+    }
+    const results = panel.querySelector('.file-agent-key-results');
+    if (!results) return;
+    if (state.loading && !state.loaded) {
+      results.replaceChildren(node('p', '正在载入图墙钥匙…', 'muted file-agent-keys-empty'));
+      return;
+    }
+    if (state.error) {
+      results.replaceChildren(
+        node('p', `无法载入图墙钥匙：${state.error}`, 'error file-agent-keys-empty'),
+        button('重试', () => loadAgentKeys(slug, { force: true }), 'ghost-button'),
+      );
+      return;
+    }
+    if (!state.keys.length) {
+      results.replaceChildren(node('p', '还没有图墙钥匙。创建一把后，Agent 就能读取（并可选回复）这个图墙。', 'muted file-agent-keys-empty'));
+      return;
+    }
+    const list = node('div', null, 'file-agent-key-list');
+    for (const entry of state.keys) list.append(buildAgentKeyRow(slug, entry));
+    results.replaceChildren(list);
+  }
+
+  async function loadAgentKeys(slug, { force = false } = {}) {
+    const state = agentKeyState(slug);
+    if (state.loading) return;
+    if (state.loaded && !force) return;
+    state.loading = true;
+    state.error = '';
+    renderAgentKeysPanel(slug);
+    const ticket = ++state.ticket;
+    try {
+      const data = await api(`/api/file-aliases/${encodeURIComponent(slug)}/agent-keys`);
+      if (ticket !== state.ticket) return;
+      state.keys = Array.isArray(data?.keys) ? data.keys : [];
+      state.loaded = true;
+    } catch (error) {
+      if (ticket !== state.ticket) return;
+      state.error = error.message || '无法载入图墙钥匙';
+      state.loaded = true;
+    } finally {
+      if (ticket === state.ticket) state.loading = false;
+    }
+    renderAgentKeysPanel(slug);
   }
 
   function buildAliasForm({ alias = null, submitLabel, onSubmit, onDone, onCancel }) {
