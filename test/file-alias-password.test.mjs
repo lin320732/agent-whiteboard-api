@@ -327,34 +327,63 @@ test('missing ALIAS_GATE_SECRET fails closed with 503 for protected aliases only
   assert.equal(await publicRes.text(), REPORT_HTML);
 });
 
-test('unlock rejects cross-site form posts but accepts same-origin and header-less clients', async () => {
+test('unlock ignores Origin and Sec-Fetch-Site so mobile WebViews and in-app browsers can submit', async () => {
   const { f } = await aliasFixture();
   await createAlias(f, 'origin-report', { password: 'hunter2-secret' });
+  const cookiePattern = /^wba_origin-report=[a-f0-9]{64}; Path=\/s\/origin-report; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax$/;
 
-  const evilOrigin = await worker.fetch(formRequest('/s/origin-report/unlock', { password: 'hunter2-secret' }, {
-    Origin: 'https://evil.example',
-  }), f.env, {});
-  assert.equal(evilOrigin.status, 403);
-  assert.equal(evilOrigin.headers.get('Set-Cookie'), null);
+  // 手机端沙盒 WebView：Origin: null（可带 same-origin，也可带 cross-site）
+  for (const site of ['same-origin', 'cross-site', undefined]) {
+    const headers = { Origin: 'null' };
+    if (site) headers['Sec-Fetch-Site'] = site;
+    const res = await worker.fetch(formRequest('/s/origin-report/unlock', { password: 'hunter2-secret' }, headers), f.env, {});
+    assert.equal(res.status, 303, `Origin: null / Sec-Fetch-Site: ${site}`);
+    assert.equal(res.headers.get('Location'), '/s/origin-report');
+    assert.match(res.headers.get('Set-Cookie') || '', cookiePattern);
+  }
 
+  // 从聊天应用点进来：Sec-Fetch-Site: cross-site
   const crossSite = await worker.fetch(formRequest('/s/origin-report/unlock', { password: 'hunter2-secret' }, {
     Origin: 'https://board.test',
     'Sec-Fetch-Site': 'cross-site',
   }), f.env, {});
-  assert.equal(crossSite.status, 403);
+  assert.equal(crossSite.status, 303);
+  assert.match(crossSite.headers.get('Set-Cookie') || '', cookiePattern);
 
-  const sameSite = await worker.fetch(formRequest('/s/origin-report/unlock', { password: 'hunter2-secret' }, {
-    Origin: 'https://board.test',
-    'Sec-Fetch-Site': 'same-origin',
-  }), f.env, {});
-  assert.equal(sameSite.status, 303);
-
+  // 内嵌浏览器干脆不带 Origin
   const noOrigin = await worker.fetch(new Request('https://board.test/s/origin-report/unlock', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: 'password=hunter2-secret',
   }), f.env, {});
   assert.equal(noOrigin.status, 303);
+  assert.match(noOrigin.headers.get('Set-Cookie') || '', cookiePattern);
+
+  // 常规同源提交保持原样
+  const sameSite = await worker.fetch(formRequest('/s/origin-report/unlock', { password: 'hunter2-secret' }, {
+    Origin: 'https://board.test',
+    'Sec-Fetch-Site': 'same-origin',
+  }), f.env, {});
+  assert.equal(sameSite.status, 303);
+  assert.match(sameSite.headers.get('Set-Cookie') || '', cookiePattern);
+
+  // 来源不再是拒绝理由：别的 Origin 也只回到密码校验，密码对就给 cookie
+  const otherOrigin = await worker.fetch(formRequest('/s/origin-report/unlock', { password: 'hunter2-secret' }, {
+    Origin: 'https://evil.example',
+  }), f.env, {});
+  assert.equal(otherOrigin.status, 303);
+  assert.match(otherOrigin.headers.get('Set-Cookie') || '', cookiePattern);
+
+  // 真正的门槛仍是密码：错误密码 401 + 密码页，没有 cookie，也不含受保护正文
+  for (const headers of [{ Origin: 'null' }, { 'Sec-Fetch-Site': 'cross-site' }, { Origin: 'https://evil.example' }]) {
+    const wrong = await worker.fetch(formRequest('/s/origin-report/unlock', { password: 'wrong-password' }, headers), f.env, {});
+    assert.equal(wrong.status, 401, JSON.stringify(headers));
+    assert.equal(wrong.headers.get('Set-Cookie'), null);
+    const html = await wrong.text();
+    assert.match(html, /密码不正确/);
+    assert.doesNotMatch(html, new RegExp(REPORT_BODY));
+    assert.doesNotMatch(html, /来源不符/);
+  }
 
   const wrongType = await worker.fetch(new Request('https://board.test/s/origin-report/unlock', {
     method: 'POST',

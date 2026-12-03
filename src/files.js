@@ -984,25 +984,17 @@ function recordAliasGateFailure(key, now = Date.now()) {
   gateFailures.set(key, entry);
 }
 
-function aliasGateOriginAllowed(request, env, url) {
-  const site = String(request.headers.get('Sec-Fetch-Site') || '').trim().toLowerCase();
-  if (site && site !== 'same-origin' && site !== 'none') return false;
-  const rawOrigin = request.headers.get('Origin');
-  if (!rawOrigin) return true; // 非浏览器客户端不带 Origin，按「空」放行
-  const normalize = value => { try { return new URL(value).origin; } catch { return ''; } };
-  const origin = normalize(rawOrigin);
-  if (!origin || origin === 'null') return false;
-  const allowed = new Set([url.origin]);
-  for (const candidate of [env?.BOARD_ORIGIN, env?.PUBLIC_API_ORIGIN]) {
-    const trimmed = String(candidate || '').trim();
-    if (trimmed) {
-      const normalized = normalize(trimmed);
-      if (normalized) allowed.add(normalized);
-    }
-  }
-  return allowed.has(origin);
-}
-
+// 解锁提交（POST /s/:slug/unlock）刻意不做 Origin / Sec-Fetch-Site 校验：
+// 手机端的沙盒 WebView 会发 `Origin: null`，从聊天应用里点进来常被标成
+// `Sec-Fetch-Site: cross-site`，部分内嵌浏览器干脆不带 Origin。这些都是正常用户
+// 提交密码的常见情形，按「疑似跨站伪造」拒绝会让人完全进不去（2026-12-03 线上报障）。
+// 安全边界：该接口唯一的副作用是「密码正确时给该 slug 种一个 HttpOnly cookie」。
+// 攻击者不知道密码，跨站提交只能拿到 401 密码页，而密码页不含正文、也不透露别名/文件
+// 是否存在，加上浏览器的跨源读取限制，伪造提交既拿不到正文也猜不到密码，CSRF 在这里
+// 没有收益。因此保护改由其余机制承担，不要放宽它们：
+//   - 同 IP + slug 连错 5 次锁 60 秒（429 + Retry-After）；
+//   - cookie 作用域收窄到 Path=/s/<slug>，并且 HttpOnly + Secure + SameSite=Lax；
+//   - 缺 ALIAS_GATE_SECRET 时 503 失败关闭；密码页不含受保护正文。
 function parseAliasUnlockPath(path) {
   const match = ALIAS_UNLOCK_PATH_RE.exec(String(path || ''));
   if (!match) return null;
@@ -1016,8 +1008,8 @@ function aliasRedirectResponse(slug) {
   });
 }
 
-async function serveAliasUnlock(request, env, url, slug, ensureDb = null) {
-  if (!aliasGateOriginAllowed(request, env, url)) fail('来源不符', 403);
+// 不做来源校验的原因见上面 parseAliasUnlockPath 附近的注释。
+async function serveAliasUnlock(request, env, slug, ensureDb = null) {
   const failureKey = aliasGateFailureKey(request, slug);
   const retryAfter = aliasGateRetryAfter(failureKey);
   if (retryAfter) {
@@ -1333,7 +1325,7 @@ export async function servePublicAliasRequest(request, env, path, ensureDb = nul
         return res;
       }
       if (unlock.invalid) fail('短链别名不存在', 404);
-      return await serveAliasUnlock(request, env, url, unlock.slug, ensureDb);
+      return await serveAliasUnlock(request, env, unlock.slug, ensureDb);
     }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       const res = errorResponse(new FileError('不支持此方法', 405));
