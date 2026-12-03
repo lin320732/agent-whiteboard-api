@@ -84,13 +84,16 @@ const WALL_ATTACHMENT_TYPES = {
   'text/markdown': { ext: 'md', limit: 'text' },
   'text/csv': { ext: 'csv', limit: 'text' },
 };
-const WALL_ATTACHMENT_EXT_TYPES = Object.fromEntries(
-  Object.entries(WALL_ATTACHMENT_TYPES).map(([mime, spec]) => [spec.ext, mime])
-);
+const WALL_ATTACHMENT_EXT_TYPES = {
+  ...Object.fromEntries(Object.entries(WALL_ATTACHMENT_TYPES).map(([mime, spec]) => [spec.ext, mime])),
+  // Markdown 的另一种常见写法：与 .md 完全同权，按 5 MB 的文本类处理。
+  markdown: 'text/markdown',
+};
 // 浏览器/系统常见的同义类型：只在扩展名对得上时接受，避免「声明 text/plain 传 .html」。
 const WALL_ATTACHMENT_ALIASES = {
   txt: ['text/x-plain', 'application/text'],
   md: ['text/x-markdown', 'text/plain'],
+  markdown: ['text/x-markdown', 'text/plain'],
   csv: ['application/vnd.ms-excel', 'text/plain'],
   zip: ['application/x-zip-compressed'],
 };

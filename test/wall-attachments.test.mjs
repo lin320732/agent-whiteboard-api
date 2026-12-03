@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import worker from '../src/index.js';
 import { FILES_SCHEMA } from '../src/files.js';
 import { WALL_LIMITS, resetWallRateLimits } from '../src/wall.js';
+import { ATTACHMENT_ACCEPT } from '../web/wall-view.js';
 import { fixture } from './helpers.mjs';
 
 const PDF_BYTES = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<<>>\n%%EOF\n');
@@ -109,6 +110,20 @@ test('wall attachments: video/PDF/Office/zip/text pass, and HTML/SVG/JS/EXE/SH a
   assert.equal(md.status, 201, JSON.stringify(md.data));
   assert.equal(md.data.attachment.content_type, 'text/markdown');
 
+  // .markdown 是 .md 的同义扩展名：前端 accept 里有它，后端也必须同样收下（文本类，≤5 MB）。
+  const markdown = await uploadAttachment(f, 'attach-types', attachmentFile('readme.markdown', 'text/markdown', TEXT_BYTES));
+  assert.equal(markdown.status, 201, JSON.stringify(markdown.data));
+  assert.equal(markdown.data.attachment.filename, 'readme.markdown');
+  assert.equal(markdown.data.attachment.content_type, 'text/markdown');
+  assert.equal(markdown.data.attachment.size, TEXT_BYTES.byteLength);
+  const markdownAlias = await uploadAttachment(f, 'attach-types', attachmentFile('guide.markdown', 'text/plain', TEXT_BYTES));
+  assert.equal(markdownAlias.status, 201, JSON.stringify(markdownAlias.data));
+  assert.equal(markdownAlias.data.attachment.content_type, 'text/markdown');
+  const markdownTooBig = await uploadAttachment(f, 'attach-types', attachmentFile('big.markdown', 'text/markdown',
+    new Uint8Array(WALL_LIMITS.attachmentTextBytes + 1)));
+  assert.equal(markdownTooBig.status, 413, JSON.stringify(markdownTooBig.data));
+  assert.match(markdownTooBig.data.error, /上限 5 MB/);
+
   const txt = await uploadAttachment(f, 'attach-types', attachmentFile('notes.txt', 'text/plain', TEXT_BYTES));
   assert.equal(txt.status, 201, JSON.stringify(txt.data));
   const csv = await uploadAttachment(f, 'attach-types', attachmentFile('rows.csv', 'text/csv', TEXT_BYTES));
@@ -144,6 +159,42 @@ test('wall attachments: video/PDF/Office/zip/text pass, and HTML/SVG/JS/EXE/SH a
 
   const notMultipart = await call(f, 'POST', '/s/attach-types/wall/attachments', { body: { base64: 'x' } });
   assert.equal(notMultipart.status, 415);
+});
+
+test('the composer accept list and the attachment whitelist agree extension by extension', async () => {
+  const f = await freshSlug({ slug: 'attach-accept' });
+  // 每个前端 accept 的扩展名都要在真实上传里拿到 201，避免两边再次漂移。
+  const fixtures = {
+    mp4: [MP4_BYTES, 'video/mp4'],
+    mov: [MP4_BYTES, 'video/quicktime'],
+    pdf: [PDF_BYTES, 'application/pdf'],
+    docx: [ZIP_BYTES, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    xlsx: [ZIP_BYTES, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    pptx: [ZIP_BYTES, 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+    zip: [ZIP_BYTES, 'application/zip'],
+    txt: [TEXT_BYTES, 'text/plain'],
+    md: [TEXT_BYTES, 'text/markdown'],
+    markdown: [TEXT_BYTES, 'text/markdown'],
+    csv: [TEXT_BYTES, 'text/csv'],
+  };
+  const accept = ATTACHMENT_ACCEPT.split(',');
+  const extensions = accept.filter(value => value.startsWith('.')).map(value => value.slice(1));
+  assert.deepEqual([...extensions].sort(), Object.keys(fixtures).sort(), 'accept 里的扩展名与用例一一对应');
+
+  for (const ext of extensions) {
+    const [bytes, type] = fixtures[ext];
+    const res = await uploadAttachment(f, 'attach-accept', attachmentFile(`sample.${ext}`, type, bytes));
+    assert.equal(res.status, 201, `${ext}: ${JSON.stringify(res.data)}`);
+    assert.equal(res.data.attachment.filename, `sample.${ext}`, `${ext} 的扩展名保持不变`);
+  }
+
+  // accept 里的 MIME 条目同样能用对应扩展名上传
+  for (const mime of accept.filter(value => value.includes('/'))) {
+    const ext = Object.keys(fixtures).find(key => fixtures[key][1] === mime);
+    assert.ok(ext, `${mime} 在用例里有对应扩展名`);
+    const res = await uploadAttachment(f, 'attach-accept', attachmentFile(`by-mime.${ext}`, mime, fixtures[ext][0]));
+    assert.equal(res.status, 201, `${mime}: ${JSON.stringify(res.data)}`);
+  }
 });
 
 test('wall attachment caps: 5 MB for text, 25 MB for documents/video-by-limit-table', async () => {
