@@ -183,8 +183,20 @@ test('stale concurrent assignment and outcome writes cannot both replace the sam
   ]);
   assert.deepEqual(result.map(r=>r.status).sort(),[201,409]);
   const final=await f.detail();
-  assert.equal(final.workflow.outcomes.length,1);
-  assert.equal(final.workflow.discussion.summary_request,null);
+  // Authentication and fingerprint hashing can let either request reach the
+  // guarded transaction first. Verify the winner's complete state, not its order.
+  const original=final.workflow.discussion.summary_requests.find(r=>r.id===d.workflow.discussion.summary_request.id);
+  if(result[0].status===201) {
+    assert.equal(final.workflow.outcomes.length,1);
+    assert.equal(final.workflow.discussion.summary_request,null);
+    assert.equal(original.state,'completed');
+  } else {
+    assert.equal(final.workflow.outcomes.length,0);
+    assert.equal(final.workflow.discussion.summary_request.id,result[1].data.summary_request.id);
+    assert.equal(final.workflow.discussion.summary_request.assignee_id,f.host.id);
+    assert.notEqual(final.workflow.discussion.summary_request.id,original.id);
+    assert.equal(original.state,'superseded');
+  }
 });
 
 test('new summary bodies reject explicit revision sections while changes and historical versions remain intact',async t=>{

@@ -385,7 +385,7 @@ test('the board forwards Authorization only on /s/<slug>/wall paths and keeps re
   assert.equal(noGrant.data.error, '该 Agent 未获准在此图墙发言');
 });
 
-test('wall migration 0029 adds agent_principal_id and the grant table; schema stays in sync', () => {
+test('one-time wall migration 0029 adds agent_principal_id and the grant table; schema stays in sync', () => {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(new URL('../migrations/0026-wall-posts.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0027-wall-replies.sql', import.meta.url), 'utf8'));
@@ -406,8 +406,8 @@ test('wall migration 0029 adds agent_principal_id and the grant table; schema st
   assert.equal(grantColumns.find(row => row.name === 'can_post').dflt_value, '0');
   assert.ok(sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='wall_agent_grants_principal'").get());
 
-  // 与 0027/0028 同口径：重跑只报 duplicate column name，表与数据不动。
-  assert.throws(() => sqlite.exec(migration), /duplicate column name: agent_principal_id/);
+  // The repeatable deployment entry is exercised by wall-agent-grants-migration.test.mjs.
+  // This fixture checks the one-time SQL and new-database schema, not duplicate-column errors.
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM wall_posts').get().n, 1);
 
   const schemaSql = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');

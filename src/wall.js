@@ -1274,7 +1274,12 @@ export async function wallAgentGrantRoute(request, env, principal, path) {
   try {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: jsonHeaders() });
     if (!principal?.id) fail('需要管理员登录', 401);
-    if (!permit(principal, 'admin') || !originAllowed(request, env, principal)) fail('仅管理员可管理图墙 Agent 白名单', 403);
+    // 同源浏览器 GET 可以不带 Origin；显式空值、null 或异源不能沿用共享 GET 豁免。
+    const origin = request.headers.get('Origin');
+    const allowedOrigin = request.method === 'GET'
+      ? origin === null || origin === (env.BOARD_ORIGIN || 'https://board.a4a4.ccwu.cc')
+      : originAllowed(request, env, principal);
+    if (!permit(principal, 'admin') || !allowedOrigin) fail('仅管理员可管理图墙 Agent 白名单', 403);
     if (!env.DB) fail('存储服务未配置', 503);
 
     let slug;
