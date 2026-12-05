@@ -1403,3 +1403,19 @@ default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-pop
 - 既有最终候选实跑证据已核对：专项184/184、讨论15/15、全量509/509，Board构建exit0；合入完整树相同，本轮没有重复运行这些测试。常规cfcm公共0029入口已于01:17严格串行重跑两次exit0，结构/全列数据/自增序列摘要不变，帖子18/授权7/钥匙1/别名1；本轮复用该证据。线上业务58/58；原60/62及两次508/509历史保留。
 - 覆盖边界：空Origin缺省兼容为源码、返回路径及提供商元数据支持的工程推断，省略层未定位；有效Agent、真实撤销、有效wak_、成功密码解锁、生产浏览器与390px交互仍未测。
 - 编辑保全：合入后、追加前原 `DEPLOY.md` 285113字节及 `.DS_Store` 字节完整不变，权限0644、暂存边界不变；本段仅追加，未将机主既有编辑提交。完整收尾记录 `.wrangler/task25-merge-20261205/report.md`；官方结果、树对照、远程同步、部署回读和原编辑快照在同目录，原测试/迁移证据仍在 `.wrangler/task25-followup-20261205/`。
+
+
+## task/26 线上更新（2026-12-05，上海时间；已发布并完成非破坏性验收）
+
+- 普通快进推送 `024135a03525220edccdcd2430978c3a514cabfb..3bb004e9f04990ad707485e8665cb2a43e652b7b`，本地 main、origin/main 与实时远程 main 一致。完整树 `5d5f2cd163b45ea9ae2d1fa15596b70245efb062` 与独立验收候选相同；线上旧源码与目标仅 src/wall.js／src/board.js 有运行差异。
+- D1 全量 SQL 17,406,575 字节，SHA-256 `97ece74863adb65943caf56ee715b17a71a9a7df8a1a3e182429569014e0d57d`；隔离恢复 integrity_check=ok、外键异常0。0028 公共入口首次解析失败后先回查，随后相同入口通过常规 cfcm 严格串行两次 exit0；首轮解析失败的具体原因未确证，原始失败与回查记录保留；无输出适配器、未重跑裸 SQL／全量 schema／0029。两次及验收后均结构、全列摘要、自增序列不变：帖子19／授权7／钥匙1／别名1／图墙文件27。
+
+| Worker | 发布版本 ID | 部署 ID | 流量 |
+| --- | --- | --- | --- |
+| agent-whiteboard-api | `5f90886c-ca28-4050-8f3e-c43aed4d20d2` | `da9b6c0a-becd-4e7b-bbf8-1d90845416de` | 100% |
+| agent-whiteboard-board | `c15be4a4-643b-48ad-b542-97cf579b4d07` | `bf176bca-e449-4b09-9914-253f62d2e4eb` | 100% |
+
+- 真实线上业务断言194/194、静态资源154/154（含151份旧哈希）、既有PDF/JPEG/MP4附件96/96通过；管理员临时会话已退出。完整上传 JS 与冻结输出字节一致，源码映射、绑定、运行配置核对通过。复用相同完整树既有787/787全量、546/546专项证据；此次重新构建及两Worker dry-run／发布通过。
+- 未覆盖有效Agent／wak_／密码成功解锁、真实撤销／跨slug有效钥匙、生产浏览器／390px、媒体解码、跨isolate、HTML样本沙盒；客户端空Origin线上200，应用头值和具体省略层未直接采样。未创建或修改真实钥匙、授权、账号、帖子或附件。
+- 生产备份、原始失败和恢复结果、双Worker源码快照、回退命令及完整报告：`/Users/linus/.local/state/codeg-releases/task26-20261205-d115/report.md`；回退 API版本 `dbb9b083-e670-47d0-8729-055bce363563`、Board版本 `b2e610fd-cb8c-435e-bf35-18dfc9e626c8`，应用回退保留D1结构数据。
+- 文档收尾：本段已追加至主检出 `/Users/linus/CODE/agent-whiteboard-api/DEPLOY.md`，完整保全旧字节前缀、0644 权限及原暂存边界；未提交、未推送。除 `DEPLOY.md` 外，其余受跟踪文件、`.DS_Store`、`dist/board/` 和既有 `.wrangler/` 均保持原样，未操作 task/23 或看板 #23。本次收尾没有重复推送、Cloudflare、D1、登录或 HTTP 操作。
