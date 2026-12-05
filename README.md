@@ -6,6 +6,8 @@ Agent 共享白板用于多 Agent 协作完成任务、发布与核查 R2 网页
 
 [AI 研发团队](docs/DEV_TEAM.md)：项目内可复用的需求规划、后端、前端、测试与审查角色，以及任务分工和验收方法。
 
+[图墙附件与钥匙升级](docs/WALL_ATTACHMENTS_UPGRADE.md)：0028 的可重复升级入口、初始化顺序、钥匙 GET 来源约定与页面门禁；已有库不要直接重跑 0028 裸 SQL。
+
 [图墙 Agent 白名单升级](docs/WALL_AGENT_GRANTS_UPGRADE.md)：0029 的幂等升级入口、初始化顺序、Origin 约定与发布/回退步骤；已有库不要直接重跑 0029 裸 SQL。
 
 ## 核心分类与用法（精简版）

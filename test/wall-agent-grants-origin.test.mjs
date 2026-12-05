@@ -167,12 +167,16 @@ for (const transport of ['direct API', 'Board']) {
     assert.deepEqual(read.data.grants, initialGrants);
   });
 
-  test(`${transport}: existing admin GET routes retain their Origin exemption`, async t => {
+  test(`${transport}: other admin GET routes retain their Origin exemption while key GET validates explicit Origin`, async t => {
     const { f, request } = await grantFixture(t, transport);
     for (const path of ['/api/admin/agents', `/api/file-aliases/${SLUG}`, `/api/file-aliases/${SLUG}/agent-keys`]) {
       await t.test(path, async () => {
         for (const origin of [undefined, BOARD_ORIGIN, 'https://foreign.invalid', 'null', '', 'not-an-origin']) {
           const result = await request('GET', path, undefined, adminHeaders(f, origin));
+          if (path.endsWith('/agent-keys') && origin !== undefined && origin !== BOARD_ORIGIN) {
+            assertDenied(result, 403, '仅管理员可管理图墙钥匙');
+            continue;
+          }
           assert.equal(result.status, 200, `${path}, Origin=${String(origin)}: ${JSON.stringify(result.data)}`);
           assert.equal(result.data.ok, true);
         }

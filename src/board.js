@@ -46,6 +46,8 @@ async function serveWallPage(request, env, rawSlug, url) {
   // 图墙页面本身也接受白板 Agent 令牌：只在图墙路径上把 Authorization 交给 API 的判断。
   const authorization = String(request.headers.get("Authorization") || "").trim();
   if (authorization) gateRequest.headers.set("Authorization", authorization);
+  const agentKey = String(request.headers.get("X-Wall-Agent-Key") || "").trim();
+  if (agentKey) gateRequest.headers.set("X-Wall-Agent-Key", agentKey);
   gateRequest.headers.set("X-Whiteboard-Require-Auth", "1");
   const gate = await env.API.fetch(gateRequest);
 

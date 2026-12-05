@@ -65,10 +65,16 @@ test('admin issues, lists and revokes wall agent keys; the plaintext appears onl
   const f = await fixture();
   await makeAlias(f, { slug: 'key-admin' });
 
-  // 未登录 401、普通 Agent 403、管理员缺同源 Origin 403
+  // 未登录 401、普通 Agent 403；管理员写操作缺同源 Origin 403
   assert.equal((await call(f, 'GET', '/api/file-aliases/key-admin/agent-keys')).status, 401);
   assert.equal((await call(f, 'GET', '/api/file-aliases/key-admin/agent-keys', { headers: f.worker.auth })).status, 403);
-  // GET 不校验 Origin（只读），写操作必须同源
+  // GET 允许缺 Origin，明确异源拒绝；写操作必须同源。
+  assert.equal((await call(f, 'GET', '/api/file-aliases/key-admin/agent-keys', {
+    headers: { Cookie: f.admin.Cookie },
+  })).status, 200);
+  assert.equal((await call(f, 'GET', '/api/file-aliases/key-admin/agent-keys', {
+    headers: { ...f.admin, Origin: 'https://foreign.invalid' },
+  })).status, 403);
   assert.equal((await call(f, 'POST', '/api/file-aliases/key-admin/agent-keys', {
     body: { name: '助手' }, headers: { Cookie: f.admin.Cookie },
   })).status, 403);

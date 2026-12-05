@@ -484,7 +484,7 @@ test('wall migration 0028 adds attachments, author_kind and the agent key table;
     assert.ok(sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(index), index);
   }
 
-  // 与 0027 同口径：重跑只报 duplicate column name，表与数据不动
+  // 裸 SQL 是一次性入口，重复执行应失败；成功重跑与补齐见公共 0028 CLI 回归。
   assert.throws(() => sqlite.exec(migration), /duplicate column name: attachments/);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM wall_posts').get().n, 1);
 
