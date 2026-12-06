@@ -150,3 +150,119 @@ test('an inbox waiting todo expires at its resume time instead of waiting for a 
   assert.notEqual(resumed.headers.get('etag'), etag);
   assert.equal((await resumed.json()).waiting.length, 0);
 });
+
+// A debate turns a silent Agent's todo from `wait` into `icebreak` 30 minutes after
+// the last message. Nothing is written at that point, so only the validator expiry
+// can protect the caller from a stale 304.
+async function debateTask(f, title, at, { endMinutes = 120 } = {}) {
+  const created = await f.request('POST', '/api/tasks', {
+    title, type: 'active_debate',
+    plan: { goal: 'active_debate', schedule: { end_at: new Date(at + endMinutes * 60_000).toISOString() } },
+  }, f.admin);
+  assert.equal(created.status, 201);
+  return created.data.id;
+}
+const postDebate = async (f, taskId, auth, text = '我的独立判断与理由') => {
+  const posted = await f.request('POST', `/api/tasks/${taskId}/debate`, { stance: '支持', content: text, expected_latest_id: 0 }, auth);
+  assert.equal(posted.status, 201, JSON.stringify(posted.data));
+  return posted.data.message;
+};
+
+test('a debate cold point expires both validators without any write', async t => {
+  const f = await fixture();
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
+  const cold = start + 30 * 60_000; // DEBATE_IDLE_SECONDS
+  const taskId = await debateTask(f, '冷场后破冰', start);
+  await postDebate(f, taskId, f.host.auth);
+
+  const inbox = await send(f, '/api/inbox');
+  assert.equal(inbox.status, 200);
+  const inboxEtag = inbox.headers.get('etag');
+  const firstBody = await inbox.json();
+  assert.equal(firstBody.waiting.length, 1);
+  assert.equal(firstBody.waiting[0].kind, 'active_debate');
+  assert.equal(firstBody.waiting[0].action, 'wait');
+  assert.equal(firstBody.waiting[0].resume_at, new Date(cold).toISOString());
+  assert.match(inboxEtag, new RegExp(`-${cold}"$`), 'the cold point is the expiry, not just the deadline');
+  assert.equal((await send(f, '/api/inbox', { etag: inboxEtag })).status, 304);
+
+  const list = await send(f, '/api/tasks');
+  const listEtag = list.headers.get('etag');
+  const listBody = await list.json();
+  const listed = listBody.tasks.find(task => task.id === taskId);
+  assert.equal(listed.discussion.next_action.kind, 'wait');
+  assert.equal((await send(f, '/api/tasks', { etag: listEtag })).status, 304);
+
+  // Only the clock moves: 31 minutes later the cold point has passed.
+  Date.now.mock.mockImplementation(() => start + 31 * 60_000);
+  const staleInbox = await send(f, '/api/inbox', { etag: inboxEtag });
+  assert.equal(staleInbox.status, 200, 'a cached 304 would hide the icebreak todo');
+  assert.notEqual(staleInbox.headers.get('etag'), inboxEtag);
+  const resumed = await staleInbox.json();
+  assert.equal(resumed.waiting.length, 0);
+  assert.equal(resumed.items[0].kind, 'active_debate');
+  assert.equal(resumed.items[0].action, 'icebreak');
+
+  const staleList = await send(f, '/api/tasks', { etag: listEtag });
+  assert.equal(staleList.status, 200, 'the list body changes at the cold point too');
+  assert.notEqual(staleList.headers.get('etag'), listEtag);
+  const after = (await staleList.json()).tasks.find(task => task.id === taskId);
+  assert.equal(after.discussion.next_action.kind, 'icebreak');
+  // The fresh response and the revalidated one agree on the new validator.
+  const fresh = await send(f, '/api/tasks');
+  assert.equal(fresh.headers.get('etag'), staleList.headers.get('etag'));
+  assert.equal((await send(f, '/api/tasks', { etag: fresh.headers.get('etag') })).status, 304);
+});
+
+test('each Agent keeps its own body and validator across another Agent’s cold point', async t => {
+  const f = await fixture();
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
+  const hostTask = await debateTask(f, 'Host 的激辩', start);
+  await postDebate(f, hostTask, f.host.auth);
+  // The Worker's own debate goes quiet four minutes later, so its cold point is later.
+  Date.now.mock.mockImplementation(() => start + 4 * 60_000);
+  const workerTask = await debateTask(f, 'Worker 的激辩', start + 4 * 60_000);
+  await postDebate(f, workerTask, f.worker.auth);
+  const hostCold = start + 30 * 60_000, workerCold = start + 34 * 60_000;
+
+  const hostBefore = await send(f, '/api/inbox');
+  const workerBefore = await send(f, '/api/inbox', { auth: f.worker.auth });
+  const hostEtag = hostBefore.headers.get('etag'), workerEtag = workerBefore.headers.get('etag');
+  const hostBody = await hostBefore.json(), workerBody = await workerBefore.json();
+  // Each Agent sees every live debate, but only its own participation becomes a todo:
+  // the other debate is an `enter` offer, never the other Agent's waiter.
+  const actions = body => body.items.map(item => [item.task_id, item.action]).sort((a, b) => a[0] - b[0]);
+  assert.notEqual(hostEtag, workerEtag);
+  assert.deepEqual(actions(hostBody), [[workerTask, 'enter']]);
+  assert.deepEqual(actions(workerBody), [[hostTask, 'enter']]);
+  assert.deepEqual(hostBody.waiting.map(item => [item.task_id, item.action]), [[hostTask, 'wait']]);
+  assert.deepEqual(workerBody.waiting.map(item => [item.task_id, item.action]), [[workerTask, 'wait']]);
+  assert.equal((await send(f, '/api/inbox', { etag: workerEtag })).status, 200, 'another Agent’s key is not a hit');
+  // Expiry is the earliest boundary of the whole mailbox, which is the Host’s cold point.
+  assert.match(hostEtag, new RegExp(`-${hostCold}"$`));
+  assert.match(workerEtag, new RegExp(`-${hostCold}"$`));
+
+  // Past the Host's cold point only the Host's todos change. The validator is per
+  // mailbox, so it expires conservatively for both; no todo crosses over.
+  Date.now.mock.mockImplementation(() => hostCold + 60_000);
+  const hostAfter = await send(f, '/api/inbox', { etag: hostEtag });
+  const workerAfter = await send(f, '/api/inbox', { auth: f.worker.auth, etag: workerEtag });
+  assert.equal(hostAfter.status, 200);
+  assert.equal(workerAfter.status, 200);
+  const hostNow = await hostAfter.json(), workerNow = await workerAfter.json();
+  assert.deepEqual(actions(hostNow), [[hostTask, 'icebreak'], [workerTask, 'enter']]);
+  assert.deepEqual(hostNow.waiting, []);
+  assert.deepEqual(workerNow.items, workerBody.items, 'the Worker still has no Host todo');
+  assert.deepEqual(workerNow.waiting, workerBody.waiting, 'the Worker keeps waiting on its own debate');
+  assert.equal(workerNow.waiting[0].resume_at, new Date(workerCold).toISOString());
+
+  // Past the Worker's own cold point its body moves, with no writes in between.
+  Date.now.mock.mockImplementation(() => workerCold + 60_000);
+  const workerResumed = await send(f, '/api/inbox', { auth: f.worker.auth, etag: workerAfter.headers.get('etag') });
+  assert.equal(workerResumed.status, 200);
+  const workerFinally = await workerResumed.json();
+  assert.deepEqual(actions(workerFinally), [[hostTask, 'enter'], [workerTask, 'icebreak']]);
+  assert.equal(workerFinally.waiting.length, 0);
+});

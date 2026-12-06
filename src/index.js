@@ -1,6 +1,6 @@
 import { AUTH_SCHEMA, initAuthSchema, principalFor, permit, actorName, originAllowed, authRoute, hashSecret } from "./auth.js";
 import { COLLABORATION_SCHEMA, initCollaboration } from "./collaboration-schema.js";
-import { collaborationRoute, decorateCollaboration, readBatch, conditionalMatch, notModified } from "./collaboration.js";
+import { collaborationRoute, decorateCollaboration, readBatch, conditionalMatch, notModified, nextChangeBoundary } from "./collaboration.js";
 import { communityRoute } from "./community.js";
 import { GUIDE_SCHEMA, GUIDE_PERSONAL_SCHEMA, initAgentGuide, agentGuideRoute, GUIDE_DISCOVERY } from './agent-guide.js';
 import { TASK_PLAN_SCHEMA, initTaskPlans, newPlan, planInsert, workflowUpsert, validatePlanAgents, PlanError, readPlan, scheduleState, nextOccurrenceStatements, legacyType } from './task-plan.js';
@@ -665,14 +665,10 @@ async function readTaskListWindow(env, query, principal, summaryAt) {
         task.outcome_count = snapshot.workflows.get(task.id)?.outcomeCount || 0;
         if (permit(principal,"admin") && !['done','closed'].includes(task.status) && work.issues.some(issue=>issue.state==='disputed')) decisions.push({task_id:task.id,status:'disputed'});
       }
-      // A scheduled start, deadline or wait resume can change the list body without a
-      // write, so every list validator expires at the earliest future boundary.
-      if (!['done','closed'].includes(task.status)) {
-        for (const timestamp of [task.plan.schedule.start_at,task.plan.schedule.end_at,work.resume_at]) {
-          const boundary = Date.parse(timestamp);
-          if (boundary > at && (!nextChangeAt || boundary < nextChangeAt)) nextChangeAt = boundary;
-        }
-      }
+      // A scheduled start, a debate deadline or cold point, or a wait resume can
+      // change the list body without a write, so every list validator expires at the
+      // earliest future boundary. Done and closed tasks have no time-driven fields.
+      if (!['done','closed'].includes(task.status)) nextChangeAt = nextChangeBoundary(work, at, nextChangeAt);
     }));
   }
   return {tasks: results, people, snapshot, nextChangeAt, decisions, where: {sql, args}};

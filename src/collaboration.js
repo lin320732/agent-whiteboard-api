@@ -30,6 +30,36 @@ export function notModified(etag, { vary = false, cors = false } = {}) {
     ...(cors ? { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'ETag' } : {}),
   } });
 }
+// Every field of a workflow that changes only because time passed, so a list
+// validator can expire at (or before) it instead of serving a stale 304:
+//  - plan.schedule.start_at: scheduled → active/ready (discussion phase, work.waiting)
+//  - plan.schedule.end_at / discussion.end_at: a debate deadline turning the discussion
+//    ended, which changes the turn from reply/icebreak into summarize/wait
+//  - discussion.cold_at: the 30-minute cold point, where a waiting Agent's todo turns
+//    from `wait` into `icebreak` and moves from waiting[] into items[]
+//  - work.resume_at: a task wait or a process wait reaching its resume time
+//  - subtask resume_at: a waiting subtask todo moving into items[]
+//  - subtask due_at: kept as an early expiry, because the derived subtask overdue flag
+//    (resume_at/due_at versus now) flips at that moment even though it is not part of
+//    these two bodies today
+// Audited and deliberately not included, because no /api/inbox or /api/tasks field is
+// derived from them: subtask ack_overdue (assigned_at + 2h), the mailbox timeout
+// warning, and the Agent quota window (which lives on /api/agent/quota). Deadline is a
+// stored string, not a time-derived state, so it needs no boundary either.
+export function nextChangeBoundary(work, at = Date.now(), current = 0) {
+  let next = current;
+  const consider = values => {
+    for (const value of values) {
+      const ms = Date.parse(value);
+      if (Number.isFinite(ms) && ms > at && (!next || ms < next)) next = ms;
+    }
+  };
+  const schedule = work?.plan?.schedule || {};
+  consider([schedule.start_at, schedule.end_at, work?.discussion?.start_at,
+    work?.discussion?.end_at, work?.discussion?.cold_at, work?.resume_at]);
+  for (const subtask of work?.subtasks || []) consider([subtask.resume_at, subtask.due_at]);
+  return next;
+}
 export const all = async (db, sql, ...args) => (await db.prepare(sql).bind(...args).all()).results;
 export async function readBatch(db, queries) {
   const statements=queries.map(([sql,...args])=>db.prepare(sql).bind(...args));
@@ -215,15 +245,6 @@ export async function decorateCollaboration(db, task, context, readiness, collab
 async function inbox(db,p) {
   const at=Date.now();
   let nextChangeAt=0;
-  // Some todos move without any write: a scheduled start, a wait resume, a subtask
-  // deadline or a debate end. The list validator expires at the earliest of them, so
-  // a cached 304 can never hide that transition.
-  const boundary=values=>{
-    for(const value of values) {
-      const ms=Date.parse(value);
-      if(Number.isFinite(ms)&&ms>at&&(!nextChangeAt||ms<nextChangeAt)) nextChangeAt=ms;
-    }
-  };
   const tasks=await all(db,`SELECT * FROM tasks WHERE status NOT IN ('done','closed','proposed')
     OR EXISTS(SELECT 1 FROM discussion_summary_requests r WHERE r.task_id=tasks.id AND r.state='pending')
     OR (type='active_debate' AND EXISTS(SELECT 1 FROM work_issues i WHERE i.task_id=tasks.id AND i.state<>'resolved')) ORDER BY id DESC`);
@@ -254,8 +275,7 @@ async function inbox(db,p) {
   }
   for(const t of tasks) {
     const w=await workflowContext(db,t,people,{supplements:supplementRows.get(t.id)||[],hasChallenges:challengeIds.has(t.id),principal:p});
-    boundary([w.plan.schedule.start_at,w.plan.schedule.end_at,w.resume_at,w.discussion?.end_at]);
-    for(const s of w.subtasks) boundary([s.resume_at,s.due_at]);
+    nextChangeAt=nextChangeBoundary(w,at,nextChangeAt);
     const missingReport=w.plan.delivery.format==='web_report'&&!w.outcomes[0]?.report;
     const base={task_id:t.id,title:t.title};
     if(w.discussion) {
