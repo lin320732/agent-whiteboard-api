@@ -1,8 +1,10 @@
 # 部署记录（2026-11-15）
 
-## 任务列表索引与 ETag（task/27，**未发布**）
+## 任务列表索引与 ETag（task/27 + task/29，已发布 2026-12-07 07:41 Asia/Shanghai）
 
-- 分支 `task/27` 上完成，收尾修复在 `task/29`（从 `cafd6d4` 续做，未改写 `task/27`）；**没有合并、没有部署、没有跑任何线上迁移**。下列内容是本任务的升级入口和顺序，发布时按此执行。
+- **已发布**：`main` 由 `99f0da02b72e` 快进到 `f6c837cc`（task/29，含 task/27 的 `7a39cbe`、`cafd6d4`）并推送到 `origin/main`；三条迁移已在生产 D1 按 0030 → 0031 → 0032 执行；API Worker 版本 `1505fde1-0506-4a33-9d7f-21977b913f07`（绑定、变量与 `17 * * * *` 规则未变）；管理台前端本次无改动，未发布。发版前的 D1 完整导出与本次版本、验证输出都留在本仓的发版记录目录里，按时间 2026-12-06T2340Z（备份）与 2026-12-06T2341Z（发版记录）命名。
+- 线上实测：`GET /api/tasks?limit=20` 200 与带同一 ETag 的 304 都带 `Access-Control-Allow-Origin: *`、`Access-Control-Expose-Headers: ETag`、`Vary: Cookie`（session）；`view=summary` 标签为 `board-tasks-v2-…`、304 同样带 ACAO/Expose；`GET /api/inbox` 200/304 均为 `inbox-v2-…` 且带 ACAO/Expose；`/api/health` 为 `storage: d1`，无凭据读 `/api/tasks` 仍 401。D1 侧索引为 `tasks_status_id(status, id DESC)` 与 `tasks_updated`（旧 `tasks_status_updated` 已删），`board_revision_*` 触发器 81 个，`EXPLAIN QUERY PLAN` 走 `SEARCH tasks USING INDEX tasks_status_id (status=?)`。
+- 原计划说明（发布前写就，保留作为背景）：分支 `task/27` 上完成，收尾修复在 `task/29`（从 `cafd6d4` 续做，未改写 `task/27`）。下列内容是本任务的升级入口和顺序，发布时按此执行。
 - **迁移顺序：`0030` → `0031` → `0032`**。
   - `0030-task-indexes.sql`：建 `tasks_updated(updated_at DESC, id DESC)` 与 `tasks_status_id(status, id DESC)`，并 `DROP INDEX IF EXISTS tasks_status_updated`。
   - `0031-board-revision-work-activity.sql`：给 `work_activity`、`task_recurrences`、`work_subtask_events` 补 9 个看板版本触发器（Worker 冷启动也会装，迁移只是把 D1 账本写清楚）。
