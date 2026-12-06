@@ -250,6 +250,18 @@ CREATE TRIGGER IF NOT EXISTS board_revision_work_issue_responses_delete AFTER DE
 CREATE TRIGGER IF NOT EXISTS board_revision_work_scoped_reviews_insert AFTER INSERT ON work_scoped_reviews BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS board_revision_work_scoped_reviews_update AFTER UPDATE ON work_scoped_reviews BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS board_revision_work_scoped_reviews_delete AFTER DELETE ON work_scoped_reviews BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+-- Revision triggers for the tables added in migration 0031 (work_activity, task_recurrences,
+-- work_subtask_events). The Worker also installs these on a cold start; keeping them here means
+-- a database built from this file alone carries the same revision sources.
+CREATE TRIGGER IF NOT EXISTS board_revision_work_activity_insert AFTER INSERT ON work_activity BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_activity_update AFTER UPDATE ON work_activity BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_activity_delete AFTER DELETE ON work_activity BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_task_recurrences_insert AFTER INSERT ON task_recurrences BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_task_recurrences_update AFTER UPDATE ON task_recurrences BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_task_recurrences_delete AFTER DELETE ON task_recurrences BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_subtask_events_insert AFTER INSERT ON work_subtask_events BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_subtask_events_update AFTER UPDATE ON work_subtask_events BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS board_revision_work_subtask_events_delete AFTER DELETE ON work_subtask_events BEGIN UPDATE board_task_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END;
 
 -- Google Drive admin connection and upload retry identifiers.
 CREATE TABLE IF NOT EXISTS google_drive_connection (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, connection_id TEXT NOT NULL, client_id TEXT NOT NULL, client_secret TEXT NOT NULL, refresh_token TEXT, reconnect INTEGER NOT NULL DEFAULT 0, read_folder_id TEXT NOT NULL, output_folder_id TEXT, readers TEXT NOT NULL, writers TEXT NOT NULL, oauth_state TEXT, oauth_proof TEXT, oauth_session TEXT, oauth_until INTEGER);

@@ -27,7 +27,7 @@ test('an unchanged inbox answers 304 without rebuilding the mailbox, and records
   const first = await send(f, '/api/inbox');
   assert.equal(first.status, 200);
   const etag = first.headers.get('etag');
-  assert.match(etag, /^"inbox-v1-/, 'the validator names the reader');
+  assert.match(etag, /^"inbox-v2-/, 'the validator names its algorithm version and reader');
   assert.deepEqual((await first.json()).items, [], 'an empty mailbox is the baseline');
   f.DB.sqlite.prepare('DELETE FROM agent_inbox_state WHERE agent_id=?').run(f.host.id);
 
@@ -95,7 +95,7 @@ test('the full task list revalidates on the board revision and expires at a sche
   const first = await send(f, '/api/tasks');
   assert.equal(first.status, 200);
   const etag = first.headers.get('etag');
-  assert.match(etag, /^"tasks-v1-/);
+  assert.match(etag, /^"tasks-v2-/);
   assert.equal((await first.json()).tasks.length, 3);
   const trace = traced(f);
   const unchanged = await send(f, '/api/tasks', { etag });
@@ -105,7 +105,7 @@ test('the full task list revalidates on the board revision and expires at a sche
   assert.equal(trace.statements.some(sql => /SELECT \* FROM tasks WHERE 1=1/.test(sql)), false, 'no list rebuild');
   assert.equal(trace.statements.some(sql => /^\s*CREATE/i.test(sql)), false, 'no schema DDL on a warm database');
   assert.equal(trace.statements.filter(sql => /FROM board_task_revision/.test(sql)).length, 1);
-  assert.equal((await send(f, '/api/tasks', { etag: `"tasks-v1-elsewhere-${etag.slice(1)}` })).status, 200, 'the prefix must match');
+  assert.equal((await send(f, '/api/tasks', { etag: `"tasks-v2-elsewhere-${etag.slice(1)}` })).status, 200, 'the prefix must match');
 
   // A new task changes the revision.
   await f.request('POST', '/api/tasks', { title: '列表里的新任务' }, f.admin);
@@ -521,4 +521,70 @@ test('If-None-Match wildcard is answered with 304 and no validator', async () =>
     assert.equal((await send(f, path, { etag: first.headers.get('etag') })).status, 304);
     assert.equal((await send(f, path, { etag: '"nope"' })).status, 200);
   }
+});
+
+// A validator signed by an older release must never be trusted as current after the
+// representation's algorithm changes. `main@99f0` signed `board-tasks-v1-…-0`, where
+// expiry 0 meant "no scheduled change", which is exactly the assumption F1 disproved.
+function asVersion1(etag) {
+  assert.match(etag, /-v2-/, 'the current validator is versioned');
+  // v1 tags carried the same prefix shape with a bare expiry, and 0 meant "permanent".
+  return etag.replace('-v2-', '-v1-').replace(/-(\d+)"$/, '-0"');
+}
+
+test('a validator signed before the algorithm version bump cannot answer 304', async t => {
+  const f = await fixture();
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
+  const planned = start + 60 * 60_000;
+  const proposed = await f.request('POST', '/api/tasks', {
+    title: '升级前的提议', plan: { schedule: { start_at: new Date(planned).toISOString() } },
+  }, f.host.auth);
+  assert.equal(proposed.status, 201);
+  assert.equal((await f.request('POST', `/api/tasks/${proposed.data.id}/reject`, { reason: '不需要' }, f.admin)).status, 200);
+
+  for (const path of ['/api/tasks?status=closed&view=summary', '/api/tasks?status=closed', '/api/inbox']) {
+    // Warm the representation with the current algorithm, then forge the tag the
+    // previous release would have issued for this same request.
+    const current = await send(f, path);
+    assert.equal(current.status, 200);
+    const oldTag = asVersion1(current.headers.get('etag'));
+    assert.equal((await send(f, path, { etag: oldTag })).status, 200, `${path}: an older algorithm's tag is not current`);
+    // Past the retained start the v1 tag is still "unexpired" under its old rules.
+    Date.now.mock.mockImplementation(() => planned + 1000);
+    const stale = await send(f, path, { etag: oldTag });
+    assert.equal(stale.status, 200, `${path}: v1 must not survive the upgrade`);
+    const fresh = await send(f, path);
+    assert.deepEqual(await stale.json(), await fresh.json(), 'the 200 returns exactly the fresh body');
+    assert.equal(stale.headers.get('etag'), fresh.headers.get('etag'));
+    Date.now.mock.mockImplementation(() => start);
+  }
+  // The current tag still revalidates normally.
+  const settled = await send(f, '/api/tasks?status=closed&view=summary');
+  assert.equal((await send(f, '/api/tasks?status=closed&view=summary', { etag: settled.headers.get('etag') })).status, 304);
+});
+
+test('task lists keep the cross-origin contract on 200, 304 and preflight', async () => {
+  const f = await fixture();
+  const exposed = headers => [...(headers.get('access-control-expose-headers') || '').toLowerCase().split(',').map(v => v.trim())];
+  for (const path of ['/api/tasks', '/api/tasks?view=summary']) {
+    for (const auth of [f.host.auth, f.admin]) {
+      const first = await send(f, path, { auth });
+      assert.equal(first.status, 200);
+      assert.equal(first.headers.get('access-control-allow-origin'), '*', `${path} 200 allows the origin`);
+      assert.ok(exposed(first.headers).includes('etag'), `${path} 200 exposes the validator to scripts`);
+      const etag = first.headers.get('etag');
+      const again = await send(f, path, { auth, etag });
+      assert.equal(again.status, 304);
+      assert.equal(again.headers.get('access-control-allow-origin'), '*', `${path} 304 allows the origin`);
+      assert.ok(exposed(again.headers).includes('etag'), `${path} 304 exposes the validator`);
+      // A session reader keeps its cookie variation; the bearer reader must not add it.
+      assert.equal(again.headers.get('vary')?.toLowerCase() || null, auth === f.admin ? 'cookie' : null);
+    }
+  }
+  // The preflight answer is unchanged.
+  const preflight = await worker.fetch(new Request('https://board.test/api/tasks?view=summary', { method: 'OPTIONS' }), f.env, {});
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+  assert.match(preflight.headers.get('access-control-allow-headers'), /If-None-Match/);
 });

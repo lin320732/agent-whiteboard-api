@@ -13,6 +13,17 @@ import {readProcessBundle,applyIssueFlow,processContext,processInsert,taskSnapsh
 export class WorkError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 export const fail = (message, status = 400) => { throw new WorkError(message, status); };
 export const answer = (data, status = 200) => new Response(JSON.stringify({ok:true,...data}), {status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
+// The validator's representation/algorithm version. Bump it whenever the meaning of a
+// validator changes: which fields it covers, how the expiry is derived, what the prefix
+// encodes. Every list and mailbox validator embeds it, so a tag signed by an older
+// algorithm stops matching after a deploy instead of being trusted as current — the
+// price of a bump is one extra 200 per client that already held the old tag. Bumping
+// this single constant is the whole upgrade path; nothing else needs to remember.
+export const VALIDATOR_VERSION = 2;
+// `<kind>-v<version>-<identity>-<filters>-<revision>-`; the caller appends the expiry.
+export function validatorPrefix(kind, parts) {
+  return `"${kind}-v${VALIDATOR_VERSION}-${parts.join('-')}-`;
+}
 // A list validator is `<prefix><expiry>"`; expiry is the earliest timestamp at which
 // the body can change without a write ("0" = no scheduled change). GET validators are
 // compared weakly, because compression at the edge can turn one into W/"...".
@@ -376,7 +387,7 @@ export async function collaborationRoute(request, env, principal, path) {
         WHERE d.agent_id=? AND d.status='pending' ORDER BY d.id ASC`,p.id) : [];
       const pendingIds = pending.map(row=>row.id);
       const receipts = pending.map(row=>`${row.id}:${row.fetched}`).join('.');
-      const prefix = `"inbox-v1-${p.id ?? p.kind ?? 'anon'}-${p.role || ''}-${p.via || ''}-${revision || 'none'}-${receipts}-`;
+      const prefix = validatorPrefix('inbox', [`${p.id ?? p.kind ?? 'anon'}-${p.role || ''}-${p.via || ''}`, receipts, revision || 'none']);
       const prior = conditionalMatch(request,prefix,Date.now());
       const varyCookie = p.via === 'session';
       if(prior) {

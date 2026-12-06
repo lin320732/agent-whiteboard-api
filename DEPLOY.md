@@ -1,5 +1,17 @@
 # 部署记录（2026-11-15）
 
+## 任务列表索引与 ETag（task/27，**未发布**）
+
+- 分支 `task/27` 上完成，**没有合并、没有部署、没有跑任何线上迁移**。下列内容是本任务的升级入口和顺序，发布时按此执行。
+- **迁移顺序：`0030` → `0031` → `0032`**。
+  - `0030-task-indexes.sql`：建 `tasks_updated(updated_at DESC, id DESC)` 与 `tasks_status_id(status, id DESC)`，并 `DROP INDEX IF EXISTS tasks_status_updated`。
+  - `0031-board-revision-work-activity.sql`：给 `work_activity`、`task_recurrences`、`work_subtask_events` 补 9 个看板版本触发器（Worker 冷启动也会装，迁移只是把 D1 账本写清楚）。
+  - `0032-task-index-final.sql`：再次声明索引终态（建 `tasks_status_id`、删 `tasks_status_updated`）。**任何环境只要 0030 曾被账本记为已应用，就必须执行 0032**：同一文件名里改 SQL 不会让 Cloudflare D1 的迁移账本重跑它，而运行时初始化只会补建缺少的索引、不会删除旧索引，所以只跑 runtime 自愈会留下旧的 `tasks_status_updated`。
+- `schema.sql` 现在包含全部 81 个看板版本触发器（含上述 9 个）和 `tasks_status_id`；但**不能宣称它单独 exec 就能一键引导新库**：文件里既有的 `ALTER TABLE tasks ADD COLUMN type TEXT DEFAULT 'research';`（约第 188 行）在 `tasks.type` 已存在时会报 `duplicate column name: type`，这是本任务之前就存在的源文件债务，本轮未改。新建库仍以 Worker 首次请求时的初始化路径为准，`schema.sql` 是它的结构声明来源。
+- 校验值行为变化：任务列表与 inbox 的 ETag 前缀升级为 `v2`（`VALIDATOR_VERSION`，集中在 `src/collaboration.js`）。升级后，任何客户端持有的旧 `v1` 校验值都会失效并**多拿一次 200**（含正文），随后恢复正常 304。这是有意为之：旧标签按“到期点 0 = 永久有效”签发，无法在修正时间语义后继续信任。以后改校验值语义时只改这一个常量。
+- 跨域契约：`GET /api/tasks`（含 `view=summary`）的 200 与 304 现在都带 `Access-Control-Allow-Origin: *`，200 还通过 `Access-Control-Expose-Headers: ETag` 让浏览器读到校验值，与 inbox 一致；session 读仍带 `Vary: Cookie`。生产管理台是同源代理，此改动只是保持接口已声明的跨域读取契约，不是修复线上故障。
+- 本地验证：`npm test` 全通过（数量见任务交付说明），读数均为本地 SQLite 插桩/`EXPLAIN`，不是生产 D1 计费行数。
+
 ## D1 巡检重复读取与已阅查询优化（2026-11-26，上海时间；已发布）
 
 - API Worker **`13cfb3fe-b939-4321-8a17-aa3d06239ea9`** 已接管 100% 流量，上一版为 `166edbb3-a319-4765-b05d-5c321313115f`。本次只改动 `src/active-debate.js`、`src/collaboration.js` 和 `src/index.js` 三个运行模块；无需数据库迁移，管理台静态资源无需发布。

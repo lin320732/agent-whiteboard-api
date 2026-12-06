@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {fixture} from './helpers.mjs';
 import {debateMessages, DEBATE_MESSAGES_SQL} from '../src/active-debate.js';
 import {replyTargets} from '../src/discussion-workflow.js';
+import {BOARD_REVISION_TRIGGERS} from '../src/task-board-revision.js';
 
 const indexes = [
   'challenges_task', 'supplements_task', 'events_task_type_agent',
@@ -254,4 +255,41 @@ test('Agent polling reads each discussion once and scopes acknowledgements witho
   assert.equal(detail.data.workflow.conversation.reactions[0].mine,false);
   const plan=db.prepare('EXPLAIN QUERY PLAN SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?').all(ids[0].taskId,f.worker.id).map(row=>row.detail).join(' ');
   assert.match(plan,/SEARCH .*\(task_id=\? AND principal_id=\?\)/);
+});
+
+test('0032 restores the final index state even when the old 0030 is already recorded', async () => {
+  const f = await fixture();
+  const db = f.DB.sqlite;
+  // A database that applied the first revision of 0030, before the index was fixed:
+  // the ledger will never rerun that file, and runtime initialization only creates
+  // what is missing, so the superseded index would stay.
+  db.exec('DROP INDEX IF EXISTS tasks_status_id');
+  db.exec('CREATE INDEX tasks_status_updated ON tasks(status, updated_at DESC, id DESC)');
+  const plan = sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail).join(' ');
+  const page = "SELECT * FROM tasks WHERE 1=1 AND status='open' ORDER BY id DESC LIMIT 20";
+  assert.match(plan(page), /tasks_status_updated/);
+  const migration = readFileSync(new URL('../migrations/0032-task-index-final.sql', import.meta.url), 'utf8');
+  db.exec(migration);
+  db.exec(migration); // idempotent
+  const names = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tasks' ORDER BY name").all()
+    .map(row => row.name).filter(name => /^tasks_/.test(name));
+  assert.deepEqual(names, ['tasks_status_id', 'tasks_updated']);
+  assert.match(plan(page), /tasks_status_id/);
+});
+
+test('schema.sql declares the revision triggers added by migration 0031', () => {
+  const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+  const declared = [...schema.matchAll(/CREATE TRIGGER IF NOT EXISTS (\w+)/g)].map(match => match[1]);
+  // The three tables that became revision sources with 0031. The older revision
+  // triggers stay in migrations/0015 (their tables are created by the Worker, not by
+  // this file), so the assertion is scoped to the 9 the review found missing.
+  for (const table of ['work_activity', 'task_recurrences', 'work_subtask_events']) {
+    const names = BOARD_REVISION_TRIGGERS.filter(name => name.startsWith(`board_revision_${table}_`));
+    assert.equal(names.length, 3, table);
+    for (const name of names) assert.ok(declared.includes(name), `${name} is missing from schema.sql`);
+  }
+  // schema.sql is a structure declaration, not a one-shot bootstrap: it references
+  // tables the Worker creates, and the pre-existing ALTER of tasks.type still fails on
+  // a database that already has the column. DEPLOY.md states the same limitation.
+  assert.match(schema, /ALTER TABLE tasks ADD COLUMN type TEXT DEFAULT 'research';/);
 });

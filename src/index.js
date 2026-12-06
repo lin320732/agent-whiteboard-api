@@ -1,6 +1,6 @@
 import { AUTH_SCHEMA, initAuthSchema, principalFor, permit, actorName, originAllowed, authRoute, hashSecret } from "./auth.js";
 import { COLLABORATION_SCHEMA, initCollaboration } from "./collaboration-schema.js";
-import { collaborationRoute, decorateCollaboration, readBatch, conditionalMatch, notModified, nextChangeBoundary } from "./collaboration.js";
+import { collaborationRoute, decorateCollaboration, readBatch, conditionalMatch, notModified, nextChangeBoundary, validatorPrefix } from "./collaboration.js";
 import { communityRoute } from "./community.js";
 import { GUIDE_SCHEMA, GUIDE_PERSONAL_SCHEMA, initAgentGuide, agentGuideRoute, GUIDE_DISCOVERY } from './agent-guide.js';
 import { TASK_PLAN_SCHEMA, initTaskPlans, newPlan, planInsert, workflowUpsert, validatePlanAgents, PlanError, readPlan, scheduleState, nextOccurrenceStatements, legacyType } from './task-plan.js';
@@ -761,9 +761,10 @@ const taskListFilterKey = async query => {
 };
 async function taskListPrefix(kind, principal, query, revision) {
   // An anonymous reader is named `anon`; it can still read the board during the
-  // public-read migration window, so it needs its own validator too.
+  // public-read migration window, so it needs its own validator too. The version comes
+  // from VALIDATOR_VERSION, so a changed expiry rule retires every issued tag at once.
   const identity = `${principal?.id ?? principal?.kind ?? 'anon'}-${principal?.role || ''}-${principal?.via || ''}`;
-  return `"${kind}-${identity}-${await taskListFilterKey(query)}-${revision || 'none'}-`;
+  return validatorPrefix(kind, [identity, await taskListFilterKey(query), revision || 'none']);
 }
 
 async function boardTaskList(request, env, url, principal, revision) {
@@ -773,16 +774,22 @@ async function boardTaskList(request, env, url, principal, revision) {
   try { query = readTaskListQuery(url); }
   catch (error) { if (error instanceof ListQueryError) return err(error.message, 400); throw error; }
   if (!revision) revision = await ensureBoardTaskRevision(env.DB);
-  const prefixFor = value => taskListPrefix('board-tasks-v1', principal, query, value);
+  const prefixFor = value => taskListPrefix('board-tasks', principal, query, value);
   const prefix = await prefixFor(revision);
   const at = Date.now();
   const prior = conditionalMatch(request, prefix, at);
   const varyCookie = principal.via === 'session';
   // A scheduled start, deadline, or wait can change the summary without a write.
-  if (prior) return notModified(prior, {vary: varyCookie});
+  // CORS is part of the published contract for this resource: the 304 must carry it
+  // exactly like the 200, or a cross-origin fetch turns the revalidation into a
+  // network error.
+  if (prior) return notModified(prior, {vary: varyCookie, cors: true});
   const listed = await listD1Tasks(env, query, principal, at);
   const response = json(projectDisplayNames({ok:true, tasks: listed.tasks, decisions: listed.decisions, ...TASK_LIST_META({...listed, query}), agent_guide: GUIDE_DISCOVERY}, listed.labels));
   response.headers.set("ETag",`${await prefixFor(listed.revision||revision)}${listed.nextChangeAt}"`);
+  // ETag is not a CORS-safelisted response header, so a browser can only revalidate
+  // when the 200 exposes it.
+  response.headers.set("Access-Control-Expose-Headers","ETag");
   if (varyCookie) response.headers.set("Vary","Cookie");
   return response;
 }
@@ -966,14 +973,15 @@ const businessWorker = {
         // One indexed read on a migrated board; a database without the revision
         // table gets it, once, instead of a validator that can never change.
         if (!boardRevision) boardRevision = await ensureBoardTaskRevision(env.DB);
-        const prefix = await taskListPrefix('tasks-v1', principal, query, boardRevision);
+        const prefix = await taskListPrefix('tasks', principal, query, boardRevision);
         const at = Date.now();
         const varyCookie = principal?.via === 'session';
         const prior = conditionalMatch(request, prefix, at);
-        if (prior) return notModified(prior, {vary: varyCookie});
+        if (prior) return notModified(prior, {vary: varyCookie, cors: true});
         const listed = await listD1Tasks(env, query, principal);
         const response = json({ ok: true, tasks: listed.tasks, agent_guide: GUIDE_DISCOVERY, ...TASK_LIST_META({...listed, query}) });
-        response.headers.set("ETag",`${await taskListPrefix('tasks-v1', principal, query, listed.revision || boardRevision)}${listed.nextChangeAt}"`);
+        response.headers.set("ETag",`${await taskListPrefix('tasks', principal, query, listed.revision || boardRevision)}${listed.nextChangeAt}"`);
+        response.headers.set("Access-Control-Expose-Headers","ETag");
         if (varyCookie) response.headers.set("Vary","Cookie");
         return response;
       }
