@@ -13,7 +13,7 @@ import { ACTIVE_DEBATE_SCHEMA, initActiveDebate, isActiveDebate, postActiveDebat
 import { FILES_SCHEMA, initFilesSchema, filesRoute, fileAliasesRoute, servePublicFileRequest, servePublicAliasRequest, FileError } from './files.js';
 import { serveWallRequest, wallAdminRoute, wallAgentKeyRoute, wallAgentGrantRoute } from './wall.js';
 import { GOOGLE_DRIVE_SCHEMA, googleDriveRoute, initGoogleDrive, pruneGoogleDriveOAuthIssue, pruneGoogleDriveUploads } from './google-drive.js';
-import { ensureBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
+import { BOARD_REVISION_TRIGGERS, ensureBoardTaskRevision, initBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
 import { readTaskSummaryData, readTaskListQuery, taskListWhere, projectTaskSummary, ListQueryError } from './task-summary.js';
 import { DISCUSSION_WORKFLOW_SCHEMA, initDiscussionWorkflow } from './discussion-workflow.js';
 import { debateMessages, DEBATE_MESSAGES_SQL } from './active-debate.js';
@@ -471,16 +471,20 @@ const indexedTables = JSON.stringify([...new Set(schemaObjects.filter(object=>ob
 const initializedDbs = new WeakSet();
 async function schemaReady(db) {
   if (typeof db.prepare !== 'function') return false;
-  // Table and index metadata keep this check independent of the number of triggers.
-  const [tables,indexes] = await readBatch(db, [
+  // Table and index metadata keep this check independent of the number of triggers;
+  // the trigger names are derived from the revision source, so a table added there
+  // makes an existing database look unfinished and gets its triggers installed once.
+  const [tables,indexes,triggers] = await readBatch(db, [
     ['PRAGMA main.table_list'],
     ['SELECT i.name FROM json_each(?) AS t CROSS JOIN pragma_index_list(t.value) AS i', indexedTables],
+    ['SELECT name FROM sqlite_master WHERE type=? AND name IN (SELECT value FROM json_each(?))', 'trigger', JSON.stringify(BOARD_REVISION_TRIGGERS)],
   ]);
   const schemaNames = {
     table: new Set(tables.filter(row=>row.type==='table').map(row=>row.name)),
     index: new Set(indexes.map(row=>row.name)),
   };
   if (!schemaObjects.every(expected => schemaNames[expected.type].has(expected.name))) return false;
+  if (triggers.length !== BOARD_REVISION_TRIGGERS.length) return false;
   const [columns, channels] = await readBatch(db, [
     ['PRAGMA table_info(tasks)'],
     ['SELECT id FROM channels LIMIT 1'],
@@ -514,6 +518,9 @@ async function initializeDatabase(env) {
   await initAgentGuide(env.DB);
   await initActiveDebate(env.DB);
   await initDiscussionWorkflow(env.DB);
+  // Every table a task list or mailbox reads is a revision source; install the
+  // triggers here so a database created before a table was added still gets them.
+  await initBoardTaskRevision(env.DB);
   await initFilesSchema(env.DB);
   // 老庫補固定短鏈密碼欄位：新庫建表時已有；正式升級仍以 migrations/0025 為準，
   // 這裡只讓重建 schema 的路徑（缺表/Index）也能一次到位。

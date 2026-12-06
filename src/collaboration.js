@@ -357,9 +357,19 @@ export async function collaborationRoute(request, env, principal, path) {
       // is derived from constants only: the board revision (one indexed row) plus this
       // principal's own pending directives. Both are part of the body, and the identity
       // keeps one Agent's cache key from ever answering another's.
+      //
+      // The receipt flag is part of the key because `fetched_at` is written *after* the
+      // response: the first poll returns it as null and records the receipt, so a key
+      // that ignored receipts would answer the next poll with a 304 whose body no fresh
+      // 200 would ever reproduce. With the flag, that poll returns 200 once and then
+      // settles.
       const revision = await ensureBoardTaskRevision(db);
-      const pendingIds = agent(p) ? (await all(db,"SELECT id FROM agent_directives WHERE agent_id=? AND status='pending' ORDER BY id ASC",p.id)).map(row=>row.id) : [];
-      const prefix = `"inbox-v1-${p.id ?? p.kind ?? 'anon'}-${p.role || ''}-${p.via || ''}-${revision || 'none'}-${pendingIds.join('.')}-`;
+      const pending = agent(p) ? await all(db,`SELECT d.id, CASE WHEN r.directive_id IS NULL THEN 0 ELSE 1 END AS fetched
+        FROM agent_directives d LEFT JOIN agent_directive_receipts r ON r.directive_id=d.id
+        WHERE d.agent_id=? AND d.status='pending' ORDER BY d.id ASC`,p.id) : [];
+      const pendingIds = pending.map(row=>row.id);
+      const receipts = pending.map(row=>`${row.id}:${row.fetched}`).join('.');
+      const prefix = `"inbox-v1-${p.id ?? p.kind ?? 'anon'}-${p.role || ''}-${p.via || ''}-${revision || 'none'}-${receipts}-`;
       const prior = conditionalMatch(request,prefix,Date.now());
       const varyCookie = p.via === 'session';
       if(prior) {

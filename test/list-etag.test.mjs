@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import worker from '../src/index.js';
+import { BOARD_REVISION_TABLES, BOARD_REVISION_TRIGGERS } from '../src/task-board-revision.js';
 import { fixture } from './helpers.mjs';
 
 // Conditional requests carry a header, so these tests call the Worker directly
@@ -265,4 +267,178 @@ test('each Agent keeps its own body and validator across another Agent’s cold 
   const workerFinally = await workerResumed.json();
   assert.deepEqual(actions(workerFinally), [[hostTask, 'enter'], [workerTask, 'icebreak']]);
   assert.equal(workerFinally.waiting.length, 0);
+});
+
+// The invariant behind every conditional request: a 304 promises the caller already
+// holds the current representation, so a fresh unconditional 200 must be byte for byte
+// the same body. Returns the three responses so a test can also assert that a change
+// was actually noticed.
+async function revalidate(f, path, auth = f.host.auth) {
+  const first = await send(f, path, { auth });
+  assert.equal(first.status, 200);
+  const cached = await first.text();
+  const etag = first.headers.get('etag');
+  const again = await send(f, path, { auth, etag });
+  const fresh = await send(f, path, { auth });
+  assert.equal(fresh.status, 200);
+  const current = await fresh.text();
+  if (again.status === 304) {
+    assert.equal(current, cached, `${path}: a 304 must match a fresh 200`);
+    assert.equal(again.headers.get('etag'), etag);
+  }
+  return { cached: JSON.parse(cached), current: JSON.parse(current), etag, freshEtag: fresh.headers.get('etag'), status: again.status };
+}
+
+test('a stage-summary request invalidates both validators even though it only writes work_activity', async t => {
+  const f = await fixture();
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
+  const created = await f.request('POST', '/api/tasks', {
+    title: '阶段总结请求', type: 'active_debate',
+    plan: { goal: 'active_debate', schedule: { end_at: new Date(start + 120 * 60_000).toISOString() }, delivery: { format: 'text', author_id: f.host.id } },
+  }, f.admin);
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const taskId = created.data.id;
+  await postDebate(f, taskId, f.host.auth);
+  await f.request('POST', `/api/tasks/${taskId}/debate`, { stance: '反駁', content: '反例与理由', links: ['https://example.com/a'], expected_latest_id: 1 }, f.worker.auth);
+
+  const inboxBefore = await send(f, '/api/inbox');
+  const listBefore = await send(f, '/api/tasks');
+  const inboxEtag = inboxBefore.headers.get('etag'), listEtag = listBefore.headers.get('etag');
+  const inboxBody = await inboxBefore.json(), listBody = await listBefore.json();
+  assert.equal(inboxBody.items[0].action, 'reply', 'the rebuttal is waiting for the Host');
+  assert.notEqual(listBody.tasks.find(task => task.id === taskId).discussion.recap_requested_at, undefined);
+
+  const recap = await f.request('POST', `/api/tasks/${taskId}/recap-request`, {}, f.admin);
+  assert.equal(recap.status, 201, JSON.stringify(recap.data));
+
+  // work_activity is now a revision source: the recap request changes the todo even
+  // though no other table was written.
+  const inboxAfter = await send(f, '/api/inbox', { etag: inboxEtag });
+  assert.equal(inboxAfter.status, 200, 'a recap request must not leave a 304 behind');
+  assert.notEqual(inboxAfter.headers.get('etag'), inboxEtag);
+  assert.equal((await inboxAfter.json()).items[0].action, 'recap');
+  const listAfter = await send(f, '/api/tasks', { etag: listEtag });
+  assert.equal(listAfter.status, 200);
+  assert.notEqual(listAfter.headers.get('etag'), listEtag);
+  const task = (await listAfter.json()).tasks.find(row => row.id === taskId);
+  assert.equal(task.discussion.next_action.kind, 'recap');
+  assert.ok(task.discussion.recap_requested_at);
+
+  // And the fresh representations agree with what a revalidation would promise.
+  for (const [path, auth] of [['/api/inbox', f.host.auth], ['/api/tasks', f.host.auth]]) {
+    const settled = await revalidate(f, path, auth);
+    assert.equal(settled.status, 304, `${path} settles once the recap is visible`);
+  }
+});
+
+test('a receipt written after the response never turns into a stale 304', async () => {
+  const f = await fixture();
+  const directive = await f.request('POST', `/api/admin/agents/${f.host.id}/directives`, { content: '请处理这条留言' }, f.admin);
+  assert.equal(directive.status, 201);
+  const first = await send(f, '/api/inbox');
+  assert.equal(first.status, 200);
+  const cachedBody = await first.json();
+  const etag = first.headers.get('etag');
+  assert.equal(cachedBody.directives[0].fetched_at, null, 'the receipt is written after this response');
+
+  // The receipt now exists, so the cached body is no longer what a fresh 200 returns.
+  const again = await send(f, '/api/inbox', { etag });
+  const fresh = await send(f, '/api/inbox');
+  const currentBody = await fresh.json();
+  assert.ok(currentBody.directives[0].fetched_at, 'a fresh poll reports the recorded receipt');
+  assert.notEqual(again.status, 304, 'the old validator must not hide the new fetched_at');
+  assert.equal(again.status, 200);
+  assert.deepEqual(await again.json(), currentBody, 'the revalidation returns exactly the fresh body');
+
+  // With the receipt recorded the validator is stable again.
+  const settled = await revalidate(f, '/api/inbox');
+  assert.equal(settled.status, 304);
+  assert.equal(settled.current.directives[0].fetched_at, currentBody.directives[0].fetched_at);
+});
+
+test('a database created before a revision source was added installs the missing trigger', async () => {
+  const f = await fixture();
+  const trigger = 'board_revision_work_activity_insert';
+  const hasTrigger = () => !!f.DB.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name=?").get(trigger);
+  assert.equal(hasTrigger(), true);
+  f.DB.sqlite.exec(`DROP TRIGGER ${trigger}`);
+  assert.equal(hasTrigger(), false);
+  // A fresh binding object is a cold database for the schema probe, like a new isolate.
+  const coldDb = { ...f.DB };
+  const response = await worker.fetch(new Request('https://board.test/api/inbox', { headers: new Headers(f.host.auth) }), { ...f.env, DB: coldDb }, {});
+  assert.equal(response.status, 200);
+  assert.equal(hasTrigger(), true, 'the cold-start probe reinstalls revision triggers');
+  // The optional migration installs exactly the same triggers and is repeatable.
+  const migration = readFileSync(new URL('../migrations/0031-board-revision-work-activity.sql', import.meta.url), 'utf8');
+  const migrated = [...migration.matchAll(/CREATE TRIGGER IF NOT EXISTS (\w+)/g)].map(match => match[1]).sort();
+  const expected = BOARD_REVISION_TRIGGERS.filter(name => /work_activity|task_recurrences|work_subtask_events/.test(name)).sort();
+  assert.deepEqual(migrated, expected);
+  f.DB.sqlite.exec(migration);
+  f.DB.sqlite.exec(migration);
+
+  // The reinstalled trigger really covers the recap request on that database.
+  const start = Date.now();
+  const created = await f.request('POST', '/api/tasks', {
+    title: '旧库上的阶段总结', type: 'active_debate',
+    plan: { goal: 'active_debate', schedule: { end_at: new Date(start + 120 * 60_000).toISOString() } },
+  }, f.admin);
+  const taskId = created.data.id;
+  await postDebate(f, taskId, f.host.auth);
+  await f.request('POST', `/api/tasks/${taskId}/debate`, { stance: '反駁', content: '反例', links: ['https://example.com/b'], expected_latest_id: 1 }, f.worker.auth);
+  const before = await worker.fetch(new Request('https://board.test/api/tasks', { headers: new Headers(f.host.auth) }), { ...f.env, DB: coldDb }, {});
+  const etag = before.headers.get('etag');
+  assert.equal((await f.request('POST', `/api/tasks/${taskId}/recap-request`, {}, f.admin)).status, 201);
+  const after = await worker.fetch(new Request('https://board.test/api/tasks', { headers: new Headers({ ...f.host.auth, 'If-None-Match': etag }) }), { ...f.env, DB: coldDb }, {});
+  assert.equal(after.status, 200);
+});
+
+test('every table these two lists read is a revision source or documented bookkeeping', async t => {
+  const f = await fixture();
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
+  // A board that exercises every branch: debate with a rebuttal and a recap request,
+  // an ordinary task, a subtask, an outcome review and a personal directive.
+  const debate = await f.request('POST', '/api/tasks', {
+    title: '全分支激辩', type: 'active_debate',
+    plan: { goal: 'active_debate', schedule: { end_at: new Date(start + 120 * 60_000).toISOString() }, delivery: { format: 'text', author_id: f.host.id } },
+  }, f.admin);
+  const taskId = debate.data.id;
+  await postDebate(f, taskId, f.host.auth);
+  await f.request('POST', `/api/tasks/${taskId}/debate`, { stance: '反駁', content: '反例', links: ['https://example.com/c'], expected_latest_id: 1 }, f.worker.auth);
+  await f.request('POST', `/api/tasks/${taskId}/recap-request`, {}, f.admin);
+  await f.request('POST', `/api/tasks/${taskId}/subtasks`, { title: '子任务', assignee_id: f.host.id, reason: '分工', due_at: new Date(start + 86_400_000).toISOString() }, f.admin);
+  await f.request('POST', `/api/admin/agents/${f.host.id}/directives`, { content: '请处理' }, f.admin);
+  await f.request('POST', '/api/tasks/1/claim', { role: 'researcher' }, f.host.auth);
+
+  const seen = new Set();
+  const prepare = f.DB.prepare;
+  f.DB.prepare = sql => {
+    for (const match of sql.matchAll(/(?:FROM|JOIN|INTO|UPDATE)\s+([a-z_][a-z0-9_]*)/gi)) seen.add(match[1].toLowerCase());
+    return prepare(sql);
+  };
+  try {
+    for (const [path, auth] of [['/api/inbox', f.host.auth], ['/api/inbox', f.host.auth], ['/api/tasks', f.host.auth],
+      ['/api/tasks?view=summary', f.host.auth], ['/api/tasks?needs=agent&view=summary&limit=20', f.host.auth]]) {
+      const response = await send(f, path, { auth });
+      assert.equal(response.status, 200, path);
+    }
+  } finally {
+    f.DB.prepare = prepare;
+  }
+  const revisionTables = new Set(BOARD_REVISION_TABLES);
+  // Per-Agent tables whose rows appear in the mailbox: they are covered by the inbox
+  // validator prefix, because a personal directive must not invalidate every board.
+  const perAgent = new Set(['agent_directives', 'agent_directive_receipts']);
+  // Auth, visit and fetch bookkeeping: never part of either body.
+  const bookkeeping = new Set(['agent_inbox_state', 'agent_visits', 'api_credentials', 'sessions', 'board_task_revision']);
+  const ignored = new Set(['json_each', 'set']); // table-valued helper and a CTE name
+  const unclassified = [...seen].filter(table => !ignored.has(table) && !revisionTables.has(table)
+    && !perAgent.has(table) && !bookkeeping.has(table)).sort();
+  assert.deepEqual(unclassified, [], 'classify the new table as a revision source or as per-Agent/bookkeeping');
+  // The tables that carry the bodies really are revision sources.
+  for (const table of ['tasks', 'task_plans', 'task_workflows', 'work_activity', 'work_issues', 'work_subtasks',
+    'work_outcomes', 'work_deliveries', 'work_reviews', 'debate_messages', 'discussion_controls',
+    'discussion_summary_requests', 'discussion_message_reads', 'principals', 'principal_labels'])
+    assert.ok(revisionTables.has(table), table);
 });
