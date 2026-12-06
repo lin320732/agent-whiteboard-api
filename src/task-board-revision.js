@@ -29,3 +29,13 @@ export async function readBoardTaskRevision(db) {
     return null;
   }
 }
+
+// A database that never ran migration 0015 gets the table and its triggers once,
+// rather than a validator that can never change. On a migrated database this is the
+// single indexed row the revision probe always reads.
+export async function ensureBoardTaskRevision(db) {
+  const revision = await readBoardTaskRevision(db);
+  if (revision) return revision;
+  await initBoardTaskRevision(db);
+  return readBoardTaskRevision(db);
+}

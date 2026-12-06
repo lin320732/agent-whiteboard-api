@@ -1,6 +1,6 @@
 import { AUTH_SCHEMA, initAuthSchema, principalFor, permit, actorName, originAllowed, authRoute, hashSecret } from "./auth.js";
 import { COLLABORATION_SCHEMA, initCollaboration } from "./collaboration-schema.js";
-import { collaborationRoute, decorateCollaboration, readBatch } from "./collaboration.js";
+import { collaborationRoute, decorateCollaboration, readBatch, conditionalMatch, notModified } from "./collaboration.js";
 import { communityRoute } from "./community.js";
 import { GUIDE_SCHEMA, GUIDE_PERSONAL_SCHEMA, initAgentGuide, agentGuideRoute, GUIDE_DISCOVERY } from './agent-guide.js';
 import { TASK_PLAN_SCHEMA, initTaskPlans, newPlan, planInsert, workflowUpsert, validatePlanAgents, PlanError, readPlan, scheduleState, nextOccurrenceStatements, legacyType } from './task-plan.js';
@@ -13,7 +13,7 @@ import { ACTIVE_DEBATE_SCHEMA, initActiveDebate, isActiveDebate, postActiveDebat
 import { FILES_SCHEMA, initFilesSchema, filesRoute, fileAliasesRoute, servePublicFileRequest, servePublicAliasRequest, FileError } from './files.js';
 import { serveWallRequest, wallAdminRoute, wallAgentKeyRoute, wallAgentGrantRoute } from './wall.js';
 import { GOOGLE_DRIVE_SCHEMA, googleDriveRoute, initGoogleDrive, pruneGoogleDriveOAuthIssue, pruneGoogleDriveUploads } from './google-drive.js';
-import { initBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
+import { ensureBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
 import { readTaskSummaryData, readTaskListQuery, taskListWhere, projectTaskSummary, ListQueryError } from './task-summary.js';
 import { DISCUSSION_WORKFLOW_SCHEMA, initDiscussionWorkflow } from './discussion-workflow.js';
 import { debateMessages, DEBATE_MESSAGES_SQL } from './active-debate.js';
@@ -460,7 +460,9 @@ const CORE_SCHEMA = `CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY
   CREATE INDEX IF NOT EXISTS supplements_task ON supplements(task_id);
   CREATE INDEX IF NOT EXISTS events_task_type_agent ON events(task_id, type, agent);
   CREATE INDEX IF NOT EXISTS debate_messages_task ON debate_messages(task_id);
-  CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id);`;
+  CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id);
+  CREATE INDEX IF NOT EXISTS tasks_updated ON tasks(updated_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS tasks_status_updated ON tasks(status, updated_at DESC, id DESC);`;
 // Derive the probe from the same DDL as migrations, so new tables cannot be skipped.
 const schemaObjects = [...[CORE_SCHEMA, AUTH_SCHEMA, COLLABORATION_SCHEMA, TASK_PLAN_SCHEMA, GUIDE_SCHEMA, GUIDE_PERSONAL_SCHEMA, AGENT_VISITS_SCHEMA, AGENT_QUOTAS_SCHEMA, AGENT_DIRECTIVES_SCHEMA, AGENT_INBOX_SCHEMA, ACTIVE_DEBATE_SCHEMA, DISCUSSION_WORKFLOW_SCHEMA, TASK_PROCESS_SCHEMA, FILES_SCHEMA, GOOGLE_DRIVE_SCHEMA].join('\n')
   .matchAll(/CREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)(?:\s+ON\s+(\w+))?/gi)]
@@ -634,6 +636,7 @@ function projectDisplayNames(data, labels) {
 // view=summary keeps only the fields a list or an agent poll needs.
 async function readTaskListWindow(env, query, principal, summaryAt) {
   const summary = summaryAt !== null;
+  const at = summary ? summaryAt : Date.now();
   const { sql, args } = taskListWhere(query, principal);
   const pageArgs = query.limit == null ? [] : [query.limit, query.offset];
   const snapshot = summary ? await readTaskSummaryData(env.DB, query, summaryAt, principal) : null;
@@ -660,12 +663,14 @@ async function readTaskListWindow(env, query, principal, summaryAt) {
       task.outcome_preview = outcome ? {summary: Array.from(outcome.summary || '').slice(0, 400).join(''), author: outcome.author, updated_at: outcome.created_at} : null;
       if (summary) {
         task.outcome_count = snapshot.workflows.get(task.id)?.outcomeCount || 0;
-        if (!['done','closed'].includes(task.status)) {
-          if (permit(principal,"admin") && work.issues.some(issue=>issue.state==='disputed')) decisions.push({task_id:task.id,status:'disputed'});
-          for (const timestamp of [task.plan.schedule.start_at,task.plan.schedule.end_at,work.resume_at]) {
-            const boundary = Date.parse(timestamp);
-            if (boundary > summaryAt && (!nextChangeAt || boundary < nextChangeAt)) nextChangeAt = boundary;
-          }
+        if (permit(principal,"admin") && !['done','closed'].includes(task.status) && work.issues.some(issue=>issue.state==='disputed')) decisions.push({task_id:task.id,status:'disputed'});
+      }
+      // A scheduled start, deadline or wait resume can change the list body without a
+      // write, so every list validator expires at the earliest future boundary.
+      if (!['done','closed'].includes(task.status)) {
+        for (const timestamp of [task.plan.schedule.start_at,task.plan.schedule.end_at,work.resume_at]) {
+          const boundary = Date.parse(timestamp);
+          if (boundary > at && (!nextChangeAt || boundary < nextChangeAt)) nextChangeAt = boundary;
         }
       }
     }));
@@ -739,42 +744,40 @@ const TASK_LIST_META = ({tasks, total, offset, hasMore, nextOffset, query}) => (
   has_more: hasMore, next_offset: nextOffset,
 });
 
+// Both list representations validate on constants only: the board revision (one
+// indexed row) plus the next scheduled boundary. The prefix names the principal and
+// the authentication method, so a board session (which alone receives `decisions`),
+// a personal Bearer token and another Agent never share a 304, and neither do two
+// filter combinations.
+const taskListFilterKey = async query => {
+  const filters = [query.status, query.channelId, query.needs, query.q, query.limit, query.offset]
+    .map(value => value === "" || value == null ? null : String(value));
+  return filters.some(value=>value!==null) ? await hashSecret(JSON.stringify(filters)) : "all";
+};
+async function taskListPrefix(kind, principal, query, revision) {
+  // An anonymous reader is named `anon`; it can still read the board during the
+  // public-read migration window, so it needs its own validator too.
+  const identity = `${principal?.id ?? principal?.kind ?? 'anon'}-${principal?.role || ''}-${principal?.via || ''}`;
+  return `"${kind}-${identity}-${await taskListFilterKey(query)}-${revision || 'none'}-`;
+}
+
 async function boardTaskList(request, env, url, principal, revision) {
   // Bearer tokens (human or Agent) read the same summary as the board session.
   if (!principal) return err("請先登入", 401);
   let query;
   try { query = readTaskListQuery(url); }
   catch (error) { if (error instanceof ListQueryError) return err(error.message, 400); throw error; }
-  if (!revision) {
-    await initBoardTaskRevision(env.DB);
-    revision = await readBoardTaskRevision(env.DB);
-  }
-  const filters = [query.status, query.channelId, query.needs, query.q, query.limit, query.offset]
-    .map(value => value === "" || value == null ? null : String(value));
-  const filterKey = filters.some(value=>value!==null) ? await hashSecret(JSON.stringify(filters)) : "all";
-  // The validator names the authentication method as well as the principal: the
-  // same administrator reaches this list through a board session (which receives
-  // the session-only `decisions`) and through a personal Bearer token (which does
-  // not), so the two representations must never share a 304.
-  const identity = `${principal.id ?? principal.kind ?? 'anon'}-${principal.role || ''}-${principal.via || ''}`;
-  const prefixFor = value => `"board-tasks-v1-${identity}-${filterKey}-${value}-`;
-  const prefix = prefixFor(revision);
+  if (!revision) revision = await ensureBoardTaskRevision(env.DB);
+  const prefixFor = value => taskListPrefix('board-tasks-v1', principal, query, value);
+  const prefix = await prefixFor(revision);
   const at = Date.now();
-  // Compression can turn a strong validator into W/"..." at the edge. GET
-  // validators use weak comparison, including a list of cached representations.
-  const prior = request.headers.get('If-None-Match')?.split(',').map(value => value.trim().replace(/^W\//,''))
-    .find(value => {
-      const expiry = value.startsWith(prefix) ? value.slice(prefix.length).match(/^(\d+)"$/)?.[1] : null;
-      return expiry != null && (expiry === '0' || Number(expiry) > at);
-    });
+  const prior = conditionalMatch(request, prefix, at);
   const varyCookie = principal.via === 'session';
   // A scheduled start, deadline, or wait can change the summary without a write.
-  if (prior) {
-    return new Response(null, {status:304, headers: {"ETag":prior,"Cache-Control":"no-store", ...(varyCookie ? {"Vary":"Cookie"} : {})}});
-  }
+  if (prior) return notModified(prior, {vary: varyCookie});
   const listed = await listD1Tasks(env, query, principal, at);
   const response = json(projectDisplayNames({ok:true, tasks: listed.tasks, decisions: listed.decisions, ...TASK_LIST_META({...listed, query}), agent_guide: GUIDE_DISCOVERY}, listed.labels));
-  response.headers.set("ETag",`${prefixFor(listed.revision||revision)}${listed.nextChangeAt}"`);
+  response.headers.set("ETag",`${await prefixFor(listed.revision||revision)}${listed.nextChangeAt}"`);
   if (varyCookie) response.headers.set("Vary","Cookie");
   return response;
 }
@@ -953,8 +956,21 @@ const businessWorker = {
       try { query = readTaskListQuery(url); }
       catch (error) { if (error instanceof ListQueryError) return err(error.message, 400); throw error; }
       if (useDb) {
+        // Full rows share the summary's cheap validator: the board revision plus the
+        // next scheduled boundary, never a walk over the page being returned.
+        // One indexed read on a migrated board; a database without the revision
+        // table gets it, once, instead of a validator that can never change.
+        if (!boardRevision) boardRevision = await ensureBoardTaskRevision(env.DB);
+        const prefix = await taskListPrefix('tasks-v1', principal, query, boardRevision);
+        const at = Date.now();
+        const varyCookie = principal?.via === 'session';
+        const prior = conditionalMatch(request, prefix, at);
+        if (prior) return notModified(prior, {vary: varyCookie});
         const listed = await listD1Tasks(env, query, principal);
-        return json({ ok: true, tasks: listed.tasks, agent_guide: GUIDE_DISCOVERY, ...TASK_LIST_META({...listed, query}) });
+        const response = json({ ok: true, tasks: listed.tasks, agent_guide: GUIDE_DISCOVERY, ...TASK_LIST_META({...listed, query}) });
+        response.headers.set("ETag",`${await taskListPrefix('tasks-v1', principal, query, listed.revision || boardRevision)}${listed.nextChangeAt}"`);
+        if (varyCookie) response.headers.set("Vary","Cookie");
+        return response;
       }
       let list = listMemoryTasks(query);
       for (const t of list) {

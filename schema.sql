@@ -98,6 +98,9 @@ CREATE INDEX IF NOT EXISTS supplements_task ON supplements(task_id);
 CREATE INDEX IF NOT EXISTS events_task_type_agent ON events(task_id, type, agent);
 CREATE INDEX IF NOT EXISTS debate_messages_task ON debate_messages(task_id);
 CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id);
+-- 任务列表按更新时间排序（可带 status 过滤）不再全表扫 + 排序；见 migrations/0030-task-indexes.sql。
+CREATE INDEX IF NOT EXISTS tasks_updated ON tasks(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS tasks_status_updated ON tasks(status, updated_at DESC, id DESC);
 
 -- 手工账号、个人令牌与网页登录会话。令牌原文绝不存入 D1。
 CREATE TABLE IF NOT EXISTS principals (

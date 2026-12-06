@@ -52,6 +52,55 @@ test('canonical author lookup uses an index after the repeatable migration', asy
   assert.deepEqual(db.prepare('SELECT * FROM principals ORDER BY id').all(), principals);
 });
 
+test('task indexes replace the sorted full scan of update-time lists and keep every row', async () => {
+  const f = await fixture();
+  const db = f.DB.sqlite;
+  // An 86-row board: the size the production measurement saw when a list ordered by
+  // updated_at read the whole table plus a temp B-tree.
+  const insert = db.prepare('INSERT INTO tasks (title,status,updated_at,created_at) VALUES (?,?,?,?)');
+  const before = db.prepare('SELECT COUNT(*) AS n FROM tasks').get().n;
+  const stamp = i => new Date(Date.UTC(2026,0,1) + i * 1000).toISOString();
+  for (let i = 0; i < 86; i++) insert.run(`索引任务 ${i}`, i % 2 ? 'open' : 'done', stamp(86 - i), stamp(86 - i));
+  const rows = () => db.prepare('SELECT * FROM tasks ORDER BY id').all();
+  const seeded = rows();
+  // Count the rows a statement really handles, the way D1 reports meta.rows_read:
+  // the probe is called once per row that survives the cheap filter and is about to
+  // enter the sorter, so the LIMIT stops it early only when the index supplies the
+  // order instead of a temp B-tree built from every remaining row.
+  let visited = 0;
+  db.function('probe', { varargs: true }, () => { visited++; return 1; });
+  const measure = sql => { visited = 0; db.prepare(sql).all(); return visited; };
+  const plan = sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail).join(' ');
+  const byUpdate = 'SELECT * FROM tasks WHERE probe(id) ORDER BY updated_at DESC, id DESC LIMIT 20';
+  const openByUpdate = "SELECT * FROM tasks WHERE status='open' AND probe(id) ORDER BY updated_at DESC, id DESC LIMIT 20";
+  for (const name of ['tasks_updated', 'tasks_status_updated']) db.exec(`DROP INDEX ${name}`);
+  assert.match(plan(byUpdate), /USE TEMP B-TREE FOR ORDER BY/);
+  assert.match(plan(openByUpdate), /SCAN tasks/);
+  const openRows = db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status='open'").get().n;
+  assert.equal(measure(byUpdate), seeded.length, 'an ordered list handles every row');
+  assert.equal(measure(openByUpdate), openRows, 'a status filter still sorts every open row');
+
+  const migration = readFileSync(new URL('../migrations/0030-task-indexes.sql', import.meta.url), 'utf8');
+  db.exec(migration);
+  db.exec(migration); // repeatable
+  assert.match(plan(byUpdate), /SCAN tasks USING INDEX tasks_updated/);
+  assert.match(plan(openByUpdate), /SEARCH tasks USING INDEX tasks_status_updated \(status=\?\)/);
+  assert.equal(plan(byUpdate).includes('USE TEMP B-TREE'), false, 'the index supplies the order');
+  assert.equal(measure(byUpdate), 20, 'only the returned page is handled');
+  assert.equal(measure(openByUpdate), 20, 'only the returned page is handled inside the filter');
+  // The list query the API itself issues stays on the rowid primary key.
+  assert.match(plan('SELECT * FROM tasks WHERE 1=1 ORDER BY id DESC LIMIT 20'), /SCAN tasks/);
+  assert.deepEqual(rows(), seeded);
+
+  // New databases get the same two indexes from schema.sql, and the Worker's
+  // CORE_SCHEMA (which created the fixture board) carries them as well.
+  const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+  for (const name of ['tasks_updated', 'tasks_status_updated'])
+    assert.match(schema, new RegExp(`CREATE INDEX IF NOT EXISTS ${name} ON tasks\\(`));
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tasks' ORDER BY name").all()
+    .map(row => row.name), ['tasks_status_updated', 'tasks_updated']);
+});
+
 test('list and inbox reuse people, and Agent list skips completed task contexts', async () => {
   const f = await fixture();
   f.DB.sqlite.exec("UPDATE tasks SET status='done' WHERE id=1");

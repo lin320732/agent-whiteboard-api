@@ -6,12 +6,30 @@ import { isActiveDebate, discussionContext, debateTurn, debateMessages, DEBATE_P
 import { storeUploadedFile } from './files.js';
 import { listPendingDirectivesForAgent } from './agent-directives.js';
 import { recordInboxFetch } from './agent-inbox.js';
+import { ensureBoardTaskRevision } from './task-board-revision.js';
 import { SUMMARY_BODY_HINT, validateSummaryBody } from './discussion-workflow.js';
 import {readProcessBundle,applyIssueFlow,processContext,processInsert,taskSnapshotGuard,ProcessError,updateProcess,scopedReview,createProcessIssue,mergeProcessIssue,assignIssueReviewer,respondProcessIssues,decideProcessIssue,normalDiscussionTurn} from './task-process.js';
 
 export class WorkError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 export const fail = (message, status = 400) => { throw new WorkError(message, status); };
 export const answer = (data, status = 200) => new Response(JSON.stringify({ok:true,...data}), {status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
+// A list validator is `<prefix><expiry>"`; expiry is the earliest timestamp at which
+// the body can change without a write ("0" = no scheduled change). GET validators are
+// compared weakly, because compression at the edge can turn one into W/"...".
+export function conditionalMatch(request, prefix, at = Date.now()) {
+  return (request.headers.get('If-None-Match') || '').split(',').map(value => value.trim().replace(/^W\//, ''))
+    .find(value => {
+      const expiry = value.startsWith(prefix) ? value.slice(prefix.length).match(/^(\d+)"$/)?.[1] : null;
+      return expiry != null && (expiry === '0' || Number(expiry) > at);
+    });
+}
+export function notModified(etag, { vary = false, cors = false } = {}) {
+  return new Response(null, { status: 304, headers: {
+    'ETag': etag, 'Cache-Control': 'no-store',
+    ...(vary ? { 'Vary': 'Cookie' } : {}),
+    ...(cors ? { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'ETag' } : {}),
+  } });
+}
 export const all = async (db, sql, ...args) => (await db.prepare(sql).bind(...args).all()).results;
 export async function readBatch(db, queries) {
   const statements=queries.map(([sql,...args])=>db.prepare(sql).bind(...args));
@@ -195,6 +213,17 @@ export async function decorateCollaboration(db, task, context, readiness, collab
 }
 
 async function inbox(db,p) {
+  const at=Date.now();
+  let nextChangeAt=0;
+  // Some todos move without any write: a scheduled start, a wait resume, a subtask
+  // deadline or a debate end. The list validator expires at the earliest of them, so
+  // a cached 304 can never hide that transition.
+  const boundary=values=>{
+    for(const value of values) {
+      const ms=Date.parse(value);
+      if(Number.isFinite(ms)&&ms>at&&(!nextChangeAt||ms<nextChangeAt)) nextChangeAt=ms;
+    }
+  };
   const tasks=await all(db,`SELECT * FROM tasks WHERE status NOT IN ('done','closed','proposed')
     OR EXISTS(SELECT 1 FROM discussion_summary_requests r WHERE r.task_id=tasks.id AND r.state='pending')
     OR (type='active_debate' AND EXISTS(SELECT 1 FROM work_issues i WHERE i.task_id=tasks.id AND i.state<>'resolved')) ORDER BY id DESC`);
@@ -225,6 +254,8 @@ async function inbox(db,p) {
   }
   for(const t of tasks) {
     const w=await workflowContext(db,t,people,{supplements:supplementRows.get(t.id)||[],hasChallenges:challengeIds.has(t.id),principal:p});
+    boundary([w.plan.schedule.start_at,w.plan.schedule.end_at,w.resume_at,w.discussion?.end_at]);
+    for(const s of w.subtasks) boundary([s.resume_at,s.due_at]);
     const missingReport=w.plan.delivery.format==='web_report'&&!w.outcomes[0]?.report;
     const base={task_id:t.id,title:t.title};
     if(w.discussion) {
@@ -290,7 +321,7 @@ async function inbox(db,p) {
   }
   const priority=item=>item.kind==='directive'?-1:item.kind!=='active_debate'?0:item.pending_reply_ids?.length?1:item.action==='summarize'?2:item.action==='recap'?3:item.action==='enter'?4:5;
   items.sort((a,b)=>priority(a)-priority(b));
-  return {items,waiting,...(agent(p)?{directives:pendingDirectives}:{}),poll_after_seconds:[...items,...waiting].some(i=>i.kind==='active_debate')?DEBATE_POLL_SECONDS:900,agent_guide:GUIDE_DISCOVERY};
+  return {nextChangeAt, data:{items,waiting,...(agent(p)?{directives:pendingDirectives}:{}),poll_after_seconds:[...items,...waiting].some(i=>i.kind==='active_debate')?DEBATE_POLL_SECONDS:900,agent_guide:GUIDE_DISCOVERY}};
 }
 
 export async function collaborationRoute(request, env, principal, path) {
@@ -302,9 +333,29 @@ export async function collaborationRoute(request, env, principal, path) {
     if(!['GET','POST'].includes(request.method)) fail('不支持此方法',405);
     const db=env.DB,p=principal;
     if(path==='/api/inbox'&&request.method==='GET') {
-      const data = await inbox(db,p);
+      // Rebuilding the mailbox costs one context read per live task, so the validator
+      // is derived from constants only: the board revision (one indexed row) plus this
+      // principal's own pending directives. Both are part of the body, and the identity
+      // keeps one Agent's cache key from ever answering another's.
+      const revision = await ensureBoardTaskRevision(db);
+      const pendingIds = agent(p) ? (await all(db,"SELECT id FROM agent_directives WHERE agent_id=? AND status='pending' ORDER BY id ASC",p.id)).map(row=>row.id) : [];
+      const prefix = `"inbox-v1-${p.id ?? p.kind ?? 'anon'}-${p.role || ''}-${p.via || ''}-${revision || 'none'}-${pendingIds.join('.')}-`;
+      const prior = conditionalMatch(request,prefix,Date.now());
+      const varyCookie = p.via === 'session';
+      if(prior) {
+        // A 304 still means the caller holds every todo: the cached copy lists exactly
+        // these pending directives, so the fetch is recorded the same way.
+        await recordInboxFetch(db,p,pendingIds);
+        return notModified(prior,{cors:true,vary:varyCookie});
+      }
+      const {data,nextChangeAt} = await inbox(db,p);
       await recordInboxFetch(db,p,(data.directives || []).map(d=>d.id));
-      return answer(data);
+      const response = answer(data);
+      response.headers.set('ETag',`${prefix}${nextChangeAt}"`);
+      // A browser client can only revalidate if it may read the validator.
+      response.headers.set('Access-Control-Expose-Headers','ETag');
+      if(varyCookie) response.headers.set('Vary','Cookie');
+      return response;
     }
     if(path==='/api/participants'&&request.method==='GET') return answer({agents:await all(db,`SELECT p.id,p.username,COALESCE(l.display_name,p.name) AS name FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id WHERE p.kind='agent' AND p.active=1 ORDER BY p.id`)});
     if(!match) fail('不支持此方法',405);
@@ -318,7 +369,7 @@ export async function collaborationRoute(request, env, principal, path) {
       if(request.method!=='GET'||!admin(p)) fail('待办预览仅供管理员查看',403);
       const target=await first(db,"SELECT id,name,kind,role FROM principals WHERE id=? AND kind='agent' AND active=1",id(new URL(request.url).searchParams.get('agent_id')));
       if(!target) fail('Agent 不存在或已停用',404);
-      const preview=await inbox(db,{...target,via:'admin_preview'});
+      const {data: preview}=await inbox(db,{...target,via:'admin_preview'});
       return answer({preview:true,agent_id:target.id,task_id:taskId,items:preview.items.filter(i=>i.task_id===taskId),waiting:preview.waiting.filter(i=>i.task_id===taskId)});
     }
     const w=await workflowContext(db,task);
