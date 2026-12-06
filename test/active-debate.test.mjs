@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {fixture} from './helpers.mjs';
-import {debateProgress} from '../src/active-debate.js';
+import {debateProgress, debateTurn} from '../src/active-debate.js';
 
 async function setup(t,extra={}) {
   let at=Date.now();t.mock.method(Date,'now',()=>at);
@@ -24,7 +24,12 @@ test('adopted history with no recorded creation time remains readable without in
   const at=Date.now(),progress=debateProgress({status:'open'},{schedule:{end_at:new Date(at+3600000).toISOString()}},[],at);
   assert.equal(progress.last_activity_at,null);assert.equal(progress.phase,'active');assert.equal(progress.rounds,0);
   assert.equal(progress.poll_after_seconds,300);assert.equal('per_poll_limit' in progress,false);
-  assert.equal(Date.parse(progress.cold_at)-at,1800000);
+  // No message, no start time and no creation time means no activity anchor. The cold
+  // point is then unknown (null) rather than "now + 30 minutes", which would move on
+  // every read and could not be represented by any validator.
+  assert.equal(progress.cold_at,null);
+  const turn=debateTurn(progress,[{id:1,author_id:9,role:'agent',stance:'支持',content:'x',created_at:null}],{id:9,kind:'agent'},null,false,at);
+  assert.equal(turn.kind,'wait');assert.equal(turn.resume_at,null);
 });
 
 test('active debate requires an explicit zoned deadline and compatible plan before writing anything',async()=>{

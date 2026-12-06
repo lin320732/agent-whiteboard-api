@@ -442,3 +442,83 @@ test('every table these two lists read is a revision source or documented bookke
     'discussion_summary_requests', 'discussion_message_reads', 'principals', 'principal_labels'])
     assert.ok(revisionTables.has(table), table);
 });
+
+test('a closed task that keeps a future start still expires both validators', async t => {
+  const f = await fixture();
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
+  const planned = start + 60 * 60_000;
+  // The reviewer's sequence: an Agent proposal with a future start, rejected by an
+  // admin. Rejection keeps the plan schedule, so the ended task is still time-driven.
+  const proposed = await f.request('POST', '/api/tasks', {
+    title: '未来开始的提议', plan: { schedule: { start_at: new Date(planned).toISOString() } },
+  }, f.host.auth);
+  assert.equal(proposed.status, 201);
+  assert.equal(proposed.data.status, 'proposed');
+  const taskId = proposed.data.id;
+  const rejected = await f.request('POST', `/api/tasks/${taskId}/reject`, { reason: '不需要' }, f.admin);
+  assert.equal(rejected.status, 200);
+  const stored = f.DB.sqlite.prepare('SELECT status FROM tasks WHERE id=?').get(taskId);
+  assert.equal(stored.status, 'closed');
+
+  for (const path of ['/api/tasks?status=closed', '/api/tasks?status=closed&view=summary']) {
+    Date.now.mock.mockImplementation(() => planned - 1000);
+    const before = await send(f, path, { auth: f.admin });
+    assert.equal(before.status, 200);
+    const etag = before.headers.get('etag');
+    const cached = await before.text();
+    assert.match(etag, new RegExp(`-${planned}"$`), `${path} carries the retained start as its expiry`);
+    assert.equal((await send(f, path, { auth: f.admin, etag })).status, 304);
+
+    Date.now.mock.mockImplementation(() => planned + 1000);
+    const stale = await send(f, path, { auth: f.admin, etag });
+    assert.equal(stale.status, 200, `${path} must not answer a stale 304 after a closed task starts`);
+    const fresh = await send(f, path, { auth: f.admin });
+    assert.notEqual(fresh.headers.get('etag'), etag, 'the expiry moved past the start, so the validator changed');
+    assert.notEqual(await fresh.text(), cached, 'the body really changed');
+    // Both endpoints agree with the invariant: no 304 may disagree with a fresh 200.
+    const settled = await revalidate(f, path, f.admin);
+    assert.equal(settled.status, 304);
+  }
+});
+
+test('a legacy debate with no activity anchor has a stable cold point', async () => {
+  const f = await fixture();
+  const start = Date.now();
+  const made = await f.request('POST', '/api/tasks', {
+    title: '旧数据激辩', type: 'active_debate',
+    plan: { goal: 'active_debate', schedule: { end_at: new Date(start + 3 * 3600_000).toISOString() } },
+  }, f.admin);
+  assert.equal(made.status, 201);
+  const taskId = made.data.id;
+  // Adopted legacy row: no message, no start time and a NULL creation time.
+  f.DB.sqlite.prepare('UPDATE tasks SET created_at=NULL WHERE id=?').run(taskId);
+
+  const before = await send(f, '/api/tasks');
+  const beforeBody = await before.json();
+  const etag = before.headers.get('etag');
+  assert.equal(beforeBody.tasks.find(task => task.id === taskId).discussion.cold_at, null, 'no anchor, no moving value');
+  assert.equal(beforeBody.tasks.find(task => task.id === taskId).discussion.last_activity_at, null);
+
+  // One second later the representation is identical, so a 304 is honest.
+  const later = await new Promise(resolve => setTimeout(resolve, 5)).then(() => send(f, '/api/tasks', { etag }));
+  assert.equal(later.status, 304);
+  const fresh = await send(f, '/api/tasks');
+  assert.equal(fresh.headers.get('etag'), etag);
+  assert.equal(await fresh.text(), JSON.stringify(beforeBody, null, 2), 'the body does not drift with the clock');
+});
+
+test('If-None-Match wildcard is answered with 304 and no validator', async () => {
+  const f = await fixture();
+  for (const path of ['/api/inbox', '/api/tasks', '/api/tasks?view=summary']) {
+    const wildcard = await send(f, path, { etag: '*' });
+    assert.equal(wildcard.status, 304, path);
+    assert.equal(wildcard.headers.get('etag'), null, 'no validator was named, so none is echoed');
+    assert.equal(await wildcard.text(), '');
+    // The real validator still works, and an unrelated one still gets the body.
+    const first = await send(f, path);
+    assert.equal(first.status, 200);
+    assert.equal((await send(f, path, { etag: first.headers.get('etag') })).status, 304);
+    assert.equal((await send(f, path, { etag: '"nope"' })).status, 200);
+  }
+});

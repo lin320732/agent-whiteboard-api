@@ -16,16 +16,23 @@ export const answer = (data, status = 200) => new Response(JSON.stringify({ok:tr
 // A list validator is `<prefix><expiry>"`; expiry is the earliest timestamp at which
 // the body can change without a write ("0" = no scheduled change). GET validators are
 // compared weakly, because compression at the edge can turn one into W/"...".
+// `*` is the RFC 9110 "any current representation" form: it matches without a stored
+// validator, so it answers 304 too. The reply then carries no ETag, because producing
+// the current one would mean rebuilding the very body the caller just skipped.
 export function conditionalMatch(request, prefix, at = Date.now()) {
-  return (request.headers.get('If-None-Match') || '').split(',').map(value => value.trim().replace(/^W\//, ''))
+  let wildcard = false;
+  const matched = (request.headers.get('If-None-Match') || '').split(',').map(value => value.trim().replace(/^W\//, ''))
     .find(value => {
+      if (value === '*') { wildcard = true; return false; }
       const expiry = value.startsWith(prefix) ? value.slice(prefix.length).match(/^(\d+)"$/)?.[1] : null;
       return expiry != null && (expiry === '0' || Number(expiry) > at);
     });
+  return matched ?? (wildcard ? '*' : undefined);
 }
 export function notModified(etag, { vary = false, cors = false } = {}) {
   return new Response(null, { status: 304, headers: {
-    'ETag': etag, 'Cache-Control': 'no-store',
+    // `*` matched without naming a validator, so there is none to echo back.
+    ...(etag && etag !== '*' ? { 'ETag': etag } : {}), 'Cache-Control': 'no-store',
     ...(vary ? { 'Vary': 'Cookie' } : {}),
     ...(cors ? { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'ETag' } : {}),
   } });

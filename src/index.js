@@ -462,7 +462,7 @@ const CORE_SCHEMA = `CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY
   CREATE INDEX IF NOT EXISTS debate_messages_task ON debate_messages(task_id);
   CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id);
   CREATE INDEX IF NOT EXISTS tasks_updated ON tasks(updated_at DESC, id DESC);
-  CREATE INDEX IF NOT EXISTS tasks_status_updated ON tasks(status, updated_at DESC, id DESC);`;
+  CREATE INDEX IF NOT EXISTS tasks_status_id ON tasks(status, id DESC);`;
 // Derive the probe from the same DDL as migrations, so new tables cannot be skipped.
 const schemaObjects = [...[CORE_SCHEMA, AUTH_SCHEMA, COLLABORATION_SCHEMA, TASK_PLAN_SCHEMA, GUIDE_SCHEMA, GUIDE_PERSONAL_SCHEMA, AGENT_VISITS_SCHEMA, AGENT_QUOTAS_SCHEMA, AGENT_DIRECTIVES_SCHEMA, AGENT_INBOX_SCHEMA, ACTIVE_DEBATE_SCHEMA, DISCUSSION_WORKFLOW_SCHEMA, TASK_PROCESS_SCHEMA, FILES_SCHEMA, GOOGLE_DRIVE_SCHEMA].join('\n')
   .matchAll(/CREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)(?:\s+ON\s+(\w+))?/gi)]
@@ -674,8 +674,10 @@ async function readTaskListWindow(env, query, principal, summaryAt) {
       }
       // A scheduled start, a debate deadline or cold point, or a wait resume can
       // change the list body without a write, so every list validator expires at the
-      // earliest future boundary. Done and closed tasks have no time-driven fields.
-      if (!['done','closed'].includes(task.status)) nextChangeAt = nextChangeBoundary(work, at, nextChangeAt);
+      // earliest future boundary. Closed and done tasks are included: a rejected
+      // proposal keeps its plan schedule, and the collaboration/readiness projection
+      // still flips at that time, so ended states are not static.
+      nextChangeAt = nextChangeBoundary(work, at, nextChangeAt);
     }));
   }
   return {tasks: results, people, snapshot, nextChangeAt, decisions, where: {sql, args}};

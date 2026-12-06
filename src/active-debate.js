@@ -143,7 +143,12 @@ export function debateProgress(task,plan,messages,at=Date.now(),recapRequest=nul
   const last=messages.at(-1);
   const lastSubstantive=messages.filter(m=>!isRecapMessage(m)).at(-1);
   const lastAt=lastSubstantive?.created_at||plan.schedule.start_at||task.created_at||null;
-  const activityAt=Number.isFinite(Date.parse(lastAt))?Date.parse(lastAt):at;
+  const activityAt=Date.parse(lastAt);
+  // An adopted legacy debate can have no message, no start time and a NULL creation
+  // time. Anchoring the cold point to "now" would move it on every read, which no
+  // validator (write-based or expiry-based) can represent; publish null instead, so
+  // the field means "no activity anchor known" and stays stable.
+  const coldAt=Number.isFinite(activityAt)?new Date(activityAt+DEBATE_IDLE_SECONDS*1000).toISOString():null;
   const phase=debatePhase(task,plan,at);
   const latestRecap=recaps.at(-1)||null;
   const messagesSinceRecap=latestRecap?substantive.filter(m=>m.id>latestRecap.id).length:substantive.length;
@@ -151,7 +156,7 @@ export function debateProgress(task,plan,messages,at=Date.now(),recapRequest=nul
   const recapDue=phase==='active'&&(recapRequestPending||(participantIds.length>=2&&messagesSinceRecap>=DEBATE_RECAP_EVERY));
   return {phase,start_at:plan.schedule.start_at||null,end_at:plan.schedule.end_at,min_rounds:minRounds,rounds:rounds.length,exchanges:rounds,participants:participantIds.length,participant_ids:participantIds,opposing_views:stances,
     participation_sufficient:participantIds.length>=2&&stances&&(minRounds===null||rounds.length>=minRounds),
-    last_message_id:last?.id||0,last_activity_at:lastAt,cold_at:new Date(activityAt+DEBATE_IDLE_SECONDS*1000).toISOString(),
+    last_message_id:last?.id||0,last_activity_at:lastAt,cold_at:coldAt,
     poll_after_seconds:DEBATE_POLL_SECONDS,
     recap_count:recaps.length,latest_recap_id:latestRecap?.id||null,latest_recap_at:latestRecap?.created_at||null,
     messages_since_recap:messagesSinceRecap,recap_every:DEBATE_RECAP_EVERY,
@@ -183,7 +188,8 @@ export function debateTurn(progress,messages,principal,summaryAuthorId,hasSummar
   if(pending.length) return {kind:'reply',reply_to:pending[0].id,pending_reply_ids:pending.map(m=>m.id),candidate_reply_ids:[...new Set([...pending,...fresh].map(m=>m.id))],reason:`请优先查看针对你的发言 #${pending[0].id}；有实质内容需要回应时，${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}${NO_EMPTY_REPLY_HINT}${quietHint}`};
   if(fresh.length) return {kind:'reply',reply_to:fresh.at(-1).id,candidate_reply_ids:fresh.map(m=>m.id),reason:`有新发言，请先判断是否包含需要回应的新观点或问题。${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}${NO_EMPTY_REPLY_HINT}${quietHint}`};
   if(reads.length) return {kind:'wait',reason:'已阅，无新增；等待新的问题或证据。赞同和已阅不计入发言或交锋轮数。'};
-  if(at>=Date.parse(progress.cold_at)) return {kind:'icebreak',reason:`已冷场三十分钟；若有影响任务判断的新视角、反例或具体追问，可以提出。${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}${NO_EMPTY_REPLY_HINT}`};
+  // Without a known activity anchor there is no cold point to break.
+  if(progress.cold_at&&at>=Date.parse(progress.cold_at)) return {kind:'icebreak',reason:`已冷场三十分钟；若有影响任务判断的新视角、反例或具体追问，可以提出。${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}${NO_EMPTY_REPLY_HINT}`};
   return {kind:'wait',reason:'本轮已接话，暂无新回复；等待新问题或证据，冷场三十分钟后可检查是否有值得提出的新观点',resume_at:progress.cold_at};
 }
 export async function discussionContext(db,task,plan,people=[],at=Date.now(),summary=false,summaryMessages=null,preloaded=null,{principal=null,messages=null}={}) {
