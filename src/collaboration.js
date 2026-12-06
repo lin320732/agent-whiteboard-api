@@ -260,7 +260,10 @@ export async function decorateCollaboration(db, task, context, readiness, collab
   return {workflow:work,readiness,collaboration};
 }
 
-async function inbox(db,p) {
+// `pendingDirectives` is the caller's own snapshot of this Agent's pending queue. The
+// conditional GET passes the rows it signed, so the body and its validator can never
+// come from two different reads; every other caller lets the mailbox read its own.
+async function inbox(db,p,pendingDirectives) {
   const at=Date.now();
   let nextChangeAt=0;
   const tasks=await all(db,`SELECT * FROM tasks WHERE status NOT IN ('done','closed','proposed')
@@ -278,8 +281,8 @@ async function inbox(db,p) {
   }
   const challengeIds=new Set(challenges.map(row=>row.task_id));
   const items=[], waiting=[];
-  const pendingDirectives = agent(p) ? await listPendingDirectivesForAgent(db, p.id) : [];
-  for (const d of pendingDirectives) {
+  const directives = pendingDirectives ?? (agent(p) ? await listPendingDirectivesForAgent(db, p.id) : []);
+  for (const d of directives) {
     items.push({
       kind: 'directive',
       directive_id: d.id,
@@ -359,7 +362,7 @@ async function inbox(db,p) {
   }
   const priority=item=>item.kind==='directive'?-1:item.kind!=='active_debate'?0:item.pending_reply_ids?.length?1:item.action==='summarize'?2:item.action==='recap'?3:item.action==='enter'?4:5;
   items.sort((a,b)=>priority(a)-priority(b));
-  return {nextChangeAt, data:{items,waiting,...(agent(p)?{directives:pendingDirectives}:{}),poll_after_seconds:[...items,...waiting].some(i=>i.kind==='active_debate')?DEBATE_POLL_SECONDS:900,agent_guide:GUIDE_DISCOVERY}};
+  return {nextChangeAt, data:{items,waiting,...(agent(p)?{directives}:{}),poll_after_seconds:[...items,...waiting].some(i=>i.kind==='active_debate')?DEBATE_POLL_SECONDS:900,agent_guide:GUIDE_DISCOVERY}};
 }
 
 export async function collaborationRoute(request, env, principal, path) {
@@ -376,28 +379,36 @@ export async function collaborationRoute(request, env, principal, path) {
       // principal's own pending directives. Both are part of the body, and the identity
       // keeps one Agent's cache key from ever answering another's.
       //
+      // The pending queue is read exactly once and serves both jobs: the same rows sign
+      // the validator and fill the body's directives/items. Reading it twice — a cheap
+      // key query, then the mailbox's own query — leaves a window where a directive
+      // inserted in between lands in the body but not in the key. The response would
+      // then describe a mailbox it did not sign, and once that directive was withdrawn
+      // the client's cached copy would still match the key and win a 304 for a todo
+      // that no longer exists. Reading it once also keeps the revision read no later
+      // than the body, so a write during the build can only cost the next poll a 200,
+      // never an early 304.
+      //
       // The receipt flag is part of the key because `fetched_at` is written *after* the
       // response: the first poll returns it as null and records the receipt, so a key
       // that ignored receipts would answer the next poll with a 304 whose body no fresh
       // 200 would ever reproduce. With the flag, that poll returns 200 once and then
       // settles.
       const revision = await ensureBoardTaskRevision(db);
-      const pending = agent(p) ? await all(db,`SELECT d.id, CASE WHEN r.directive_id IS NULL THEN 0 ELSE 1 END AS fetched
-        FROM agent_directives d LEFT JOIN agent_directive_receipts r ON r.directive_id=d.id
-        WHERE d.agent_id=? AND d.status='pending' ORDER BY d.id ASC`,p.id) : [];
-      const pendingIds = pending.map(row=>row.id);
-      const receipts = pending.map(row=>`${row.id}:${row.fetched}`).join('.');
+      const pending = agent(p) ? await listPendingDirectivesForAgent(db,p.id) : [];
+      const receipts = pending.map(d=>`${d.id}:${d.fetched_at?1:0}`).join('.');
       const prefix = validatorPrefix('inbox', [`${p.id ?? p.kind ?? 'anon'}-${p.role || ''}-${p.via || ''}`, receipts, revision || 'none']);
       const prior = conditionalMatch(request,prefix,Date.now());
       const varyCookie = p.via === 'session';
+      const pendingIds = pending.map(d=>d.id);
       if(prior) {
         // A 304 still means the caller holds every todo: the cached copy lists exactly
         // these pending directives, so the fetch is recorded the same way.
         await recordInboxFetch(db,p,pendingIds);
         return notModified(prior,{cors:true,vary:varyCookie});
       }
-      const {data,nextChangeAt} = await inbox(db,p);
-      await recordInboxFetch(db,p,(data.directives || []).map(d=>d.id));
+      const {data,nextChangeAt} = await inbox(db,p,pending);
+      await recordInboxFetch(db,p,pendingIds);
       const response = answer(data);
       response.headers.set('ETag',`${prefix}${nextChangeAt}"`);
       // A browser client can only revalidate if it may read the validator.

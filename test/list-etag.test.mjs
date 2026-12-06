@@ -18,6 +18,28 @@ function traced(f) {
   f.DB.prepare = sql => { statements.push(sql); return prepare(sql); };
   return { statements, restore: () => { f.DB.prepare = prepare; } };
 }
+// Run `insert` exactly inside a read window: the hook fires right after the first
+// statement whose SQL matches, so a test can land a write between the queue read and
+// the rest of the response. `bind` returns the same statement object, so wrapping the
+// executor is enough to reach the Worker's own call.
+function duringNextRead(f, pattern, insert) {
+  const prepare = f.DB.prepare;
+  let fired = false;
+  f.DB.prepare = sql => {
+    const statement = prepare(sql);
+    if (!pattern.test(sql)) return statement;
+    for (const method of ['all', 'first']) {
+      const original = statement[method];
+      statement[method] = function (...args) {
+        const result = original.apply(this, args);
+        const land = value => { if (!fired) { fired = true; insert(); } return value; };
+        return result && typeof result.then === 'function' ? result.then(land) : land(result);
+      };
+    }
+    return statement;
+  };
+  return { restore: () => { f.DB.prepare = prepare; }, fired: () => fired };
+}
 const INBOX_SCAN = /SELECT \* FROM tasks WHERE status NOT IN/;
 const listAgents = async f => (await f.request('GET', '/api/admin/agents', undefined, f.admin)).data.accounts;
 const lastInboxAt = async (f, id) => (await listAgents(f)).find(a => a.id === id).last_inbox_at;
@@ -357,6 +379,74 @@ test('a receipt written after the response never turns into a stale 304', async 
   assert.equal(settled.current.directives[0].fetched_at, currentBody.directives[0].fetched_at);
 });
 
+// The key and the body must come from one read of the pending queue. Two reads leave a
+// window where a directive lands in the body but not in the key; the response then
+// describes a mailbox it did not sign, and once that directive is withdrawn the cached
+// copy still matches the key and keeps a todo that no longer exists alive.
+test('a directive arriving inside the read window is never signed by an older key', async () => {
+  const f = await fixture();
+  const author = f.DB.sqlite.prepare("SELECT id FROM principals WHERE role='admin' AND kind='human'").get().id;
+  const seeded = await f.request('POST', `/api/admin/agents/${f.host.id}/directives`, { content: '先处理这条留言' }, f.admin);
+  const seededId = seeded.data.directive.id;
+  // Two polls: the first records the receipt, so the validator carries `seeded:1` from
+  // then on and a receipt flag cannot explain a later change.
+  assert.equal((await send(f, '/api/inbox')).status, 200);
+  const settled = await send(f, '/api/inbox');
+  const settledBody = await settled.json();
+  const settledEtag = settled.headers.get('etag');
+  assert.ok(settledBody.directives[0].fetched_at);
+  assert.equal((await send(f, '/api/inbox', { etag: settledEtag })).status, 304);
+
+  // The admin's next directive lands after the queue the validator was built from and
+  // before the body is written.
+  let late = null;
+  const hook = duringNextRead(f, /FROM agent_directives d[\s\S]*status\s*=\s*'pending'/, () => {
+    late = Number(f.DB.sqlite.prepare(`INSERT INTO agent_directives (agent_id,author_id,content,status,result,links,created_at)
+      VALUES (?,?,'窗口内到达的留言','pending','','',?)`).run(f.host.id, author, new Date().toISOString()).lastInsertRowid);
+  });
+  const window = await send(f, '/api/inbox');
+  hook.restore();
+  assert.equal(hook.fired(), true, 'the write really landed inside the read window');
+  assert.ok(late, 'the late directive exists');
+  assert.equal(window.status, 200);
+  const windowBody = await window.json();
+  const windowEtag = window.headers.get('etag');
+  assert.deepEqual(windowBody.directives.map(d => d.id), [seededId],
+    'the body lists exactly the directives its validator signed');
+
+  // Withdrawn before the next poll: the cached copy is still current only because it
+  // never received the late directive.
+  assert.equal((await f.request('DELETE', `/api/admin/agents/${f.host.id}/directives/${late}`, undefined, f.admin)).status, 200);
+  const revalidated = await send(f, '/api/inbox', { etag: windowEtag });
+  const fresh = await send(f, '/api/inbox');
+  assert.equal(fresh.status, 200);
+  const freshBody = await fresh.json();
+  assert.deepEqual(freshBody.directives.map(d => d.id), [seededId]);
+  assert.equal(revalidated.status, 304, 'the signed body is still the current one, so the poll settles');
+  assert.deepEqual(windowBody, freshBody, 'a 304 must return the same mailbox a fresh 200 does');
+});
+
+test('a withdrawn directive is never promised by a 304', async () => {
+  const f = await fixture();
+  const created = await f.request('POST', `/api/admin/agents/${f.host.id}/directives`, { content: '会被撤回的留言' }, f.admin);
+  const id = created.data.directive.id;
+  // Deliver it, then poll again so the recorded receipt is part of the validator.
+  assert.deepEqual((await (await send(f, '/api/inbox')).json()).directives.map(d => d.id), [id]);
+  const cached = await send(f, '/api/inbox');
+  const etag = cached.headers.get('etag');
+  assert.deepEqual((await cached.json()).directives.map(d => d.id), [id]);
+  assert.equal((await send(f, '/api/inbox', { etag })).status, 304);
+
+  // The admin withdraws it. A 304 would keep a todo alive that the board no longer has.
+  assert.equal((await f.request('DELETE', `/api/admin/agents/${f.host.id}/directives/${id}`, undefined, f.admin)).status, 200);
+  const revalidated = await send(f, '/api/inbox', { etag });
+  assert.equal(revalidated.status, 200);
+  const body = await revalidated.json();
+  assert.deepEqual(body.directives, []);
+  assert.deepEqual(body.items.filter(item => item.kind === 'directive'), []);
+  assert.equal((await send(f, '/api/inbox', { etag: revalidated.headers.get('etag') })).status, 304);
+});
+
 test('a database created before a revision source was added installs the missing trigger', async () => {
   const f = await fixture();
   const trigger = 'board_revision_work_activity_insert';
@@ -441,6 +531,17 @@ test('every table these two lists read is a revision source or documented bookke
     'work_outcomes', 'work_deliveries', 'work_reviews', 'debate_messages', 'discussion_controls',
     'discussion_summary_requests', 'discussion_message_reads', 'principals', 'principal_labels'])
     assert.ok(revisionTables.has(table), table);
+  // Fetch bookkeeping stays out of the global revision source: every poll writes a
+  // receipt and the visit row, so a trigger there would retire every Agent's mailbox
+  // and every task list on every poll. The receipt flag is in the per-Agent key instead.
+  for (const table of ['agent_directive_receipts', 'agent_inbox_state', 'agent_visits'])
+    assert.equal(revisionTables.has(table), false, `${table} must not be a revision source`);
+  const revision = () => f.DB.sqlite.prepare('SELECT revision FROM board_task_revision WHERE id=1').get().revision;
+  const listEtag = (await send(f, '/api/tasks')).headers.get('etag');
+  const before = revision();
+  assert.equal((await send(f, '/api/inbox')).status, 200, 'the poll records a receipt for the pending directive');
+  assert.equal(revision(), before, 'a poll writes fetch bookkeeping, not a board revision');
+  assert.equal((await send(f, '/api/tasks', { etag: listEtag })).status, 304, 'a poll must not retire the list validator');
 });
 
 test('a closed task that keeps a future start still expires both validators', async t => {

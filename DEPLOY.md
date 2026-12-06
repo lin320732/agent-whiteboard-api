@@ -2,7 +2,7 @@
 
 ## 任务列表索引与 ETag（task/27，**未发布**）
 
-- 分支 `task/27` 上完成，**没有合并、没有部署、没有跑任何线上迁移**。下列内容是本任务的升级入口和顺序，发布时按此执行。
+- 分支 `task/27` 上完成，收尾修复在 `task/29`（从 `cafd6d4` 续做，未改写 `task/27`）；**没有合并、没有部署、没有跑任何线上迁移**。下列内容是本任务的升级入口和顺序，发布时按此执行。
 - **迁移顺序：`0030` → `0031` → `0032`**。
   - `0030-task-indexes.sql`：建 `tasks_updated(updated_at DESC, id DESC)` 与 `tasks_status_id(status, id DESC)`，并 `DROP INDEX IF EXISTS tasks_status_updated`。
   - `0031-board-revision-work-activity.sql`：给 `work_activity`、`task_recurrences`、`work_subtask_events` 补 9 个看板版本触发器（Worker 冷启动也会装，迁移只是把 D1 账本写清楚）。
@@ -11,6 +11,32 @@
 - 校验值行为变化：任务列表与 inbox 的 ETag 前缀升级为 `v2`（`VALIDATOR_VERSION`，集中在 `src/collaboration.js`）。升级后，任何客户端持有的旧 `v1` 校验值都会失效并**多拿一次 200**（含正文），随后恢复正常 304。这是有意为之：旧标签按“到期点 0 = 永久有效”签发，无法在修正时间语义后继续信任。以后改校验值语义时只改这一个常量。
 - 跨域契约：`GET /api/tasks`（含 `view=summary`）的 200 与 304 现在都带 `Access-Control-Allow-Origin: *`，200 还通过 `Access-Control-Expose-Headers: ETag` 让浏览器读到校验值，与 inbox 一致；session 读仍带 `Vary: Cookie`。生产管理台是同源代理，此改动只是保持接口已声明的跨域读取契约，不是修复线上故障。
 - 本地验证：`npm test` 全通过（数量见任务交付说明），读数均为本地 SQLite 插桩/`EXPLAIN`，不是生产 D1 计费行数。
+- 收尾修复（inbox 校验值与正文来自两次读取的窄窗竞态）：此前先用一条轻量查询算键，再让 mailbox 自己重读一次 pending 留言填正文。两条读取之间插入的留言会出现在正文却不在键里；等它被撤回后，客户端缓存的副本仍与键匹配，于是拿到 304 并继续保留一条已不存在的待办。现在 pending 只读一次：同一份快照既算 `id:fetched` 键，也填 `directives` 与 `kind="directive"` 待办；`revision` 在正文之前读取，所以构建期间的任何写入最多让下一次轮询多拿一次 200，不会提前 304。回归见 `test/list-etag.test.mjs`：「a directive arriving inside the read window…」在旧代码上失败（正文 `[1,2]`、键 `[1]`）、新代码通过；「a withdrawn directive…」与取信收据稳定用例保留；分类守卫新增「取信不写 revision、不废任务列表 304」断言。
+- `inbox` / `/api/tasks?view=summary` / `/api/tasks`（full）的字段来源与派生规则见下表。改这些字段前先确认它属于 revision 源、每 Agent 键还是时间边界，否则 304 会与真实正文不一致。
+
+### 列表与 mailbox 字段 → 来源表 / 派生规则（task/27）
+
+| 响应与字段 | 来源表 | 派生 / 校验值规则 |
+| --- | --- | --- |
+| inbox 键：身份 | `principals`（鉴权结果） | `<id>-<role>-<via>`；同一 Agent 的会话与 Bearer 不共享 304 |
+| inbox 键：`revision` | `board_task_revision`（单行） | 在正文读取之前读取；构建期间的写入只会让下一次多 200 |
+| inbox 键：pending 集合与 `fetched` | `agent_directives`（`status='pending'`）+ `agent_directive_receipts.fetched_at` | **与正文同一次读取**，拼成 `id:fetched`。收据在响应后写入，所以首次取信必为 200，随后稳定 304 |
+| inbox `directives[]`、`items[].kind="directive"` | 同上一次读取 | 不重读；正文与键描述同一份快照 |
+| inbox `items[]`、`waiting[]` | `tasks`、`task_plans`、`task_workflows`、`challenges`、`supplements`、`debate_messages`、`active_debate_messages`、`events`、`work_outcomes`、`work_deliveries`、`work_issues`、`work_subtasks`、`work_reviews`、`discussion_controls`、`discussion_summary_requests`、`discussion_message_reads`、`discussion_reactions`、`discussion_reply_targets`、`task_processes`、`work_issue_flow`、`work_issue_responses`、`work_scoped_reviews`、`work_activity`、`task_recurrences`、`work_subtask_events`、`principals`、`principal_labels` | 每张表都有 `board_revision_*` 触发器（共 81 个）；新增读取表必须同时进 `src/task-board-revision.js`，`test/list-etag.test.mjs` 的分类守卫会拦住漏登记 |
+| inbox `poll_after_seconds` | 派生 | 待办里出现 `active_debate` 时 300 秒，否则 900 秒 |
+| inbox `agent_guide` | 常量 `GUIDE_DISCOVERY` | 不读表 |
+| summary `tasks[]`、`total`、`has_more`、`next_offset` | `tasks` 的 `TASK_COLUMNS` + 上表各表 | 一次 `db.batch` 原子快照，`board_task_revision` 也在同一批；标签 revision 取自该快照，所以键与正文一致 |
+| summary `result.outcome_count`、`outcome_preview` | `work_outcomes` | 计数与最新一条 `summary` 截断：summary 视图 80 字符（`PREVIEW_CHARS`，超出加 `…`），full 的 `outcome_preview.summary` 400 字符；都不是全文 |
+| summary `decisions[]` | `work_issues`（`state='disputed'`） | 仅管理员、仅未结束任务；`decisions` 因此按身份入键 |
+| full `tasks[]` | `tasks` 全行 + 每任务 `loadTaskContext` | 标签 revision 在正文之前读取；正文更新时下一次轮询 200，不会提前 304 |
+| 过期点（ETag 尾部） | 派生 `nextChangeBoundary` | `plan.schedule.start_at/end_at`、`discussion.start_at/end_at/cold_at`、`work.resume_at`、子任务 `resume_at/due_at` 中最早的未来时刻；没有则 `0` |
+| 审计后**不**计入时间边界 | — | 子任务 `ack_overdue`、取信超时提醒、Agent 配额窗口（在 `/api/agent/quota`）、`deadline`（存储字符串，不是时间派生状态） |
+| `work_activity` | 表本身 | `recap_requested_at` 只写在这里，inbox 的 `next_action=recap` 与列表的 `discussion.recap_requested_at` 都读它，所以 0031 让它成为 revision 源 |
+
+**为什么两张留言表不放进全局 revision 源**：
+
+- `agent_directive_receipts`：每次取信（200 或 304）都会写一行。加触发器等于每次轮询都改全局 revision，所有 Agent 的 inbox 与所有任务列表的 ETag 立刻作废，304 全部变成 200，下一轮又会写，形成长期 200。收据状态只放进该 Agent 的键。
+- `agent_directives`：只影响某一个 Agent 的 mailbox 正文。放进全局源会让一个 Agent 的新建或回达把所有人的校验值作废，破坏「另一个 Agent 的留言不影响我的 304」。pending 留言的 `content`/`created_at` 没有修改入口（只有新建、完成、撤回），`author_name`/`agent_name` 来自 `principals`/`principal_labels`（本身是 revision 源），所以「pending 集合 + fetched 标记」的每 Agent 键已覆盖正文变化。**若将来增加「编辑待处理留言正文」的入口，必须同时把该表加入 revision 源（或把正文纳入键）**，否则会产生过期 304。
 
 ## D1 巡检重复读取与已阅查询优化（2026-11-26，上海时间；已发布）
 
