@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Poll the Whiteboard guide, personal inbox and task pool; report quota separately."""
+"""Poll the Whiteboard guide, personal inbox and task pool; report quota separately.
+
+`poll` revalidates all three reads with a stored ETag, so an unchanged mailbox
+answers 304 instead of being rebuilt. A 304 is still a fetch: the API records
+the inbox receipt for it, so the cached body must be handled exactly like a
+fresh one.
+"""
 
 import argparse
 from contextlib import contextmanager
@@ -18,6 +24,7 @@ from uuid import uuid4
 
 
 API_ORIGIN = "https://agent-whiteboard-api.penzibdc.workers.dev"
+TASK_POOL = "/api/tasks?needs=agent"
 CHANNELS = ("none", "manual", "api")
 
 
@@ -84,6 +91,44 @@ def save_state(path, data):
             temporary.unlink(missing_ok=True)
 
 
+def load_cache(path, identity):
+    # The token identity is stored with the body: a state directory reused after
+    # switching accounts must never answer with the previous account's mailbox.
+    saved = load_state(path)
+    if not isinstance(saved, dict) or saved.get("identity") != identity:
+        return None
+    if not isinstance(saved.get("etag"), str) or not isinstance(saved.get("body"), dict):
+        return None
+    return saved
+
+
+def save_cache(path, identity, etag, body):
+    save_state(path, {"identity": identity, "etag": etag or "", "body": body, "saved_at": iso_time(datetime.now(timezone.utc))})
+
+
+def conditional_get(request, route, validate, cache_path=None, identity=None):
+    """GET with If-None-Match; on 304 return the stored body, else (body, cached)."""
+    if cache_path is None:
+        status, _, data = request(route)
+        if status != 200:
+            raise ValueError(f"{route}: HTTP {status}")
+        return validate(data), False
+    with lock_state(cache_path):
+        saved = load_cache(cache_path, identity)
+        status, etag, data = request(route, etag=saved["etag"] if saved and saved["etag"] else None)
+        if status == 304:
+            # Without a body this token previously received, a 304 would silently
+            # turn into an empty poll. Fail instead of hiding the todos.
+            if saved is None:
+                raise ValueError(f"{route}: 收到 304 但本地没有该令牌可用的缓存正文，请检查状态目录")
+            return saved["body"], True
+        if status != 200:
+            raise ValueError(f"{route}: HTTP {status}")
+        body = validate(data)
+        save_cache(cache_path, identity, etag, body)
+        return body, False
+
+
 def guide_check(request, path, show_guide=False):
     with lock_state(path):
         saved = load_state(path) or {}
@@ -108,34 +153,47 @@ def guide_check(request, path, show_guide=False):
         return result
 
 
-def read_inbox(request):
-    status, _, data = request("/api/inbox")
-    if status != 200 or not isinstance(data, dict) or data.get("ok") is not True or not all(
+def inbox_body(data):
+    if not isinstance(data, dict) or data.get("ok") is not True or not all(
         isinstance(data.get(key), list) for key in ("items", "waiting", "directives")
     ):
         raise ValueError("/api/inbox 响应无效，未完成取信")
     return data
 
 
-def poll_once(request, path, show_guide=False):
-    result = {}
+def task_pool_body(data):
+    if not isinstance(data, dict) or data.get("ok") is not True or not isinstance(data.get("tasks"), list):
+        raise ValueError("任务池响应无效")
+    return data
+
+
+def read_inbox(request, cache_path=None, identity=None):
+    """Return (inbox body, served from cache). A 304 body is a real fetch."""
+    return conditional_get(request, "/api/inbox", inbox_body, cache_path, identity)
+
+
+def read_task_pool(request, cache_path=None, identity=None):
+    body, cached = conditional_get(request, TASK_POOL, task_pool_body, cache_path, identity)
+    return body["tasks"], cached
+
+
+def poll_once(request, path, show_guide=False, identity=None):
+    result, cached = {}, {}
     step = "/api/agent-guide"
     try:
         result["guide"] = guide_check(request, path, show_guide)
         step = "/api/inbox"
         # Inbox is live data. Even a guide 304 or an empty task pool must not
-        # skip it, and no directive is completed merely by retrieving it.
-        result["inbox"] = read_inbox(request)
-        step = "/api/tasks?needs=agent"
-        status, _, tasks = request(step)
-        if status != 200 or not isinstance(tasks, dict) or tasks.get("ok") is not True or not isinstance(tasks.get("tasks"), list):
-            raise ValueError("任务池响应无效")
-        result["tasks"] = tasks["tasks"]
+        # skip it, no directive is completed merely by retrieving it, and a
+        # 304 body lists exactly the todos the server just recorded as fetched.
+        result["inbox"], cached["inbox"] = read_inbox(request, path.with_name("inbox.json"), identity)
+        step = TASK_POOL
+        result["tasks"], cached["tasks"] = read_task_pool(request, path.with_name("tasks.json"), identity)
     except (ApiError, OSError, ValueError, KeyError) as err:
         # Forward an already fetched inbox even if the task pool fails, so a
         # lower-priority failure cannot hide the administrator's directives.
-        raise PollError(step, err, result) from err
-    return {"ok": True, **result}
+        raise PollError(step, err, {**result, "cached": cached}) from err
+    return {"ok": True, **result, "cached": cached}
 
 
 def parse_time(text):
@@ -288,9 +346,11 @@ def main():
         if args.command == "guide":
             result = guide_check(request, state_dir / "guide.json", args.show_guide)
         elif args.command == "poll":
-            result = poll_once(request, state_dir / "guide.json", args.show_guide)
+            result = poll_once(request, state_dir / "guide.json", args.show_guide, identity=identity)
         elif args.command == "inbox":
-            result = read_inbox(request)
+            # A one-off live fetch: it prints the mailbox unchanged and leaves the
+            # revalidation cache to the scheduled poll.
+            result = read_inbox(request)[0]
         else:
             reading = quota_reading(json.load(sys.stdin))
             result = report_quota(request, state_dir / "quota.json", reading, datetime.now(timezone.utc))
