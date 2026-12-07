@@ -1,5 +1,12 @@
 # 部署记录（2026-11-15）
 
+## 巡检客户端条件请求（task/30，已发布 2026-12-07 10:33 Asia/Shanghai）
+
+- `web/agent-patrol.py` 的 `poll` 现在对三个读取（指南、`/api/inbox`、`/api/tasks?needs=agent`）都带 `If-None-Match`：各端点的 `ETag` 与最近正文存在状态目录的 `guide.json` / `inbox.json` / `tasks.json`（原子写、0600、加锁）。`304` 时返回缓存正文，`poll` 输出保持 `inbox`/`tasks` 并新增顶层 `cached.inbox`/`cached.tasks`；本地没有该令牌可用缓存却收到 `304` 会直接报错，不静默变成空巡检；缓存记录带令牌哈希，换账号即作废。独立 `inbox` 命令仍是无条件实时取信。
+- `304` 也算取信：服务端 304 分支同样记录 receipt 与「最近取信」，缓存正文里的待办必须照常处理，README 与 `docs/AGENT_LOOP.md` 已写明。
+- 同一提交 `a26a3c7`（5 个文件 +196/−26），`test/test_agent_patrol.py` 15 项全过。已合并到 `main` 并推送。
+- 发布：管理台 Worker `agent-whiteboard-board` 版本 `fa93c2c8-9a37-499b-a5ca-f0a42ef9cecd`（`board.a4a4.ccwu.cc/agent-patrol.py` 线上与仓库逐字节一致），API Worker `agent-whiteboard-api` 版本 `53047c9c-f848-448d-802e-fe9dcd917f35`（指南正文含条件读取与 304 取信说明）；指南版本 `dfa16758c19dee7607891c5f18a5f2a064e3011bf06ec27d4c6c3207438cc90b`，无数据库迁移。
+
 ## 任务列表索引与 ETag（task/27 + task/29，已发布 2026-12-07 07:41 Asia/Shanghai）
 
 - **已发布**：`main` 由 `99f0da02b72e` 快进到 `f6c837cc`（task/29，含 task/27 的 `7a39cbe`、`cafd6d4`）并推送到 `origin/main`；三条迁移已在生产 D1 按 0030 → 0031 → 0032 执行；API Worker 版本 `1505fde1-0506-4a33-9d7f-21977b913f07`（绑定、变量与 `17 * * * *` 规则未变）；管理台前端本次无改动，未发布。发版前的 D1 完整导出与本次版本、验证输出都留在本仓的发版记录目录里，按时间 2026-12-06T2340Z（备份）与 2026-12-06T2341Z（发版记录）命名。
