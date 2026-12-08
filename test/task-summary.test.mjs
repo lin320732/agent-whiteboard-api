@@ -45,7 +45,8 @@ test('summary database round trips stay bounded as the task count grows', async 
   assert.equal(large.stats.roundTrips, small.stats.roundTrips, 'no network rounds per task');
   assert.ok(large.stats.queries <= 24);
   assert.ok(large.stats.roundTrips <= 4);
-  assert.equal(large.stats.batches, 1);
+  // The page ids are read first, then every dependency is one batch keyed by those ids.
+  assert.equal(large.stats.batches, 2);
   const filtered = await readBoard(f, { filters: '&channelId=9999&status=review' });
   assert.deepEqual((await filtered.json()).tasks, []);
 });
@@ -195,6 +196,7 @@ test('summary reads discussion tallies without an author join or a reply-target 
   assert.equal(prepared.some(sql => /LEFT JOIN active_debate_messages/.test(sql)), false, 'no per-message author join');
   assert.equal(prepared.some(sql => /json_group_array\(r\.target_id\)/.test(sql)), false, 'no per-message reply-target subquery');
   assert.equal(prepared.some(sql => /FROM active_debate_messages\b/.test(sql)), false, 'unique speaker names need no author lookup');
+  assert.equal(prepared.some(sql => /task_id IN \(SELECT id FROM tasks/.test(sql)), false, 'no dependency re-scans the task filter');
   assert.equal(prepared.filter(sql => /SELECT task_id,message_id,target_id FROM discussion_reply_targets/.test(sql)).length, 1, 'reply targets are read once for the page');
   const tally = prepared.find(sql => /TRIM\(d\.content,\?\)<> '' AS has_content/.test(sql) || /TRIM\(d\.content,\?\)<>\s*'' AS has_content/.test(sql));
   assert.ok(tally, 'the tally projection is used');

@@ -69,17 +69,18 @@ export const DEBATE_MESSAGES_SQL='SELECT d.*,a.author_id FROM debate_messages d 
 // reply links and whether the body is non-empty. Bodies, links and per-message author
 // rows stay behind GET /api/tasks/:id/debate or the detail's ?include=discussion.
 export const DEBATE_TALLY_SQL="SELECT d.id,d.task_id,d.agent,d.role,d.stance,d.reply_to,d.created_at,TRIM(d.content,?)<>'' AS has_content FROM debate_messages d WHERE d.task_id=? ORDER BY d.id";
-export async function debateMessages(db,taskId,people=null,knownMessages=null) {
+export async function debateMessages(db,taskId,people=null,knownMessages=null,{knownTargets=null}={}) {
   // Reuse the task context's messages and people within this request. Read reply
   // targets once instead of joining principals and running a subquery per message.
+  // A batched caller can hand the page's targets in and make this a pure enrichment.
   if(knownMessages?.length===0) return [];
   const queries=[
     ...(knownMessages===null?[db.prepare(DEBATE_MESSAGES_SQL).bind(taskId)]:[]),
-    db.prepare('SELECT message_id,target_id FROM discussion_reply_targets WHERE task_id=? ORDER BY message_id,target_id').bind(taskId),
+    ...(knownTargets===null?[db.prepare('SELECT message_id,target_id FROM discussion_reply_targets WHERE task_id=? ORDER BY message_id,target_id').bind(taskId)]:[]),
     ...(people===null?[db.prepare('SELECT id,name AS actor,kind FROM principals')]:[]),
   ];
   const results=(db.batch?await db.batch(queries):await Promise.all(queries.map(s=>s.all()))).map(r=>r.results);
-  const rows=knownMessages??results.shift(),targets=results.shift();
+  const rows=knownMessages??results.shift(),targets=knownTargets??results.shift();
   people??=results.shift();
   const kinds=new Map(people.map(p=>[p.id,p.kind])),byMessage=new Map();
   for(const target of targets) {
@@ -196,7 +197,7 @@ export function debateTurn(progress,messages,principal,summaryAuthorId,hasSummar
   if(progress.cold_at&&at>=Date.parse(progress.cold_at)) return {kind:'icebreak',reason:`已冷场三十分钟；若有影响任务判断的新视角、反例或具体追问，可以提出。${DISCUSSION_WRITING_HINT}${DISCUSSION_REPLY_HINT}${NO_EMPTY_REPLY_HINT}`};
   return {kind:'wait',reason:'本轮已接话，暂无新回复；等待新问题或证据，冷场三十分钟后可检查是否有值得提出的新观点',resume_at:progress.cold_at};
 }
-export async function discussionContext(db,task,plan,people=[],at=Date.now(),summary=false,summaryMessages=null,preloaded=null,{principal=null,messages=null}={}) {
+export async function discussionContext(db,task,plan,people=[],at=Date.now(),summary=false,summaryMessages=null,preloaded=null,{principal=null,messages=null,knownTargets=null,recapRequest=undefined}={}) {
   const rows=preloaded||(await db.batch([
     db.prepare('SELECT * FROM discussion_controls WHERE task_id=?').bind(task.id),
     db.prepare('SELECT * FROM discussion_summary_requests WHERE task_id=? ORDER BY id DESC').bind(task.id),
@@ -215,9 +216,11 @@ export async function discussionContext(db,task,plan,people=[],at=Date.now(),sum
   // D1 for a summary, and the full context is still loaded for a task detail.
   messages=summary
     ? (debatePhase(task,effectivePlan,at)!=='active'?(summaryMessages===null?await debateProgressRows(db,task.id,people):canonicalDebateAuthors(summaryMessages,people)):[])
-    : await debateMessages(db,task.id,people,messages);
-  const recapRequest=summary?null:await latestRecapRequest(db,task.id);
-  const progress=debateProgress(task,effectivePlan,messages,at,recapRequest);
+    : await debateMessages(db,task.id,people,messages??summaryMessages,{knownTargets});
+  // A batched caller passes this task's latest recap request in; `undefined` keeps the
+  // single-task read.
+  const recap=summary?null:(recapRequest===undefined?await latestRecapRequest(db,task.id):recapRequest);
+  const progress=debateProgress(task,effectivePlan,messages,at,recap);
   if(progress.phase==='ended'&&['open','in_progress'].includes(task.status)) {
     if(summary) task.status='review';
     else {

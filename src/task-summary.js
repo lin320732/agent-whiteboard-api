@@ -1,6 +1,7 @@
 import { readBatch } from './collaboration.js';
 import { CONTENT_WHITESPACE } from './active-debate.js';
 import {processBundleSQL,parseProcessBundle} from './task-process.js';
+import {taskScopeIds} from './sql-scope.js';
 
 // List-view fields only. Detail stays on GET /api/tasks/:id; the list never ships
 // discussion text, result bodies, acceptance checks or source links.
@@ -75,33 +76,44 @@ const TASK_COLUMNS = 'id,channel_id,title,status,type,created_by,proposed_by,cla
 const OUTCOME_COLUMNS = `o.id,o.task_id,o.author_id,o.created_at,o.links,o.source_refs,substr(o.summary,1,${PREVIEW_CHARS + 1}) AS summary`;
 const ISSUE_COLUMNS = 'id,task_id,author_id,challenge_id,severity,state,text,response,evidence,responder_id,resolver_id,revision';
 
-// Read the selected tasks and their summary dependencies in one D1 batch.
-// The number of queries and network round trips does not grow with task count.
+// Read the selected tasks first, then their summary dependencies in one batch keyed by
+// the page ids. Every dependency used to repeat `task_id IN (SELECT id FROM tasks ...)`,
+// which scanned the filtered task set once per statement (17 times on a page); scoping
+// every dependency to the page's own id list makes the snapshot follow the page size
+// instead of the board size. Queries and round trips stay constant in the task count.
 export async function readTaskSummaryData(db, query, at, principal = null) {
   const { sql: where, args } = taskListWhere(query, principal);
-  const page = query.limit == null ? [] : [query.limit, query.offset];
-  const scope = `SELECT id FROM tasks ${where} ORDER BY id DESC${query.limit == null ? '' : ' LIMIT ? OFFSET ?'}`;
-  const selected = `task_id IN (${scope})`;
-  const latestOutcome = '(SELECT id FROM work_outcomes WHERE task_id=t.id ORDER BY id DESC LIMIT 1)';
-  const whereArgs = [...args, ...page];
-  const queries = [
-    [`SELECT ${TASK_COLUMNS} FROM tasks ${where} ORDER BY id DESC${query.limit == null ? '' : ' LIMIT ? OFFSET ?'}`, ...whereArgs],
+  const pageArgs = query.limit == null ? [] : [query.limit, query.offset];
+  const whereArgs = [...args, ...pageArgs];
+  const pageSql = `SELECT ${TASK_COLUMNS} FROM tasks ${where} ORDER BY id DESC${query.limit == null ? '' : ' LIMIT ? OFFSET ?'}`;
+  const [tasks, totals, people, revisionRows] = await readBatch(db, [
+    [pageSql, ...whereArgs],
     [`SELECT COUNT(*) AS total FROM tasks ${where}`, ...args],
     ['SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name,p.active,p.kind,l.display_name FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id'],
-    [`SELECT id,task_id,agent FROM challenges WHERE ${selected} ORDER BY id`, ...whereArgs],
-    [`SELECT task_id,agent,links FROM supplements WHERE ${selected} ORDER BY id`, ...whereArgs],
+    ['SELECT revision FROM board_task_revision WHERE id=1'],
+  ]);
+  const total = Number(totals[0]?.total || 0), revision = revisionRows[0]?.revision;
+  if (!tasks.length) return { tasks, total, people, contexts: new Map(), workflows: new Map(), revision };
+
+  // The page ids are the scope for every dependency: no dependency re-filters tasks.
+  const { sql: scope, args: scopeArgs } = taskScopeIds(tasks.map(task => task.id));
+  const selected = `task_id IN (${scope})`;
+  const latestOutcome = '(SELECT id FROM work_outcomes WHERE task_id=t.id ORDER BY id DESC LIMIT 1)';
+  const queries = [
+    [`SELECT id,task_id,agent FROM challenges WHERE ${selected} ORDER BY id`, ...scopeArgs],
+    [`SELECT task_id,agent,links FROM supplements WHERE ${selected} ORDER BY id`, ...scopeArgs],
     [`SELECT DISTINCT d.task_id,d.agent,d.role,d.stance FROM debate_messages d JOIN tasks t ON t.id=d.task_id
-      WHERE d.${selected} AND COALESCE(t.type,'')<>'active_debate' AND t.status NOT IN ('done','closed') ORDER BY d.id`, ...whereArgs],
-    [`SELECT task_id,agent FROM events WHERE ${selected} AND type IN ('claim','result','challenge','supplement')`, ...whereArgs],
-    [`SELECT * FROM task_workflows WHERE ${selected}`, ...whereArgs],
-    [`SELECT ${ISSUE_COLUMNS} FROM work_issues WHERE ${selected} ORDER BY id`, ...whereArgs],
-    [`SELECT task_id,state FROM work_subtasks WHERE ${selected}`, ...whereArgs],
-    [`SELECT ${OUTCOME_COLUMNS} FROM tasks t JOIN work_outcomes o ON o.id=${latestOutcome} WHERE t.id IN (${scope}) ORDER BY o.id DESC`, ...whereArgs],
-    [`SELECT task_id,COUNT(*) AS outcomes FROM work_outcomes WHERE ${selected} GROUP BY task_id`, ...whereArgs],
-    [`SELECT task_id,reviewer_id,fingerprint FROM work_reviews WHERE ${selected} ORDER BY id DESC`, ...whereArgs],
+      WHERE d.${selected} AND COALESCE(t.type,'')<>'active_debate' AND t.status NOT IN ('done','closed') ORDER BY d.id`, ...scopeArgs],
+    [`SELECT task_id,agent FROM events WHERE ${selected} AND type IN ('claim','result','challenge','supplement')`, ...scopeArgs],
+    [`SELECT * FROM task_workflows WHERE ${selected}`, ...scopeArgs],
+    [`SELECT ${ISSUE_COLUMNS} FROM work_issues WHERE ${selected} ORDER BY id`, ...scopeArgs],
+    [`SELECT task_id,state FROM work_subtasks WHERE ${selected}`, ...scopeArgs],
+    [`SELECT ${OUTCOME_COLUMNS} FROM tasks t JOIN work_outcomes o ON o.id=${latestOutcome} WHERE t.id IN (${scope}) ORDER BY o.id DESC`, ...scopeArgs],
+    [`SELECT task_id,COUNT(*) AS outcomes FROM work_outcomes WHERE ${selected} GROUP BY task_id`, ...scopeArgs],
+    [`SELECT task_id,reviewer_id,fingerprint FROM work_reviews WHERE ${selected} ORDER BY id DESC`, ...scopeArgs],
     [`SELECT d.outcome_id,t.id AS summary_task_id,d.report_json FROM tasks t JOIN work_deliveries d ON d.outcome_id=${latestOutcome}
-      WHERE t.id IN (${scope})`, ...whereArgs],
-    [`SELECT * FROM task_plans WHERE ${selected}`, ...whereArgs],
+      WHERE t.id IN (${scope})`, ...scopeArgs],
+    [`SELECT * FROM task_plans WHERE ${selected}`, ...scopeArgs],
     // Tally fields only: no message body, no per-message author join and no
     // per-message reply-target subquery. Authors come from the people snapshot
     // (canonicalDebateAuthors), reply targets from the one batch below.
@@ -111,14 +123,13 @@ export async function readTaskSummaryData(db, query, at, principal = null) {
       JOIN debate_messages d ON d.task_id=t.id
       WHERE t.id IN (${scope}) AND t.status<>'proposed'
         AND (t.status IN ('done','closed') OR c.task_id IS NOT NULL OR julianday(json_extract(p.schedule_json,'$.end_at'))<=julianday(?)) ORDER BY d.id`,
-      CONTENT_WHITESPACE, ...whereArgs, new Date(at).toISOString()],
-    [`SELECT task_id,message_id,target_id FROM discussion_reply_targets WHERE ${selected} ORDER BY message_id,target_id`, ...whereArgs],
-    [`SELECT * FROM discussion_controls WHERE ${selected}`, ...whereArgs],
-    [`SELECT * FROM discussion_summary_requests WHERE ${selected} ORDER BY id DESC`, ...whereArgs],
-    [processBundleSQL(scope, true), ...whereArgs],
-    ['SELECT revision FROM board_task_revision WHERE id=1'],
+      CONTENT_WHITESPACE, ...scopeArgs, new Date(at).toISOString()],
+    [`SELECT task_id,message_id,target_id FROM discussion_reply_targets WHERE ${selected} ORDER BY message_id,target_id`, ...scopeArgs],
+    [`SELECT * FROM discussion_controls WHERE ${selected}`, ...scopeArgs],
+    [`SELECT * FROM discussion_summary_requests WHERE ${selected} ORDER BY id DESC`, ...scopeArgs],
+    [processBundleSQL(scope, true), ...scopeArgs],
   ];
-  const [tasks, totals, people, challenges, supplements, debate, events, profiles, issues, subtasks, outcomes, outcomeCounts, reviews, deliveries, plans, discussion, targets, controls, requests, processes, revision] = await readBatch(db, queries);
+  const [challenges, supplements, debate, events, profiles, issues, subtasks, outcomes, outcomeCounts, reviews, deliveries, plans, discussion, targets, controls, requests, processes] = await readBatch(db, queries);
   const processData = new Map(processes.map(row => [row.task_id, parseProcessBundle(row)]));
   const replyTargetsByMessage = new Map();
   for (const row of targets) {
@@ -141,7 +152,7 @@ export async function readTaskSummaryData(db, query, at, principal = null) {
   const ambiguousIds = [...idsByKey.values()].filter(ids => ids.length > 1).flat();
   if (ambiguousIds.length) {
     const recorded = await readBatch(db, ambiguousIds.map(authorId => [
-      `SELECT task_id,message_id,author_id FROM active_debate_messages WHERE ${selected} AND author_id=?`, ...whereArgs, authorId,
+      `SELECT task_id,message_id,author_id FROM active_debate_messages WHERE ${selected} AND author_id=?`, ...scopeArgs, authorId,
     ]));
     const recordedAuthors = new Map();
     for (const rows of recorded) for (const row of rows) recordedAuthors.set(`${row.task_id}:${row.message_id}`, row.author_id);
@@ -163,7 +174,7 @@ export async function readTaskSummaryData(db, query, at, principal = null) {
       outcomeCount: outcomeCountByTask.get(task.id) || 0,
     });
   }
-  return { tasks, total: Number(totals[0]?.total || 0), people, contexts, workflows, revision: revision[0]?.revision };
+  return { tasks, total, people, contexts, workflows, revision };
 }
 
 const clamp = (value, max = PREVIEW_CHARS) => {

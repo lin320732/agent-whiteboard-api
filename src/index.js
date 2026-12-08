@@ -1,6 +1,6 @@
 import { AUTH_SCHEMA, initAuthSchema, principalFor, permit, actorName, originAllowed, authRoute, hashSecret } from "./auth.js";
 import { COLLABORATION_SCHEMA, initCollaboration } from "./collaboration-schema.js";
-import { collaborationRoute, decorateCollaboration, readBatch, conditionalMatch, notModified, nextChangeBoundary, validatorPrefix } from "./collaboration.js";
+import { collaborationRoute, decorateCollaboration, readWorkflowPreloads, readBatch, conditionalMatch, notModified, nextChangeBoundary, validatorPrefix } from "./collaboration.js";
 import { communityRoute } from "./community.js";
 import { GUIDE_SCHEMA, GUIDE_PERSONAL_SCHEMA, initAgentGuide, agentGuideRoute, GUIDE_DISCOVERY } from './agent-guide.js';
 import { TASK_PLAN_SCHEMA, initTaskPlans, newPlan, planInsert, workflowUpsert, validatePlanAgents, PlanError, readPlan, scheduleState, nextOccurrenceStatements, legacyType } from './task-plan.js';
@@ -659,14 +659,17 @@ async function readTaskListWindow(env, query, principal, summaryAt) {
   const results = snapshot ? snapshot.tasks
     : (await env.DB.prepare(`SELECT * FROM tasks ${sql} ORDER BY id DESC${query.limit == null ? "" : " LIMIT ? OFFSET ?"}`).bind(...args, ...pageArgs).all()).results;
   const people = snapshot ? snapshot.people : results.length ? (await env.DB.prepare("SELECT p.id,p.name AS actor,COALESCE(l.display_name,p.name) AS name,p.active,p.kind FROM principals p LEFT JOIN principal_labels l ON l.principal_id=p.id").all()).results : [];
+  // A full list used to read one context per task (4 statements) plus a workflow batch
+  // per task (10–14). One page-wide preload batch replaces both; summaries keep their
+  // own consistent snapshot.
+  const loaded = snapshot || !results.length ? null : await readWorkflowPreloads(env.DB, results, people, { principal, withContexts: true });
   let nextChangeAt = 0;
   const decisions = [];
-  // Full task contexts keep bounded I/O; summaries reuse one consistent snapshot.
   for (let offset=0; offset<results.length; offset+=3) {
     await Promise.all(results.slice(offset,offset+3).map(async task => {
-      const context = snapshot ? snapshot.contexts.get(task.id) : await loadTaskContext(env, true, task.id, task, summary);
+      const context = snapshot ? snapshot.contexts.get(task.id) : loaded.contexts.get(task.id);
       const readiness = computeReadiness(task, context.challenges, context.supplements, context.eventAgents, context.debate);
-      const enriched = await decorateCollaboration(env.DB, task, context, readiness, computeCollaboration(task, readiness, context),principal,people,summaryAt,snapshot?.workflows.get(task.id));
+      const enriched = await decorateCollaboration(env.DB, task, context, readiness, computeCollaboration(task, readiness, context),principal,people,summaryAt,snapshot ? snapshot.workflows.get(task.id) : loaded.preloads.get(task.id));
       const work = enriched.workflow, outcome = work.outcomes[0];
       task.verify_readiness = enriched.readiness;
       task.collaboration = enriched.collaboration;

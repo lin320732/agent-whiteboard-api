@@ -407,10 +407,15 @@ test('summary reads stay at a constant number of statements and round trips', as
   assert.equal(page.status, 200);
   assert.equal(page.stats.statements, all.stats.statements, 'paging does not add queries');
   assert.equal(page.stats.roundTrips, all.stats.roundTrips);
-  assert.ok(all.stats.roundTrips <= 3, `summary uses one batch, got ${all.stats.roundTrips}`);
+  assert.ok(all.stats.roundTrips <= 4, `summary uses the page read plus one dependency batch, got ${all.stats.roundTrips}`);
   assert.ok(all.stats.statements <= 46, `summary stays bounded near 20 batch queries, got ${all.stats.statements}`);
   const full = await measured(f, '/api/tasks', f.admin);
-  assert.ok(full.stats.statements > all.stats.statements * 5, 'the full list still loads every context');
+  assert.ok(full.stats.statements <= all.stats.statements + 24, `the full list reads whole contexts in one page batch, got ${full.stats.statements}`);
+  const insert = f.DB.sqlite.prepare("INSERT INTO tasks(title,status,type) VALUES (?,'open','research')");
+  for (let index = 0; index < 120; index++) insert.run(`更多 ${index}`);
+  const larger = await measured(f, '/api/tasks', f.admin);
+  assert.equal(larger.stats.statements, full.stats.statements, 'no statements per task');
+  assert.equal(larger.stats.roundTrips, full.stats.roundTrips, 'no round trips per task');
 });
 
 test('needs=agent summary retains assigned summary requests on closed debates and compact waiting process info', async () => {

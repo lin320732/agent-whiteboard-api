@@ -2,13 +2,14 @@ import { hashSecret, originAllowed, permit } from './auth.js';
 import { GUIDE_DISCOVERY } from './agent-guide.js';
 import { readPlan, planFromRow, normalizePlan, savePlan, scheduleState, normalizeReport, validatePlanAgents, workflowUpsert } from './task-plan.js';
 import { readTaskActivity } from './task-activity.js';
-import { isActiveDebate, discussionContext, debateTurn, debateMessages, DEBATE_POLL_SECONDS, DISCUSSION_WRITING_HINT, DISCUSSION_REPLY_HINT, validateSummaryReferences, validateDebateReferences } from './active-debate.js';
+import { isActiveDebate, discussionContext, debateTurn, debateMessages, DEBATE_POLL_SECONDS, CONTENT_WHITESPACE, DISCUSSION_WRITING_HINT, DISCUSSION_REPLY_HINT, validateSummaryReferences, validateDebateReferences } from './active-debate.js';
 import { storeUploadedFile } from './files.js';
 import { listPendingDirectivesForAgent } from './agent-directives.js';
 import { recordInboxFetch } from './agent-inbox.js';
 import { ensureBoardTaskRevision } from './task-board-revision.js';
 import { SUMMARY_BODY_HINT, validateSummaryBody } from './discussion-workflow.js';
-import {readProcessBundle,applyIssueFlow,processContext,processInsert,taskSnapshotGuard,ProcessError,updateProcess,scopedReview,createProcessIssue,mergeProcessIssue,assignIssueReviewer,respondProcessIssues,decideProcessIssue,normalDiscussionTurn} from './task-process.js';
+import { taskScopeIds } from './sql-scope.js';
+import {readProcessBundle,processBundleSQL,parseProcessBundle,applyIssueFlow,processContext,processInsert,taskSnapshotGuard,ProcessError,updateProcess,scopedReview,createProcessIssue,mergeProcessIssue,assignIssueReviewer,respondProcessIssues,decideProcessIssue,normalDiscussionTurn} from './task-process.js';
 
 export class WorkError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 export const fail = (message, status = 400) => { throw new WorkError(message, status); };
@@ -121,15 +122,22 @@ function discussionGuard(task,w) {
 export function hostAllowed(p, profile) { return admin(p) || (agent(p) && profile?.host_id===p.id); }
 
 // Import challenges without rewriting their original records. Completed history stays untouched.
-export async function syncIssues(db, taskId) {
-  await run(db,`INSERT OR IGNORE INTO work_issues (task_id,author_id,challenge_id,text,severity,created_at)
+// The scope is one task id or a page's id list, so the batched mailbox import and the
+// single-task detail import can never drift apart.
+const issueSyncSql = scope => [
+  `INSERT OR IGNORE INTO work_issues (task_id,author_id,challenge_id,text,severity,created_at)
     SELECT c.task_id, CASE WHEN (SELECT COUNT(*) FROM principals p WHERE p.name=c.agent)=1 THEN (SELECT id FROM principals p WHERE p.name=c.agent) ELSE NULL END,
     c.id,c.reason,'blocking',COALESCE(c.created_at,?) FROM challenges c JOIN tasks t ON t.id=c.task_id
-    WHERE c.task_id=? AND t.status NOT IN ('done','closed')
-      AND NOT EXISTS (SELECT 1 FROM work_issues i WHERE i.challenge_id=c.id)`,now(),taskId);
-  await run(db,`INSERT OR IGNORE INTO work_issue_flow(issue_id,task_id,reviewer_id,created_at)
+    WHERE c.task_id IN (${scope}) AND t.status NOT IN ('done','closed')
+      AND NOT EXISTS (SELECT 1 FROM work_issues i WHERE i.challenge_id=c.id)`,
+  `INSERT OR IGNORE INTO work_issue_flow(issue_id,task_id,reviewer_id,created_at)
     SELECT i.id,i.task_id,p.id,i.created_at FROM work_issues i JOIN task_processes t ON t.task_id=i.task_id
-    LEFT JOIN principals p ON p.id=i.author_id AND p.active=1 AND p.kind='agent' WHERE i.task_id=?`,taskId);
+    LEFT JOIN principals p ON p.id=i.author_id AND p.active=1 AND p.kind='agent' WHERE i.task_id IN (${scope})`,
+];
+export async function syncIssues(db, taskId) {
+  const [issuesSql, flowSql] = issueSyncSql('?');
+  await run(db, issuesSql, now(), taskId);
+  await run(db, flowSql, taskId);
 }
 export async function sourceRef(db, taskId, ref) {
   const tables={debate:'debate_messages',challenge:'challenges',supplement:'supplements',subtask:'work_subtasks',issue:'work_issues'};
@@ -141,9 +149,132 @@ export async function sourceRef(db, taskId, ref) {
   if(row.agent) {const matches=await all(db,'SELECT id FROM principals WHERE name=?',row.agent);if(matches.length===1) authorId=matches[0].id;}
   return {kind:ref.kind,id:row.id,author_id:authorId};
 }
+// Read everything a full workflow context needs for a whole page in one batch. Every
+// statement is keyed by the same task-id list, so the query count does not grow with the
+// number of tasks (the per-task readers used 13–18 statements each). The page's issue
+// import runs first inside the same batch, exactly as the per-task sync did.
+// `withContexts` also returns the challenges/supplements/events a list readiness check
+// needs; inbox already has supplements/challenges globally and passes the preloads only.
+const groupByTask = (rows, key = 'task_id') => {
+  const grouped = new Map();
+  for (const row of rows) {
+    if (!grouped.has(row[key])) grouped.set(row[key], []);
+    grouped.get(row[key]).push(row);
+  }
+  return grouped;
+};
+const recapOfRow = row => {
+  let detail = {};
+  try { detail = JSON.parse(row.detail || '{}') || {}; } catch { detail = {}; }
+  const after = Number.isSafeInteger(Number(detail.after_recap_id)) ? Number(detail.after_recap_id) : Number(row.record_id) || 0;
+  return { id: row.id, after_recap_id: after, created_at: row.created_at };
+};
+export async function readWorkflowPreloads(db, tasks, people, { principal = null, challengeIds = null, withContexts = false } = {}) {
+  const preloads = new Map(), contexts = new Map();
+  if (!tasks.length) return { preloads, contexts };
+  const { sql: scope, args: scopeArgs } = taskScopeIds(tasks.map(task => task.id));
+  const inIds = `task_id IN (${scope})`;
+  const syncIds = JSON.stringify(tasks
+    .filter(task => !['done', 'closed'].includes(task.status) && (challengeIds === null || challengeIds.has(task.id)))
+    .map(task => task.id));
+  const queries = [];
+  if (syncIds !== '[]') {
+    const [issuesSql, flowSql] = issueSyncSql(scope);
+    queries.push([issuesSql, now(), ...scopeArgs], [flowSql, ...scopeArgs]);
+  }
+  const contextIndex = queries.length;
+  if (withContexts) queries.push(
+    [`SELECT * FROM challenges WHERE ${inIds} ORDER BY id ASC`, ...scopeArgs],
+    [`SELECT * FROM supplements WHERE ${inIds} ORDER BY id ASC`, ...scopeArgs],
+    [`SELECT task_id,agent FROM events WHERE ${inIds} AND type IN ('claim','result','challenge','supplement')`, ...scopeArgs],
+  );
+  queries.push(
+    [`SELECT * FROM task_workflows WHERE ${inIds}`, ...scopeArgs],
+    [`SELECT * FROM work_issues WHERE ${inIds} ORDER BY id`, ...scopeArgs],
+    [`SELECT * FROM work_subtasks WHERE ${inIds} ORDER BY id`, ...scopeArgs],
+    [`SELECT * FROM work_outcomes WHERE ${inIds} ORDER BY id DESC`, ...scopeArgs],
+    [`SELECT * FROM work_subtask_events WHERE ${inIds} ORDER BY id`, ...scopeArgs],
+    [`SELECT r.*,COALESCE(l.display_name,p.name) AS reviewer FROM work_reviews r JOIN principals p ON p.id=r.reviewer_id LEFT JOIN principal_labels l ON l.principal_id=p.id WHERE r.${inIds} ORDER BY r.id DESC`, ...scopeArgs],
+    [`SELECT * FROM work_deliveries WHERE ${inIds}`, ...scopeArgs],
+    [`SELECT * FROM task_recurrences WHERE previous_task_id IN (${scope}) OR next_task_id IN (${scope})`, ...scopeArgs, ...scopeArgs],
+    [`SELECT * FROM task_plans WHERE ${inIds}`, ...scopeArgs],
+    [processBundleSQL(scope, false), ...scopeArgs],
+    [`SELECT * FROM discussion_controls WHERE ${inIds}`, ...scopeArgs],
+    [`SELECT * FROM discussion_summary_requests WHERE ${inIds} ORDER BY id DESC`, ...scopeArgs],
+    [`SELECT * FROM discussion_message_reads WHERE ${inIds} AND principal_id=?`, ...scopeArgs, principal?.id ?? 0],
+    [`SELECT * FROM discussion_reactions WHERE ${inIds}`, ...scopeArgs],
+    [`SELECT d.id,d.task_id,d.agent,d.role,d.stance,d.reply_to,d.created_at,TRIM(d.content,?)<>'' AS has_content
+      FROM debate_messages d WHERE d.${inIds} ORDER BY d.id`, CONTENT_WHITESPACE, ...scopeArgs],
+    [`SELECT task_id,message_id,target_id FROM discussion_reply_targets WHERE ${inIds} ORDER BY message_id,target_id`, ...scopeArgs],
+    [`SELECT task_id,id,record_id,detail,created_at FROM work_activity WHERE ${inIds} AND kind='discussion_recap_request' ORDER BY id`, ...scopeArgs],
+  );
+  // Names shared by two accounts need the recorded author row; a normal board adds none.
+  const idsByKey = new Map();
+  for (const person of people) {
+    const key = `${person.kind}:${person.actor}`;
+    if (!idsByKey.has(key)) idsByKey.set(key, []);
+    idsByKey.get(key).push(person.id);
+  }
+  const ambiguousIds = [...idsByKey.values()].filter(list => list.length > 1).flat();
+  for (const authorId of ambiguousIds)
+    queries.push([`SELECT task_id,message_id,author_id FROM active_debate_messages WHERE ${inIds} AND author_id=?`, ...scopeArgs, authorId]);
+  const results = await readBatch(db, queries);
+  const [challenges = [], supplements = [], events = []] = withContexts ? results.slice(contextIndex, contextIndex + 3) : [];
+  const offset = contextIndex + (withContexts ? 3 : 0);
+  const [profiles, issues, subtasks, outcomes, subtaskEvents, reviews, deliveries, recurrences, plans, processes, controls, requests, reads, reactions, messages, targets, recaps, ...recorded] =
+    results.slice(offset);
+  const recordedAuthors = new Map();
+  for (const rows of recorded) for (const row of rows) recordedAuthors.set(`${row.task_id}:${row.message_id}`, row.author_id);
+  for (const row of messages) row.author_id = recordedAuthors.get(`${row.task_id}:${row.id}`) ?? row.author_id;
+  const by = rows => groupByTask(rows);
+  const gProfiles = by(profiles), gIssues = by(issues), gSubtasks = by(subtasks), gOutcomes = by(outcomes),
+    gEvents = by(subtaskEvents), gReviews = by(reviews), gDeliveries = by(deliveries),
+    gPlans = by(plans), gProcesses = new Map(processes.map(row => [row.task_id, parseProcessBundle(row)])),
+    gControls = by(controls), gRequests = by(requests), gReads = by(reads), gReactions = by(reactions),
+    gMessages = by(messages), gTargets = by(targets), gChallenges = by(challenges), gSupplements = by(supplements), gEvents2 = by(events);
+  const gRecaps = new Map();
+  for (const row of recaps) gRecaps.set(row.task_id, recapOfRow(row)); // ordered by id: last wins
+  const gPeriods = new Map();
+  for (const row of recurrences) {
+    for (const id of [row.previous_task_id, row.next_task_id]) {
+      if (!gPeriods.has(id)) gPeriods.set(id, []);
+      gPeriods.get(id).push(row);
+    }
+  }
+  for (const task of tasks) {
+    const taskMessages = gMessages.get(task.id) || [];
+    const readsForTask = gReads.get(task.id) || [];
+    const preload = {
+      syncedIssues: true,
+      rows: [gProfiles.get(task.id) || [], gIssues.get(task.id) || [], gSubtasks.get(task.id) || [],
+        gOutcomes.get(task.id) || [], gEvents.get(task.id) || [], gReviews.get(task.id) || [],
+        gDeliveries.get(task.id) || [], gPeriods.get(task.id) || []],
+      planRow: (gPlans.get(task.id) || [])[0] || null,
+      discussionMessages: taskMessages,
+      discussionReplyTargets: gTargets.get(task.id) || [],
+      discussionWorkflow: [gControls.get(task.id) || [], gRequests.get(task.id) || [], readsForTask, gReactions.get(task.id) || []],
+      conversationReplyTargets: gTargets.get(task.id) || [],
+      conversationReads: readsForTask,
+      conversationReactions: gReactions.get(task.id) || [],
+      recapRequest: gRecaps.has(task.id) ? gRecaps.get(task.id) : null,
+      processData: gProcesses.get(task.id) || null,
+    };
+    preloads.set(task.id, preload);
+    if (withContexts) contexts.set(task.id, {
+      task,
+      challenges: gChallenges.get(task.id) || [],
+      supplements: gSupplements.get(task.id) || [],
+      debate: taskMessages,
+      eventAgents: (gEvents2.get(task.id) || []).map(row => row.agent),
+      forceApprovals: [],
+    });
+  }
+  return { preloads, contexts };
+}
+
 export async function workflowContext(db, task, sharedPeople = null, {supplements = null, hasChallenges = null, summaryAt = null, challenges = [], preloaded = null, principal = null, messages = null, context = null} = {}) {
   const summary=summaryAt!==null, finished=['done','closed'].includes(task.status);
-  if (!summary && !finished && hasChallenges !== false) await syncIssues(db,task.id);
+  if (!summary && !finished && hasChallenges !== false && !preloaded?.syncedIssues) await syncIssues(db,task.id);
   const queries=[
     ['SELECT * FROM task_workflows WHERE task_id=?',task.id],
     ['SELECT * FROM work_issues WHERE task_id=? ORDER BY id',task.id],
@@ -167,7 +298,7 @@ export async function workflowContext(db, task, sharedPeople = null, {supplement
   const profile=profiles[0]||null;
   const at=summaryAt??Date.now();
   const plan=preloaded?planFromRow(task,profile,preloaded.planRow):await readPlan(db,task,profile),scheduled=scheduleState(plan,at);
-  const discussion=isActiveDebate(plan)?await discussionContext(db,task,plan,people,at,summary,preloaded?.discussionMessages??null,preloaded?.discussionWorkflow??null,{principal,messages}):null;
+  const discussion=isActiveDebate(plan)?await discussionContext(db,task,plan,people,at,summary,preloaded?.discussionMessages??null,preloaded?.discussionWorkflow??null,{principal,messages,knownTargets:preloaded?.discussionReplyTargets??null,recapRequest:preloaded?.recapRequest}):null;
   const processData=discussion?null:preloaded?.processData??await readProcessBundle(db,task.id);
   if(processData?.process) {plan.acceptance={...plan.acceptance,opposing_views:false};}
   if(discussion?.stopped_at) {scheduled.ready=true;scheduled.reason='';scheduled.resume_at=null;}
@@ -252,9 +383,10 @@ export async function decorateCollaboration(db, task, context, readiness, collab
   if(work.waiting&&!work.blocking&&!work.discussion?.summary_request) collaboration={...collaboration,help_wanted:false,suggested_action:'wait',reason:`等待 ${work.wait_reason}，预计 ${work.resume_at} 恢复`};
   if(work.process?.waiting) collaboration={...collaboration,help_wanted:false,suggested_action:'wait',reason:`等待补充：${work.process.missing_information.join('；')}`};
   if(!work.discussion&&summaryAt===null) {
-    const messages=await debateMessages(db,task.id,people,context.debate??null);
+    const messages=await debateMessages(db,task.id,people,context.debate??null,{knownTargets:preloaded?.conversationReplyTargets??null});
     if(context.debate) {const byId=new Map(messages.map(m=>[m.id,m]));for(const message of context.debate) Object.assign(message,byId.get(message.id));}
-    const [reads,reactions]=messages.length?await readBatch(db,[['SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?',task.id,principal?.id??0],['SELECT * FROM discussion_reactions WHERE task_id=?',task.id]]):[[],[]];
+    const preloadedConversation=Array.isArray(preloaded?.conversationReads);
+    const [reads,reactions]=preloadedConversation?[preloaded.conversationReads,preloaded.conversationReactions]:(messages.length?await readBatch(db,[['SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?',task.id,principal?.id??0],['SELECT * FROM discussion_reactions WHERE task_id=?',task.id]]):[[],[]]);
     work.conversation={last_message_id:messages.at(-1)?.id||0,reactions:reactions.map(r=>({...r,mine:r.principal_id===principal?.id})),read_message_ids:reads.filter(r=>r.principal_id===principal?.id).map(r=>r.message_id),next_action:principal?.kind==='agent'?normalDiscussionTurn(messages,reads,principal,task,work):null};
   }
   return {workflow:work,readiness,collaboration};
@@ -280,6 +412,12 @@ async function inbox(db,p,pendingDirectives) {
     supplementRows.get(row.task_id).push(row);
   }
   const challengeIds=new Set(challenges.map(row=>row.task_id));
+  // The mailbox used to rebuild 13–18 statements per live task. One page-wide preload
+  // batch (including the legacy challenge import) keeps the cost flat as tasks come and
+  // go; the item assembly below is unchanged.
+  const preloads = tasks.length
+    ? (await readWorkflowPreloads(db, tasks, people, {principal:p, challengeIds})).preloads
+    : new Map();
   const items=[], waiting=[];
   const directives = pendingDirectives ?? (agent(p) ? await listPendingDirectivesForAgent(db, p.id) : []);
   for (const d of directives) {
@@ -295,7 +433,7 @@ async function inbox(db,p,pendingDirectives) {
     });
   }
   for(const t of tasks) {
-    const w=await workflowContext(db,t,people,{supplements:supplementRows.get(t.id)||[],hasChallenges:challengeIds.has(t.id),principal:p});
+    const w=await workflowContext(db,t,people,{supplements:supplementRows.get(t.id)||[],hasChallenges:challengeIds.has(t.id),principal:p,preloaded:preloads.get(t.id)});
     nextChangeAt=nextChangeBoundary(w,at,nextChangeAt);
     const missingReport=w.plan.delivery.format==='web_report'&&!w.outcomes[0]?.report;
     const base={task_id:t.id,title:t.title};
@@ -325,7 +463,8 @@ async function inbox(db,p,pendingDirectives) {
         }
       }
       if(agent(p)) {
-        const messages=await debateMessages(db,t.id,people),reads=messages.length?await all(db,'SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?',t.id,p.id):[];
+        const preload=preloads.get(t.id),messages=await debateMessages(db,t.id,people,preload?.discussionMessages??null,{knownTargets:preload?.discussionReplyTargets??null});
+        const reads=messages.length?(preload?.conversationReads??await all(db,'SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?',t.id,p.id)):[];
         const turn=normalDiscussionTurn(messages,reads,p,t,w);
         if(turn) items.push({...processBase,...turn});
         if(w.plan.acceptance.independent_review&&!w.author_ids.includes(p.id)&&!process.waiting&&!w.waiting&&!w.blocking&&!missingReport&&(w.outcomes.length||t.result_summary)&&!w.current_reviews.length) {

@@ -137,7 +137,7 @@ test('list and inbox reuse people, and Agent list skips completed task contexts'
   let statements = [];
   f.DB.prepare = sql => { statements.push(sql); return prepare(sql); };
   const peopleReads = () => statements.filter(sql => /SELECT p\.id,p\.name AS actor.*FROM principals p LEFT JOIN principal_labels/.test(sql)).length;
-  const planReads = () => statements.filter(sql => /SELECT \* FROM task_plans WHERE task_id=\?/.test(sql)).length;
+  const planReads = () => statements.filter(sql => /FROM task_plans WHERE task_id IN \(/.test(sql)).length;
   const contributorReads = () => statements.filter(sql => /SELECT DISTINCT (?:p\.id|agent) FROM supplements/.test(sql)).length;
   const issueSyncs = () => statements.filter(sql => /INSERT OR IGNORE INTO work_issues/.test(sql)).length;
   const labelReads = () => statements.filter(sql => /SELECT p\.name AS actor, l\.display_name/.test(sql));
@@ -146,9 +146,10 @@ test('list and inbox reuse people, and Agent list skips completed task contexts'
   assert.equal(list.status, 200);
   assert.equal(list.data.tasks.some(task => task.id === 1), false);
   assert.equal(peopleReads(), 1);
-  assert.equal(planReads(), 2);
+  assert.equal(planReads(), 1, 'one page-wide plan read');
   assert.equal(contributorReads(), 0);
-  assert.equal(issueSyncs(), 0);
+  assert.equal(issueSyncs(), 1, 'one page-wide legacy issue import');
+  assert.match(statements.find(sql => /INSERT OR IGNORE INTO work_issues/.test(sql)), /t\.status NOT IN \('done','closed'\)/);
   assert.equal(labelReads().length, 1);
   assert.equal(labelReads()[0].includes('COUNT(*)'), false);
   assert.equal(statements.some(sql => /SELECT \* FROM tasks WHERE id=\?/.test(sql)), false);
@@ -157,7 +158,7 @@ test('list and inbox reuse people, and Agent list skips completed task contexts'
   const inbox = await f.request('GET', '/api/inbox', undefined, f.host.auth);
   assert.equal(inbox.status, 200);
   assert.equal(peopleReads(), 1);
-  assert.equal(planReads(), 2);
+  assert.equal(planReads(), 1, 'one page-wide plan read');
   assert.equal(contributorReads(), 0);
   assert.equal(issueSyncs(), 0);
   assert.equal(statements.filter(sql => /SELECT task_id,agent FROM supplements/.test(sql)).length, 1);
@@ -236,11 +237,18 @@ test('Agent polling reads each discussion once and scopes acknowledgements witho
     const response=await f.request('GET',path,undefined,f.worker.auth);
     assert.equal(response.status,200,JSON.stringify(response.data));
     assert.equal(statements.some(s=>s.sql==='SELECT * FROM discussion_message_reads WHERE task_id=?'),false);
+    // One discussion tally read and one principal-scoped read set for the whole page,
+    // instead of one pair per task.
+    const tally=statements.filter(s=>/FROM debate_messages d WHERE d\.task_id IN \(/.test(s.sql));
+    assert.equal(tally.length,1,'one discussion read for the page per request');
+    const tallyIds=tally[0].sql.match(/d\.task_id IN \(([\d,]+)\)/)[1].split(',').map(Number);
+    for(const {taskId} of ids) assert.ok(tallyIds.includes(taskId),'every task is covered by the page read');
+    assert.equal(statements.some(s=>s.sql===DEBATE_MESSAGES_SQL),false,'the full body/author join is not read');
+    const reads=statements.filter(s=>/FROM discussion_message_reads WHERE task_id IN \(/.test(s.sql));
+    assert.equal(reads.length,1,'one scoped read set for the page');
+    assert.equal(reads[0].sql.match(/task_id IN \(([\d,]+)\)/)[1],tallyIds.join(','));
+    assert.deepEqual(reads[0].args,[f.worker.id]);
     for(const {taskId,reply} of ids) {
-      assert.equal(statements.filter(s=>s.sql===DEBATE_MESSAGES_SQL&&s.args[0]===taskId).length,1,'one discussion read per task per request');
-      const reads=statements.filter(s=>s.sql==='SELECT * FROM discussion_message_reads WHERE task_id=? AND principal_id=?'&&s.args[0]===taskId);
-      assert.equal(reads.length,1);
-      assert.deepEqual(reads[0].args,[taskId,f.worker.id]);
       if(path==='/api/inbox') {
         const item=response.data.items.find(i=>i.task_id===taskId&&i.action==='reply');
         assert.ok(item,JSON.stringify(response.data));
@@ -292,4 +300,29 @@ test('schema.sql declares the revision triggers added by migration 0031', () => 
   // tables the Worker creates, and the pre-existing ALTER of tasks.type still fails on
   // a database that already has the column. DEPLOY.md states the same limitation.
   assert.match(schema, /ALTER TABLE tasks ADD COLUMN type TEXT DEFAULT 'research';/);
+});
+
+test('the mailbox stays one page-wide batch as live tasks grow', async () => {
+  const f = await fixture();
+  const measure = async () => {
+    const stats = { statements: 0, roundTrips: 0 };
+    const prepare = f.DB.prepare.bind(f.DB), batch = f.DB.batch.bind(f.DB);
+    f.DB.prepare = sql => { stats.statements++; return prepare(sql); };
+    f.DB.batch = statements => { stats.statements += statements.length; stats.roundTrips++; return batch(statements); };
+    try {
+      const response = await f.request('GET', '/api/inbox', undefined, f.host.auth);
+      assert.equal(response.status, 200);
+      return { stats, data: response.data };
+    } finally {
+      f.DB.prepare = prepare;
+      f.DB.batch = batch;
+    }
+  };
+  const small = await measure();
+  for (let index = 0; index < 12; index++)
+    assert.equal((await f.request('POST', '/api/tasks', { title: `活任务 ${index}` }, f.admin)).status, 201);
+  const large = await measure();
+  assert.equal(large.stats.statements, small.stats.statements, 'no statements per live task');
+  assert.equal(large.stats.roundTrips, small.stats.roundTrips, 'no round trips per live task');
+  assert.equal(small.stats.statements, large.stats.statements);
 });
