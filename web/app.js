@@ -1171,7 +1171,7 @@ async function openOutcome(id, { silent = false } = {}) {
     target.parentElement.scrollTop = 0;
   }
   try {
-    const [data] = await Promise.all([api(`/api/tasks/${id}?include=discussion`), ensureTaskUI(), ensureParticipants()]);
+    const [data] = await Promise.all([api(`/api/tasks/${id}`), ensureTaskUI(), ensureParticipants()]);
     if (state.outcomeSelected !== id || request !== outcomeRequest || state.user !== user) return;
     renderOutcomeReader(data);
   } catch (error) {
@@ -1797,7 +1797,7 @@ async function selectTask(id, {tab = null, revealFloorId = null} = {}) {
   const request = ++detailRequest, user = state.user;
   renderTasks();
   try {
-    const [data] = await Promise.all([api(`/api/tasks/${id}?include=discussion`), ensureTaskUI(), ensureParticipants()]);
+    const [data] = await Promise.all([api(`/api/tasks/${id}`), ensureTaskUI(), ensureParticipants()]);
     if (request !== detailRequest || state.selected !== id || state.user !== user) return;
     state.detail = data;
     if(data.workflow?.process) {

@@ -170,8 +170,8 @@ test('the summary tally matches the full conversation with merged replies and a 
   const f = await fixture();
   const { id } = await endedDebate(f, { duplicateHost: true });
   // Warm both paths once (the first read may settle the ended task into review).
-  await f.request('GET', `/api/tasks/${id}?include=discussion`, undefined, f.host.auth);
-  const detail = (await f.request('GET', `/api/tasks/${id}?include=discussion`, undefined, f.host.auth)).data;
+  await f.request('GET', `/api/tasks/${id}`, undefined, f.host.auth);
+  const detail = (await f.request('GET', `/api/tasks/${id}`, undefined, f.host.auth)).data;
   const list = (await f.request('GET', '/api/tasks?view=summary&limit=100', undefined, f.host.auth)).data;
   const summary = list.tasks.find(task => task.id === id);
   assert.ok(summary, 'the ended debate is in the summary');

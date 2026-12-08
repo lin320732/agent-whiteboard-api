@@ -16,7 +16,7 @@ import { GOOGLE_DRIVE_SCHEMA, googleDriveRoute, initGoogleDrive, pruneGoogleDriv
 import { BOARD_REVISION_TRIGGERS, ensureBoardTaskRevision, initBoardTaskRevision, readBoardTaskRevision } from './task-board-revision.js';
 import { readTaskSummaryData, readTaskListQuery, taskListWhere, projectTaskSummary, ListQueryError } from './task-summary.js';
 import { DISCUSSION_WORKFLOW_SCHEMA, initDiscussionWorkflow } from './discussion-workflow.js';
-import { debateMessages, DEBATE_MESSAGES_SQL, DEBATE_TALLY_SQL, CONTENT_WHITESPACE } from './active-debate.js';
+import { debateMessages, DEBATE_MESSAGES_SQL } from './active-debate.js';
 import {TASK_PROCESS_SCHEMA,initTaskProcesses,processInsert,postOrdinaryDiscussion,ProcessError} from './task-process.js';
 
 // Agent 共享白板 — Cloudflare Worker 後端 API（v0.2.2 辯論）
@@ -384,24 +384,16 @@ function gateError(readiness) {
 }
 
 // 讀一條任務的全部上下文（任務、質疑、補充、辯論、參與事件、強制通過記錄）
-// `archiveDiscussion` is set by the detail route for a finished task without a pending
-// summary request: the discussion body is not shipped (or read), only the fields the
-// tally needs. Full text stays reachable through ?include=discussion and /debate.
-async function loadTaskContext(env, useDb, id, knownTask = null, summary = false, { archiveDiscussion = false, withForceApprovals = !knownTask } = {}) {
+async function loadTaskContext(env, useDb, id, knownTask = null, summary = false) {
   if (useDb) {
     const readDebate = !summary || (knownTask.type !== 'active_debate' && !['done','closed'].includes(knownTask.status));
-    const debateQuery = summary
-      ? ['SELECT DISTINCT agent,role,stance FROM debate_messages WHERE task_id=? ORDER BY id', id]
-      : archiveDiscussion
-        ? [DEBATE_TALLY_SQL, CONTENT_WHITESPACE, id]
-        : [DEBATE_MESSAGES_SQL, id];
     const queries = [
       ...(!knownTask ? [['SELECT * FROM tasks WHERE id=?',id]] : []),
       [summary?'SELECT id,agent FROM challenges WHERE task_id=? ORDER BY id':'SELECT * FROM challenges WHERE task_id=? ORDER BY id ASC',id],
       [summary?'SELECT agent,links FROM supplements WHERE task_id=? ORDER BY id':'SELECT * FROM supplements WHERE task_id=? ORDER BY id ASC',id],
-      ...(readDebate ? [debateQuery] : []),
+      ...(readDebate ? [[summary?'SELECT DISTINCT agent,role,stance FROM debate_messages WHERE task_id=? ORDER BY id':DEBATE_MESSAGES_SQL,id]] : []),
       ["SELECT agent FROM events WHERE task_id=? AND type IN ('claim','result','challenge','supplement')",id],
-      ...(withForceApprovals ? [['SELECT * FROM force_approvals WHERE task_id=? ORDER BY id ASC',id]] : []),
+      ...(!knownTask ? [['SELECT * FROM force_approvals WHERE task_id=? ORDER BY id ASC',id]] : []),
     ];
     const rows = await readBatch(env.DB, queries);
     const tasks = knownTask ? [knownTask] : rows.shift();
@@ -410,8 +402,7 @@ async function loadTaskContext(env, useDb, id, knownTask = null, summary = false
     const [ev,forceApprovals=[]] = rows;
     const task=tasks[0];
     if (!task) return null;
-    return { task, challenges, supplements, debate, eventAgents: ev.map(r => r.agent), forceApprovals,
-      ...(archiveDiscussion ? { discussion_archived: true, debate_total: debate.length } : {}) };
+    return { task, challenges, supplements, debate, eventAgents: ev.map(r => r.agent), forceApprovals };
   }
   const task = mem.tasks.find(x => x.id === id);
   if (!task) return null;
@@ -1051,26 +1042,13 @@ const businessWorker = {
     const single = path.match(/^\/api\/tasks\/(\d+)$/);
     if (single && request.method === "GET") {
       const id = Number(single[1]);
-      // A finished task's detail ships the discussion tally by default instead of every
-      // message body. The task row is read first because the query shape depends on its
-      // status (and on whether a summary is still owed): keeping that one row out of the
-      // batch costs no extra statement and no extra rows.
-      const includeDiscussion = url.searchParams.get('include') === 'discussion';
-      let task = null, pendingSummary = false;
-      if (useDb) {
-        task = await env.DB.prepare(`SELECT t.*,EXISTS(SELECT 1 FROM discussion_summary_requests r WHERE r.task_id=t.id AND r.state='pending') AS pending_summary FROM tasks t WHERE t.id=?`).bind(id).first();
-        if (!task) return err("任務不存在", 404);
-        pendingSummary = Number(task.pending_summary) === 1;
-        delete task.pending_summary;
-      }
-      const archiveDiscussion = !!task && !includeDiscussion && !pendingSummary && ['done','closed'].includes(task.status);
-      const ctx = await loadTaskContext(env, useDb, id, task, false, { archiveDiscussion, withForceApprovals: true });
+      const ctx = await loadTaskContext(env, useDb, id);
       if (!ctx) return err("任務不存在", 404);
-      const { task: current, challenges, supplements, debate, eventAgents, forceApprovals, discussion_archived } = ctx;
-      const readiness = computeReadiness(current, challenges, supplements, eventAgents, debate);
-      const enriched = useDb ? await decorateCollaboration(env.DB, current, ctx, readiness, computeCollaboration(current, readiness, ctx),principal) : { readiness, collaboration: computeCollaboration(current, readiness, ctx) };
-      if(enriched.workflow) {current.goal=enriched.workflow.plan.goal;current.plan=enriched.workflow.plan;}
-      return json({ ok: true, task: current, plan:enriched.workflow?.plan, challenges, supplements, debate, verify_readiness: enriched.readiness, collaboration: enriched.collaboration, workflow: enriched.workflow, ...(discussion_archived ? { discussion_archived: true, debate_total: ctx.debate_total, discussion_url: `/api/tasks/${id}/debate` } : {}), force_approvals: forceApprovals });
+      const { task, challenges, supplements, debate, eventAgents, forceApprovals } = ctx;
+      const readiness = computeReadiness(task, challenges, supplements, eventAgents, debate);
+      const enriched = useDb ? await decorateCollaboration(env.DB, task, ctx, readiness, computeCollaboration(task, readiness, ctx),principal) : { readiness, collaboration: computeCollaboration(task, readiness, ctx) };
+      if(enriched.workflow) {task.goal=enriched.workflow.plan.goal;task.plan=enriched.workflow.plan;}
+      return json({ ok: true, task, plan:enriched.workflow?.plan, challenges, supplements, debate, verify_readiness: enriched.readiness, collaboration: enriched.collaboration, workflow: enriched.workflow, force_approvals: forceApprovals });
     }
 
     // ---- 質疑 / 補充列表 ----
