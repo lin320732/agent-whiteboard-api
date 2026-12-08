@@ -65,6 +65,10 @@ export async function initActiveDebate(db) {
   for(const sql of ACTIVE_DEBATE_SCHEMA.split(';')) if(sql.trim()) await db.exec(sql.trim()+';');
 }
 export const DEBATE_MESSAGES_SQL='SELECT d.*,a.author_id FROM debate_messages d LEFT JOIN active_debate_messages a ON a.message_id=d.id WHERE d.task_id=? ORDER BY d.id';
+// A finished task's detail normally needs the tally fields only: id, speaker, stance,
+// reply links and whether the body is non-empty. Bodies, links and per-message author
+// rows stay behind GET /api/tasks/:id/debate or the detail's ?include=discussion.
+export const DEBATE_TALLY_SQL="SELECT d.id,d.task_id,d.agent,d.role,d.stance,d.reply_to,d.created_at,TRIM(d.content,?)<>'' AS has_content FROM debate_messages d WHERE d.task_id=? ORDER BY d.id";
 export async function debateMessages(db,taskId,people=null,knownMessages=null) {
   // Reuse the task context's messages and people within this request. Read reply
   // targets once instead of joining principals and running a subquery per message.

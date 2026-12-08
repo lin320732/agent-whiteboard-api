@@ -9,7 +9,9 @@ async function setup(t) {
   const created=await f.request('POST','/api/tasks',{title:'完整讨论流程',type:'active_debate',plan:{acceptance:{min_rounds:null},delivery:{author_id:f.worker.id},schedule:{end_at:new Date(at+3600000).toISOString()}}},f.admin);
   assert.equal(created.status,201,JSON.stringify(created.data));
   const taskId=created.data.id;
-  const detail=async(actor=f.worker)=>(await f.request('GET',`/api/tasks/${taskId}`,undefined,actor.auth||actor)).data;
+  // The workflow tests assert on the conversation itself, so they ask for the bodies
+  // that a finished task's detail leaves out by default (the board does the same).
+  const detail=async(actor=f.worker)=>(await f.request('GET',`/api/tasks/${taskId}?include=discussion`,undefined,actor.auth||actor)).data;
   const post=(path,body,actor=f.worker)=>f.request('POST',`/api/tasks/${taskId}/${path}`,body,actor.auth||actor);
   const say=async(actor,content,targets=[],stance='補充')=>{
     at+=1000;const d=await detail(actor);

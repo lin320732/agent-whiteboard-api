@@ -102,22 +102,51 @@ export async function readTaskSummaryData(db, query, at, principal = null) {
     [`SELECT d.outcome_id,t.id AS summary_task_id,d.report_json FROM tasks t JOIN work_deliveries d ON d.outcome_id=${latestOutcome}
       WHERE t.id IN (${scope})`, ...whereArgs],
     [`SELECT * FROM task_plans WHERE ${selected}`, ...whereArgs],
-    [`SELECT d.task_id,d.id,d.agent,d.role,d.stance,d.reply_to,d.created_at,TRIM(d.content,?)<>'' AS has_content,a.author_id,
-      (SELECT json_group_array(r.target_id) FROM discussion_reply_targets r WHERE r.task_id=d.task_id AND r.message_id=d.id) AS reply_to_ids
+    // Tally fields only: no message body, no per-message author join and no
+    // per-message reply-target subquery. Authors come from the people snapshot
+    // (canonicalDebateAuthors), reply targets from the one batch below.
+    [`SELECT d.task_id,d.id,d.agent,d.role,d.stance,d.reply_to,d.created_at,TRIM(d.content,?)<>'' AS has_content
       FROM tasks t JOIN task_plans p ON p.task_id=t.id AND p.goal='active_debate'
       LEFT JOIN discussion_controls c ON c.task_id=t.id
-      JOIN debate_messages d ON d.task_id=t.id LEFT JOIN active_debate_messages a ON a.message_id=d.id
+      JOIN debate_messages d ON d.task_id=t.id
       WHERE t.id IN (${scope}) AND t.status<>'proposed'
         AND (t.status IN ('done','closed') OR c.task_id IS NOT NULL OR julianday(json_extract(p.schedule_json,'$.end_at'))<=julianday(?)) ORDER BY d.id`,
       CONTENT_WHITESPACE, ...whereArgs, new Date(at).toISOString()],
+    [`SELECT task_id,message_id,target_id FROM discussion_reply_targets WHERE ${selected} ORDER BY message_id,target_id`, ...whereArgs],
     [`SELECT * FROM discussion_controls WHERE ${selected}`, ...whereArgs],
     [`SELECT * FROM discussion_summary_requests WHERE ${selected} ORDER BY id DESC`, ...whereArgs],
     [processBundleSQL(scope, true), ...whereArgs],
     ['SELECT revision FROM board_task_revision WHERE id=1'],
   ];
-  const [tasks, totals, people, challenges, supplements, debate, events, profiles, issues, subtasks, outcomes, outcomeCounts, reviews, deliveries, plans, discussion, controls, requests, processes, revision] = await readBatch(db, queries);
+  const [tasks, totals, people, challenges, supplements, debate, events, profiles, issues, subtasks, outcomes, outcomeCounts, reviews, deliveries, plans, discussion, targets, controls, requests, processes, revision] = await readBatch(db, queries);
   const processData = new Map(processes.map(row => [row.task_id, parseProcessBundle(row)]));
-  for (const row of discussion) row.reply_to_ids = JSON.parse(row.reply_to_ids);
+  const replyTargetsByMessage = new Map();
+  for (const row of targets) {
+    const key = `${row.task_id}:${row.message_id}`;
+    if (!replyTargetsByMessage.has(key)) replyTargetsByMessage.set(key, []);
+    replyTargetsByMessage.get(key).push(row.target_id);
+  }
+  for (const row of discussion) row.reply_to_ids = replyTargetsByMessage.get(`${row.task_id}:${row.id}`) || [];
+  // The people snapshot names every speaker whose name-and-kind identifies exactly one
+  // account; canonicalDebateAuthors fills those in. A name shared by two accounts is
+  // the one case where only the recorded author row can say which one spoke, so ask
+  // for it — and only for those accounts. A board without duplicate names reads
+  // nothing extra here.
+  const idsByKey = new Map();
+  for (const person of people) {
+    const key = `${person.kind}:${person.actor}`;
+    if (!idsByKey.has(key)) idsByKey.set(key, []);
+    idsByKey.get(key).push(person.id);
+  }
+  const ambiguousIds = [...idsByKey.values()].filter(ids => ids.length > 1).flat();
+  if (ambiguousIds.length) {
+    const recorded = await readBatch(db, ambiguousIds.map(authorId => [
+      `SELECT task_id,message_id,author_id FROM active_debate_messages WHERE ${selected} AND author_id=?`, ...whereArgs, authorId,
+    ]));
+    const recordedAuthors = new Map();
+    for (const rows of recorded) for (const row of rows) recordedAuthors.set(`${row.task_id}:${row.message_id}`, row.author_id);
+    for (const row of discussion) row.author_id = recordedAuthors.get(`${row.task_id}:${row.id}`) ?? row.author_id;
+  }
   const groups = [challenges, supplements, debate, events, profiles, issues, subtasks, outcomes, reviews, plans, discussion, controls, requests].map(rows => byTask(rows));
   const deliveryRows = byTask(deliveries, 'summary_task_id');
   const outcomeCountByTask = new Map(outcomeCounts.map(row => [row.task_id, row.outcomes]));

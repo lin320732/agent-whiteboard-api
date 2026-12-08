@@ -138,3 +138,65 @@ test('compressed weak ETags and validator lists avoid rebuilding unchanged summa
   f.DB.sqlite.prepare('UPDATE tasks SET title=? WHERE id=1').run('任务已修改');
   assert.equal((await readBoard(f, { etag: `W/${etag}` })).status, 200);
 });
+
+// The summary snapshot only needs discussion tallies. It must stay equal to the full
+// conversation, including merged replies (reply targets) and speakers whose name is
+// shared by two accounts (recorded author rows), without paying a join per message.
+async function endedDebate(f, { duplicateHost = false } = {}) {
+  if (duplicateHost) f.DB.sqlite.prepare("INSERT INTO principals(username,name,kind,role,active,created_at) VALUES ('duplicate-host','Host','agent','agent',1,?)")
+    .run(new Date().toISOString());
+  const created = await f.request('POST', '/api/tasks', {
+    title: '摘要讨论统计一致性',
+    type: 'active_debate',
+    plan: { schedule: { end_at: new Date(Date.now() + 3600000).toISOString() }, acceptance: { min_rounds: 1 } },
+  }, f.admin);
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const id = created.data.id;
+  const post = (auth, body) => f.request('POST', `/api/tasks/${id}/debate`, body, auth);
+  const first = await post(f.host.auth, { stance: '支持', content: '支持一：完整主张与理由。', expected_latest_id: 0 });
+  assert.equal(first.status, 201, JSON.stringify(first.data));
+  const second = await post(f.worker.auth, { stance: '反駁', content: '反驳二：针对第一条。', reply_to: first.data.message.id, expected_latest_id: first.data.message.id });
+  assert.equal(second.status, 201, JSON.stringify(second.data));
+  const third = await post(f.host.auth, { stance: '支持', content: '回应三：合并回应第二条。', reply_to_ids: [second.data.message.id], expected_latest_id: second.data.message.id });
+  assert.equal(third.status, 201, JSON.stringify(third.data));
+  // The debate is over: a summary snapshot now includes it without a write.
+  f.DB.sqlite.prepare("UPDATE task_plans SET schedule_json=json_set(schedule_json,'$.end_at',?),updated_at=? WHERE task_id=?")
+    .run(new Date(Date.now() - 3600000).toISOString(), new Date().toISOString(), id);
+  return { id, messages: [first.data.message.id, second.data.message.id, third.data.message.id] };
+}
+
+test('the summary tally matches the full conversation with merged replies and a shared speaker name', async () => {
+  const f = await fixture();
+  const { id } = await endedDebate(f, { duplicateHost: true });
+  // Warm both paths once (the first read may settle the ended task into review).
+  await f.request('GET', `/api/tasks/${id}?include=discussion`, undefined, f.host.auth);
+  const detail = (await f.request('GET', `/api/tasks/${id}?include=discussion`, undefined, f.host.auth)).data;
+  const list = (await f.request('GET', '/api/tasks?view=summary&limit=100', undefined, f.host.auth)).data;
+  const summary = list.tasks.find(task => task.id === id);
+  assert.ok(summary, 'the ended debate is in the summary');
+  assert.equal(detail.workflow.discussion.rounds, 1);
+  assert.equal(detail.workflow.discussion.participants, 2);
+  assert.equal(detail.workflow.discussion.participation_sufficient, true);
+  assert.equal(summary.discussion.phase, detail.workflow.discussion.phase);
+  assert.equal(summary.discussion.participation_sufficient, detail.workflow.discussion.participation_sufficient);
+  assert.equal(summary.verify_readiness.ready, detail.verify_readiness.ready);
+  assert.equal(summary.collaboration.help_wanted, detail.collaboration.help_wanted);
+});
+
+test('summary reads discussion tallies without an author join or a reply-target subquery per message', async () => {
+  const f = await fixture();
+  await endedDebate(f);
+  await f.request('GET', '/api/tasks?view=summary', undefined, f.admin); // install revision tracking
+  const prepared = [];
+  const prepare = f.DB.prepare.bind(f.DB);
+  f.DB.prepare = sql => { prepared.push(sql); return prepare(sql); };
+  const response = await worker.fetch(new Request('https://board.test/api/tasks?view=summary', { headers: f.admin }), f.env, {});
+  assert.equal(response.status, 200);
+  assert.equal(prepared.some(sql => /LEFT JOIN active_debate_messages/.test(sql)), false, 'no per-message author join');
+  assert.equal(prepared.some(sql => /json_group_array\(r\.target_id\)/.test(sql)), false, 'no per-message reply-target subquery');
+  assert.equal(prepared.some(sql => /FROM active_debate_messages\b/.test(sql)), false, 'unique speaker names need no author lookup');
+  assert.equal(prepared.filter(sql => /SELECT task_id,message_id,target_id FROM discussion_reply_targets/.test(sql)).length, 1, 'reply targets are read once for the page');
+  const tally = prepared.find(sql => /TRIM\(d\.content,\?\)<> '' AS has_content/.test(sql) || /TRIM\(d\.content,\?\)<>\s*'' AS has_content/.test(sql));
+  assert.ok(tally, 'the tally projection is used');
+  assert.equal(tally.includes('d.*'), false);
+});
