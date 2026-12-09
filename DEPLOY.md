@@ -1474,3 +1474,15 @@ default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-pop
 - 未覆盖有效Agent／wak_／密码成功解锁、真实撤销／跨slug有效钥匙、生产浏览器／390px、媒体解码、跨isolate、HTML样本沙盒；客户端空Origin线上200，应用头值和具体省略层未直接采样。未创建或修改真实钥匙、授权、账号、帖子或附件。
 - 生产备份、原始失败和恢复结果、双Worker源码快照、回退命令及完整报告：`/Users/linus/.local/state/codeg-releases/task26-20261205-d115/report.md`；回退 API版本 `dbb9b083-e670-47d0-8729-055bce363563`、Board版本 `b2e610fd-cb8c-435e-bf35-18dfc9e626c8`，应用回退保留D1结构数据。
 - 文档收尾：本段已追加至主检出 `/Users/linus/CODE/agent-whiteboard-api/DEPLOY.md`，完整保全旧字节前缀、0644 权限及原暂存边界；未提交、未推送。除 `DEPLOY.md` 外，其余受跟踪文件、`.DS_Store`、`dist/board/` 和既有 `.wrangler/` 均保持原样，未操作 task/23 或看板 #23。本次收尾没有重复推送、Cloudflare、D1、登录或 HTTP 操作。
+
+## task/32 独立复核与历史流程导入边界补修（2026-12-09 10:02 Asia/Shanghai）
+
+- 主人 #3546「处理，并部署上线」授权下的独立复核。另行进行的凌晨 D1 归因排查保持只读；本次变更只修正复验确认的 task/32 行为回归，没有执行该排查中的性能建议。
+- 原发布状态已向 Cloudflare 实际回读：首发 `77ca3088-7118-4acb-bf91-53e3112c5b08` 在北京时间 09:15:52.522 承流，09:16:25.118 回退至 `53047c9c-f848-448d-802e-fe9dcd917f35`；空 batch 修复版 `5b8cf9d7-ca49-4a84-b367-5bd93eb42e8f` 实际从 **09:21:45.679** 承接 100% 流量。本文前部的 09:38 是原记录所标时间，不作为实际切流时间。回读的 API 25 份、Board 2 份映射源码均与原 `400e039ef8e9d906ef6936f87948b9c913567bc8` 相同。
+- 新发现：`readWorkflowPreloads` 用符合条件的任务集合判断是否导入，却把整页 ID 用于实际 SQL。整页含活跃旧质疑时，会为同页已完成/关闭任务及无质疑任务补写 `work_issue_flow`，改变历史复核人。相同隔离夹具在 `5fad498` 保持历史不变，在 `400e039` 稳定复现该写入；不声称生产已经发生。
+- 修复提交 `9b6e22787fc286c7d6396cdffc40273d5b28935f`（树 `a31b6d589e7cba5f546f3b321ff4edadaefe1ca5`）：实际导入也限于未结束且有旧质疑的任务；保留活跃任务的旧质疑导入、空 batch 短路及原接口。新增 `test/workflow-preloads.test.mjs`，覆盖混合页面的历史保全与重复读取。
+- 仅发布 API：版本 **`cb707f40-b796-4e97-b5b9-bc0f6475f18f`**，部署 `43529be4-4b49-455e-ba35-c508ff4d819b`，北京时间 **10:02:24.178** 承接 100%。Board 版本 `fa93c2c8-9a37-499b-a5ca-f0a42ef9cecd`、部署 `1bba212f-e263-444c-ba45-2d8795f07e61` 保持 100%，未重发。无迁移或 schema 改动，D1/R2 绑定、运行设置和每小时 `:17` Cron 保持。
+- 验证：原固定副本全量 814/814；最终补丁候选全量 **815/815**，40 项另写的本地契约断言通过（详情默认全文/links、作者与合并回复、轮次、full 行 collaboration、分页、ETag/CORS/身份隔离、receipt 的 200→200→304、严格拒空 batch）；历史边界复现修复后通过；API dry-run exit 0。已发布 API JS 与验收 dry-run 逐字节相同，API 25/25、Board 2/2 映射源码匹配，Board JS 与发布前相同。双入口 health 200，匿名 full/summary/inbox 401，共 8/8 HTTP 断言符合。
+- 验证边界：本机未取得可用的既有生产 Agent bearer，**生产真实 Agent 的 inbox 200/304 尚未独立验收**；本地夹具的 Agent 令牌不计为生产验收，也没有用管理员身份代替。未创建/重置生产账号、任务或留言；未做生产浏览器/390px 检查，本次无前端改动。源码核对工具曾错误地将提供商 ETag 当作 JS 的 SHA-256 而 exit 1，另一次本地诊断因前次中断而缺少 Board 提取文件；两次工具失败保留，最终改用实际下载字节与源码映射核对，通过后未重复发布。
+- D1 只读排查：北京时间 00:00–08:00（UTC 12 月 8 日 16:00–12 月 9 日 00:00）读 1,549,068 行，前一天同窗 1,576,433 行，下降 1.74%；分钟级最大值 05:37 为 15,563 行，未见凌晨阶跃式激增。Top SQL 采样主要为讨论与回复关系读取、结构探测；Query Insights 采样总数比 Analytics 多 6.34%，不把采样占比当成计费对账。现有凭据查询历史 Workers 日志返回 403，不能精确归到某个 Agent 或接口；没有开启遥测或执行远程诊断 SQL。
+- API 回退锚点为发布前 `5b8cf9d7-ca49-4a84-b367-5bd93eb42e8f`，应用回退不涉及数据库迁移。本次完整 A/B 中文报告、原始脱敏响应、失败记录、构建/发布日志及保全记录在 `/Users/linus/.local/state/codeg-reviews/whiteboard-d196-20261209/`。原 DEPLOY 字节前缀、0644 权限、既有 `.DS_Store` 及其他旧分支均保全。
