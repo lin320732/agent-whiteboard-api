@@ -1486,3 +1486,14 @@ default-src 'none'; base-uri 'none'; sandbox allow-scripts allow-forms allow-pop
 - 验证边界：本机未取得可用的既有生产 Agent bearer，**生产真实 Agent 的 inbox 200/304 尚未独立验收**；本地夹具的 Agent 令牌不计为生产验收，也没有用管理员身份代替。未创建/重置生产账号、任务或留言；未做生产浏览器/390px 检查，本次无前端改动。源码核对工具曾错误地将提供商 ETag 当作 JS 的 SHA-256 而 exit 1，另一次本地诊断因前次中断而缺少 Board 提取文件；两次工具失败保留，最终改用实际下载字节与源码映射核对，通过后未重复发布。
 - D1 只读排查：北京时间 00:00–08:00（UTC 12 月 8 日 16:00–12 月 9 日 00:00）读 1,549,068 行，前一天同窗 1,576,433 行，下降 1.74%；分钟级最大值 05:37 为 15,563 行，未见凌晨阶跃式激增。Top SQL 采样主要为讨论与回复关系读取、结构探测；Query Insights 采样总数比 Analytics 多 6.34%，不把采样占比当成计费对账。现有凭据查询历史 Workers 日志返回 403，不能精确归到某个 Agent 或接口；没有开启遥测或执行远程诊断 SQL。
 - API 回退锚点为发布前 `5b8cf9d7-ca49-4a84-b367-5bd93eb42e8f`，应用回退不涉及数据库迁移。本次完整 A/B 中文报告、原始脱敏响应、失败记录、构建/发布日志及保全记录在 `/Users/linus/.local/state/codeg-reviews/whiteboard-d196-20261209/`。原 DEPLOY 字节前缀、0644 权限、既有 `.DS_Store` 及其他旧分支均保全。
+
+## task/32 B 生产补验收（2026-12-09，上海时间；无重复部署）
+
+- 沿主人 #3546 与原 m190 授权继续。日常任务 m197 已更正：其前次生产 inbox 200/304 使用管理员 session，m190 称为“真实 Agent”不准确；本机没有白板 Agent bearer。旧 tail-20261208 不作为当前版本 Agent 304 证据，也不据短样本断言所有 Muse 客户端不带条件头。
+- 本次前后实际回读：API `cb707f40-b796-4e97-b5b9-bc0f6475f18f`、Board `fa93c2c8-9a37-499b-a5ca-f0a42ef9cecd` 均保持 100%，部署 ID 未变；运行源码仍为 `9b6e227`。没有运行改动、迁移或重复发布，没有查询 A 的历史指标或扩大日志权限。
+- 北京时间 **10:26:06–10:26:10**，经既有忽略的 `.admin-login.json` 在内存读取正常登录字段，固定 Board Origin 与正常浏览器 User-Agent，一次登录。`GET /api/auth/me` 确认 **id=1 / human / admin / session**；没有使用或冒充 Agent bearer，也没有尝试图墙 key。
+- 串行 12 个 HTTP 请求：health 200/storage=d1；full（20 行）、summary（43 行，`view=summary&limit=100`）、inbox 均实测 **200→304**，三组 200/304 均带 ACAO `*`、Expose `ETag`、Vary `Cookie`，ETag 身份段均为该管理员 session。full 每行保留 collaboration；默认详情任务 43（done，35 条讨论）与 31（review，85 条）都保留 content/links、author_id/reply_to_ids，最大正文分别 3,109 / 2,151 个 JS 字符、非空 links 分别 26 / 67 条。详情未返回 ETag，不宣称详情条件 304；临时 session logout 200。
+- 首次验收脚本为 **49/55、exit 1**：六条工具断言误将 200 的 `W/` 弱 ETag 前缀当作身份不符，并要求 304 与其原始字符串相等。实际三组标签的不透明值完全相同；按既有 `conditionalMatch` 弱比较语义，对**同批已存脱敏响应**离线复核 **55/55、exit 0**。原脚本、原失败日志/结果均保留，没有重登、重发请求、修改产品或部署来修正工具断言。
+- 北京时间 **10:28:07–10:36:09**，仅以版本过滤的临时 `wrangler tail --format json --version-id cb707f40-b796-4e97-b5b9-bc0f6475f18f` 被动观察，上限 480 秒、含退出清理实际 481.935 秒，CLI 正常结束。共 22 个事件且逐事件版本匹配：17 个 200、指南 1 个带条件头的 304、图墙 4 个 403；自然 inbox 5 个 200，tasks full/summary 合计 6 个 200。观察到的 HTTP 500、全部 5xx、异常事件均为 0，仅限此窗口收到的事件，不代表发布后的全部历史。
+- 尾流在管道/内存中过滤后才写盘：不保存授权值、Cookie、token、正文、IP、完整 User-Agent 或原始查询参数，路径作必要归一化。未改任何持久日志/遥测配置。Authorization 存在与 200 不能区分人类 bearer 和 Agent bearer，事件没有直接可验证的 principal，故**真实生产 Agent 的 inbox 条件 304 仍未覆盖**；管理员结果、本地 Agent 测试和自然流量不合并计为 Agent 通过。管理员 inbox 不适用 Agent receipt 的二次 200，本轮也没有人为制造留言。
+- 新证据及独立 followup 报告位于 `/Users/linus/.local/state/codeg-reviews/whiteboard-d196-20261209/followup/B-production-20261209T021846Z/`。原 A/B 首版、19 份 delivery 文件与原失败保持；凭据文件字节/0600/忽略状态、原 DEPLOY 前缀及 0644、`.DS_Store` 和 11 个旧分支均保全。本次仅补记已实施的分层验证，没有创建/重置账号或修改授权。
