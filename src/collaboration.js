@@ -177,13 +177,20 @@ export async function readWorkflowPreloads(db, tasks, people, { principal = null
   if (!tasks.length) return { preloads, contexts };
   const { sql: scope, args: scopeArgs } = taskScopeIds(tasks.map(task => task.id));
   const inIds = `task_id IN (${scope})`;
-  const syncIds = JSON.stringify(tasks
+  const syncTasks = tasks
     .filter(task => !['done', 'closed'].includes(task.status) && (challengeIds === null || challengeIds.has(task.id)))
-    .map(task => task.id));
+    .map(task => task.id);
   const queries = [];
-  if (syncIds !== '[]') {
-    const [issuesSql, flowSql] = issueSyncSql(scope);
-    queries.push([issuesSql, now(), ...scopeArgs], [flowSql, ...scopeArgs]);
+  if (syncTasks.length) {
+    const syncScope = taskScopeIds(syncTasks);
+    // Full lists have not read the challenges yet. Preserve the single-task
+    // reader's hasChallenges check inside this batch instead of importing flows
+    // for unrelated tasks that happen to share the page.
+    const syncSql = challengeIds === null
+      ? `SELECT task_id FROM challenges WHERE task_id IN (${syncScope.sql})`
+      : syncScope.sql;
+    const [issuesSql, flowSql] = issueSyncSql(syncSql);
+    queries.push([issuesSql, now(), ...syncScope.args], [flowSql, ...syncScope.args]);
   }
   const contextIndex = queries.length;
   if (withContexts) queries.push(
