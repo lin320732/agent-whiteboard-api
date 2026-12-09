@@ -75,7 +75,9 @@ export async function debateMessages(db,taskId,people=null,knownMessages=null,{k
     ...(knownTargets===null?[db.prepare('SELECT message_id,target_id FROM discussion_reply_targets WHERE task_id=? ORDER BY message_id,target_id').bind(taskId)]:[]),
     ...(people===null?[db.prepare('SELECT id,name AS actor,kind FROM principals')]:[]),
   ];
-  const results=(db.batch?await db.batch(queries):await Promise.all(queries.map(s=>s.all()))).map(r=>r.results);
+  // D1 rejects an empty batch ("No SQL statements detected"); a fully preloaded
+  // caller legitimately has nothing left to read.
+  const results=queries.length===0?[]:(db.batch?await db.batch(queries):await Promise.all(queries.map(s=>s.all()))).map(r=>r.results);
   const rows=knownMessages??results.shift(),targets=knownTargets??results.shift();
   people??=results.shift();
   const kinds=new Map(people.map(p=>[p.id,p.kind])),byMessage=new Map();

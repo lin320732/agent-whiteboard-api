@@ -81,6 +81,9 @@ export function nextChangeBoundary(work, at = Date.now(), current = 0) {
 }
 export const all = async (db, sql, ...args) => (await db.prepare(sql).bind(...args).all()).results;
 export async function readBatch(db, queries) {
+  // D1 throws "No SQL statements detected." on an empty batch, while a request that
+  // preloaded everything can legitimately have nothing left to read.
+  if (!queries.length) return [];
   const statements=queries.map(([sql,...args])=>db.prepare(sql).bind(...args));
   const results=db.batch?await db.batch(statements):await Promise.all(statements.map(s=>s.all()));
   return results.map(r=>r.results);
