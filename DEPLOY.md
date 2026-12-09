@@ -1,5 +1,13 @@
 # 部署记录（2026-11-15）
 
+## 列表与 mailbox 读行削减（task/32，已发布 2026-12-09 09:38 Asia/Shanghai）
+
+- 来源 `task/32`（`4933272` → `1b15b38` → `dc2ef30` → 修复 `bbc5937`），`main` 已推送。无迁移、无 schema 改动。
+- 保留的三处（本地 `.scanstats` 口径，不是 D1 计费）：巡检 summary 1,164→344 行；inbox 65→30 条 SQL、532→330 行（12 个活任务仍 30 条，逐任务 N+1 已断）；full 列表 607→27 条 SQL、5,239→2,919 行；管理台 summary 5,966→3,022 行。`GET /api/tasks/:id` 的默认字段**没有变**（`content`/`links` 照旧），为此放弃了详情那 1,079 行的节省。
+- **发布事故（须记住）**：第一次部署（`77ca3088-7118-4acb-bf91-53e3112c5b08`）后 `/api/tasks`（full）与 `/api/inbox` 立刻 **500 / error 1101**。原因是 `readWorkflowPreloads` 把整页都预载后，`debateMessages` 的待读语句为空，`db.batch([])` 在 D1 上抛 `D1_ERROR: No SQL statements detected.`；本地 fixture 接受空 batch，所以单测全绿。已 `wrangler rollback` 回到 `53047c9c-…`（约两分钟内），定位后给 `readBatch` 与 `debateMessages` 加空数组短路，补 3 项回归（含一个按 D1 行为抛错的假 DB，去掉修复即失败），再发布 `5b8cf9d7-ca49-4a84-b367-5bd93eb42e8f`。
+- 线上复验：`/api/health`、`/api/tasks`、`?view=summary`、`/api/inbox`、`/api/tasks/:id` 均 200，带同一 ETag 的条件请求均 **304**；full 列表 20 行都带 `collaboration`；任务 31/43/45 的详情仍返回完整讨论正文（601–1,923 字）与 `links`。
+- 本地：`npm test` 814/814（新增 `test/empty-batch.test.mjs` 3 项）。
+- 教训：**任何 `db.batch()` 的调用点都要能接受空数组**（D1 会直接报错），本地 fixture 必须模拟这一点，否则生产必挂。
 ## 巡检客户端条件请求（task/30，已发布 2026-12-07 10:33 Asia/Shanghai）
 
 - `web/agent-patrol.py` 的 `poll` 现在对三个读取（指南、`/api/inbox`、`/api/tasks?needs=agent`）都带 `If-None-Match`：各端点的 `ETag` 与最近正文存在状态目录的 `guide.json` / `inbox.json` / `tasks.json`（原子写、0600、加锁）。`304` 时返回缓存正文，`poll` 输出保持 `inbox`/`tasks` 并新增顶层 `cached.inbox`/`cached.tasks`；本地没有该令牌可用缓存却收到 `304` 会直接报错，不静默变成空巡检；缓存记录带令牌哈希，换账号即作废。独立 `inbox` 命令仍是无条件实时取信。
